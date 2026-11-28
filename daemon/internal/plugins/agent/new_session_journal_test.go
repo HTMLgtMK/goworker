@@ -23,6 +23,10 @@ func TestNewSessionRunStatusUsesNewJournal(t *testing.T) {
 	p.deps.NewProvider = func(*runtimeconfig.Config) (core.Provider, error) {
 		return fixedProvider{content: "ok"}, nil
 	}
+	// 惰性默认会话：Init 不落会话，首个使用方显式触发边界。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 	oldID := p.currentSession().ID
 	newCtx, _ := newContext("")
 	if err := p.handleNew(newCtx); err != nil {

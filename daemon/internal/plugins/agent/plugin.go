@@ -48,12 +48,11 @@ type AgentPlugin struct {
 	// manager 注册每个会话的 runtime，并提供执行 gate 与 run 生命周期管理。Stop 时
 	// 通过 manager.Close 收口全部 run。
 	manager *runtimeagent.SessionManager
-	// current 是无 binding 调用方(CLI、stdio、测试)的默认会话，也供生命周期逻辑
-	// 使用；标准 ACP 请求按连接级 binding 路由。atomic.Pointer 保证跨 goroutine
-	// 读取安全；写入需经 lifecycleMu 原子换轨并重判被挤出的 runtime。
+	// shutdownSessions retains runtime snapshots for terminal status inspection after Stop.
+	shutdownSessions sync.Map // map[string]*runtimeagent.SessionRuntime
+	// current is a compatibility pointer for legacy unscoped callers and lifecycle operations.
 	current atomic.Pointer[runtimeagent.SessionRuntime]
-	// startSessionMu serializes startup session-boundary construction. CLI /new creates an
-	// independent runtime and resource snapshot without mutating this shared baseline.
+	// startSessionMu serializes startup resource initialization.
 	startSessionMu sync.Mutex
 	// deps holds the plugin-level defaults; runtime construction copies it and binds the
 	// selected immutable resource generation plus session-specific store dependencies.
@@ -120,9 +119,9 @@ type AgentPlugin struct {
 	sessionCleanupWG      sync.WaitGroup
 }
 
-// NewPlugin builds the agent from injected runtime configuration and host paths. Session
-// runtimes are not created here: startSession registers them at Init and /new boundaries;
-// before that, commands report "no active session".
+// NewPlugin builds the agent from injected runtime configuration and host paths. Init prepares
+// shared resources but does not create a session; sessions are created only at explicit
+// session boundaries (ACP session/new, CLI first prompt, or /new after a selected session).
 func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *AgentPlugin {
 	// Manager options apply configured run quotas, publish the gate reentry marker into
 	// run contexts, and register the terminal-run hook. The reentry marker lets a run invoke
@@ -139,15 +138,14 @@ func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *AgentPlugi
 		runtimeagent.WithRunDoneHook(p.onSessionRunDone),
 	)
 	// Assemble the shared application control plane used by both plugin and ACP; separate
-	// lease or request registries are forbidden. This plugin supplies routing and journal
-	// lookup, and nil current is safe because the first session is created later in Init.
+	// lease or request registries are forbidden. A nil current runtime is valid before a
+	// frontend explicitly creates or selects its first session.
 	p.control = agentcontrol.NewService(p.manager, p, p)
 	return p
 }
 
-// currentSession 返回当前会话的 runtime——无 Binding 调用方(CLI 命令、stdio、
-// 测试、后台 Run 的嵌套命令)的默认解析点:内部即 p.current.Load(),nil = 尚无
-// 活动会话(Init 未完成或 Init 失败回滚),调用方按约定报「no active session」。
+// currentSession returns the compatibility current runtime when one was explicitly selected.
+// Connection-bound CLI and ACP requests resolve through their own bindings.
 func (p *AgentPlugin) currentSession() *runtimeagent.SessionRuntime {
 	return p.current.Load()
 }
@@ -249,16 +247,17 @@ func (p *AgentPlugin) sessionRuntimeIn(ctx context.Context) (*runtimeagent.Sessi
 	if b == nil {
 		return p.currentSession(), nil
 	}
-	if id := b.Get(); id != "" {
-		if cur := p.currentSession(); cur != nil && id == cur.ID {
-			return cur, nil
-		}
-		if rt := p.manager.Get(id); rt != nil {
-			return rt, nil
-		}
+	id := b.Get()
+	if id == "" {
 		return nil, sessionNotFoundErr(id)
 	}
-	return p.currentSession(), nil
+	if cur := p.currentSession(); cur != nil && id == cur.ID {
+		return cur, nil
+	}
+	if rt := p.manager.Get(id); rt != nil {
+		return rt, nil
+	}
+	return nil, sessionNotFoundErr(id)
 }
 
 // boundSessionIn 是 boundSession 的 binding 形态(sessionRuntimeIn 的会话本体
@@ -442,7 +441,8 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 		}
 	}
 
-	// 开始session：加载 skill、连接 MCP server、拉取工具清单、构造声明式指令快照、创建首会话。
+	// 开始 session-independent initialization: load skills, connect MCP servers, fetch tools,
+	// and publish the instruction snapshot. Session creation waits for an explicit frontend boundary.
 	p.startSession()
 
 	// 未匹配的任何命令都转发给 agent 处理。
@@ -491,9 +491,13 @@ func (p *AgentPlugin) Stop() error {
 	if p.hub != nil && p.hub.UnregisterCapability != nil {
 		p.hub.UnregisterCapability(model.SessionSourceCapability)
 	}
-	// manager.Close 取消宿主 runCtx，等待全部 Run 终态落盘，再收口事件枢纽并清
-	// 注册表。返回后无 Run 继续写 journal/conversation。
+	// Snapshot routes before Close empties the registry. These are read-only after manager
+	// shutdown and keep terminal journal queries available to observers.
+	stoppedRuntimes := p.manager.List()
 	p.manager.Close()
+	for _, rt := range stoppedRuntimes {
+		p.shutdownSessions.Store(rt.ID, rt)
+	}
 	p.sessionEvents.close()
 	// 维护请求可能仍在 Session Gate 前排队；等它们完整返回后才可关闭其访问的
 	// MCP、memory、store 与 repo 句柄。
@@ -630,6 +634,9 @@ func (p *AgentPlugin) persistToolAllowRule(rule sandbox.ToolAllowRule) error {
 	return nil
 }
 
+// createBoundaryStore 创建并临时引用一个新会话边界（pendingSessions 保护）。
+// 生产边界创建已统一走 ai-session（CreateBoundSessionWithRollback* /
+// initializeAISession）；本 helper 现仅存测试用。
 func (p *AgentPlugin) createBoundaryStore() *session.Store {
 	if p.repo == nil {
 		return nil
@@ -661,7 +668,7 @@ func (p *AgentPlugin) startSession() {
 	defer p.startSessionMu.Unlock()
 
 	// ① 打开会话持久化仓库（每会话独立目录 + legacy 兼容挂载）。失败降级
-	// 不阻塞插件启动。进程内只开一次（首个会话边界即 Init），/new 复用同一仓库：
+	// 不阻塞插件启动。进程内只开一次，显式 session boundary 复用同一仓库：
 	// 实例唯一缓存跨边界连续，重开会被缓存清空 + 跨进程文件锁拒绝。
 	if p.repo == nil && p.cfg.Session.Enabled {
 		repo, err := session.OpenRepository(p.cfg.Session.Dir)
@@ -669,8 +676,8 @@ func (p *AgentPlugin) startSession() {
 			slog.Warn("session: repository open failed, persistence disabled", "err", err)
 		} else {
 			p.repo = repo
-			// Run the one-time legacy layout migration after opening the repository but
-			// before opening this boundary's store. Failures are logged without blocking startup.
+			// Run the one-time legacy layout migration after opening the repository.
+			// Failures are logged without blocking startup.
 			if stats, merr := session.MigrateLegacyLayout(p.cfg.Session.Dir); merr != nil {
 				slog.Warn("session: legacy layout migration failed", "dir", p.cfg.Session.Dir, "err", merr)
 			} else if stats != (session.LayoutMigration{}) {
@@ -684,28 +691,13 @@ func (p *AgentPlugin) startSession() {
 		}
 	}
 
-	// ② 解析本会话边界的 store。创建与临时生命周期引用在同一 lifecycle 事务内，
-	// 清理器无法回收尚未绑定、尚未成为 current 的新会话。
-	st := p.createBoundaryStore()
-
-	// 启动恢复扫描（「Daemon 重启后」）：本会话边界的 store 若挂着上一进程遗留
-	// 的非终态 run journal（runs/*.jsonl 末记录 queued/running），追加 interrupted
-	// 标记——恢复绝不重跑（纯标记 + 尾截断，幂等）。失败仅 warn 不阻塞启动；
-	// 有标记时 warn 提示（用户可见行为不变：只进日志，不进任何前端通道）。
-	// 每个会话边界（Init / /new）执行一次。
-	if p.repo != nil && st != nil {
-		if marked, err := p.repo.MarkInterruptedRuns(context.Background(), st.SessionID()); err != nil {
-			slog.Warn("session: mark interrupted runs failed", "err", err)
-		} else if len(marked) > 0 {
-			slog.Warn("session: marked interrupted runs from previous process", "count", len(marked), "session", st.SessionID(), "runs", strings.Join(marked, ","))
-		}
-	}
-
-	// Refresh immutable session resources at the session boundary. Previous generations
-	// remain retained so older runtimes and already-collected MCP tools stay valid.
+	// ② Default resource generation (MCP/skills/instruction snapshot): publish currentResource
+	// for future explicit boundaries such as CLI prompt submission or ACP session/new. This
+	// step has no session-persistence side effect; daemon startup remains a draft.
 	resources := p.refreshResources()
 
-	// 会话层组装：资源就绪后构造 deps 与首会话。
+	// ③ Session-independent dependencies. Session-specific fields (Store/Title*/SessionEvent/
+	// RunJournal) are attached by the ai-session initializer at an explicit boundary.
 	p.deps = runtimeagent.SessionDeps{
 		Config: p.cfg,
 		ConfigSnapshot: func() *runtimeconfig.Config {
@@ -725,58 +717,6 @@ func (p *AgentPlugin) startSession() {
 		PersistAllowRule:     p.persistAllowRule,
 		PersistToolAllowRule: p.persistToolAllowRule,
 	}
-	// Inject persistent conversation and journal dependencies only when st is non-nil.
-	// A nil pointer assigned to these interfaces would create a typed-nil and break the
-	// SDK's in-memory checks; the same journal store backs state, events, and reads.
-	if st != nil {
-		p.deps.Store = st
-		p.deps.TitleStore = &generatedTitleStore{plugin: p, sessionID: st.SessionID()}
-		p.deps.TitleOnce = p.titleOnceFor(st.SessionID())
-		p.deps.SessionEvent = p.sessionEventPublisher(st.SessionID())
-		journalStore := session.NewRunJournalStore(p.repo, st)
-		p.deps.RunJournal = journalStore
-		p.deps.RunEvents = journalStore
-	}
-	// 多会话内核接线：每会话一个 SessionRuntime，构造后注册进 manager 并置为
-	// current。id 取 store 的真实 SessionID——它是 currentStore() 经 repo 实例
-	// 唯一缓存解析取数的键，新旧 runtime 以不同 id 共存（旧 runtime 保留在册，
-	// 归档固化窗口内仍可经 manager.Get 触达）；纯内存降级（无 store）维持
-	// "current" 稳定单例，/new 重建时同 id 注册冲突、旧条目保留。
-	s := runtimeagent.NewSession(p.deps)
-	id := "current"
-	if st != nil {
-		id = st.SessionID()
-	}
-	rt := runtimeagent.NewSessionRuntime(id, s)
-	p.associateResources(id, resources)
-
-	// Preserve a valid explicit cwd across the new session boundary, but do not carry a
-	// previous tmp workspace because its path is scoped to the old session ID. With no
-	// valid declaration, inject a new per-session tmp workspace; failed injection leaves
-	// cwd undeclared and is logged.
-	var carriedCwd string
-	if old := p.currentSession(); old != nil { // Init 首边界无旧 runtime,即无声明可迁
-		if cwd, err := old.DeclaredCWD(); err == nil {
-			carriedCwd = cwd
-		}
-	}
-	switch {
-	case carriedCwd == "" || isTmpWorkspacePath(carriedCwd):
-		if tmp, err := p.injectTmpWorkspace(id); err == nil {
-			carriedCwd = tmp
-			rt.DeclareCWD(tmp, nil)
-		} else {
-			slog.Warn("agent: inject default workspace failed", "session", id, "err", err)
-		}
-	default:
-		rt.DeclareCWD(carriedCwd, nil)
-	}
-	if err := p.swapCurrentRuntime(rt); err != nil {
-		p.releasePendingSession(id)
-		slog.Debug("session: keep previous runtime registered", "id", rt.ID, "err", err)
-	}
-	// s 即刚注册进 current runtime 的会话本体（等价 p.currentSession().Session()）。
-	s.SetCWD(carriedCwd)
 }
 
 // openSessionStore resolves this boundary's persistent store. On the first boundary it

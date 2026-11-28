@@ -95,10 +95,10 @@ func TestBindingDanglingSessionFailsHonest(t *testing.T) {
 		t.Fatalf("handleAgent(dangling binding) = %v, want honest session-not-found", err)
 	}
 
-	// 空 Binding 的连接与无 Binding 调用方不受牵连:仍回落 current 语义(B)。
+	// An explicit empty binding is a draft, not permission to route to the process-wide current session.
 	rtEmpty, errEmpty := p.sessionRuntimeIn(agentcontrol.WithBinding(context.Background(), &agentcontrol.SessionBinding{}))
-	if errEmpty != nil || rtEmpty != p.currentSession() {
-		t.Fatalf("sessionRuntimeIn(empty binding) = %v, %v; want current", rtEmpty, errEmpty)
+	if rtEmpty != nil || !errors.Is(errEmpty, runtimeagent.ErrSessionNotFound) {
+		t.Fatalf("sessionRuntimeIn(empty binding) = %v, %v; want explicit session-not-found", rtEmpty, errEmpty)
 	}
 	rtNoBinding, errNoBinding := p.sessionRuntimeIn(context.Background())
 	if errNoBinding != nil || rtNoBinding == nil {
@@ -106,6 +106,100 @@ func TestBindingDanglingSessionFailsHonest(t *testing.T) {
 	}
 	if p.CurrentSessionID() != sidB {
 		t.Fatalf("CurrentSessionID = %q, want %q (fallback intact)", p.CurrentSessionID(), sidB)
+	}
+}
+
+func TestConnectionBoundSessionCreationProtectsDraftFromCleanup(t *testing.T) {
+	p := newPersistedPlugin(t, fixedProvider{content: "unused"})
+	sessionID, err := p.CreateBoundSessionForConnection("", "cli-test")
+	if err != nil {
+		t.Fatalf("CreateBoundSessionForConnection: %v", err)
+	}
+	if got := p.control.SessionBindings(sessionID); !reflect.DeepEqual(got, []string{"cli-test"}) {
+		t.Fatalf("session bindings = %v, want [cli-test]", got)
+	}
+
+	p.cleanupEmptySession(context.Background(), sessionID)
+	if p.manager.Get(sessionID) == nil {
+		t.Fatal("cleanup released a session retained by the CLI connection")
+	}
+	if _, err := p.repo.Open(sessionID); err != nil {
+		t.Fatalf("cleanup removed a bound draft session: %v", err)
+	}
+
+	p.BindConnectionSessionReference("cli-test", "")
+	if p.manager.Get(sessionID) != nil {
+		t.Fatal("session runtime remains registered after its final connection reference was released")
+	}
+}
+
+func TestBoundCLINewReturnsToDraftWithoutCreatingSession(t *testing.T) {
+	p := newPersistedPlugin(t, fixedProvider{content: "unused"})
+	oldID := p.CurrentSessionID()
+	before, err := p.repo.List(context.Background())
+	if err != nil {
+		t.Fatalf("list sessions before /new: %v", err)
+	}
+
+	binding := &agentcontrol.SessionBinding{}
+	binding.Set(oldID)
+	ctx, output := newContext()
+	ctx.Ctx = agentcontrol.WithBinding(context.Background(), binding)
+	if err := p.handleNew(ctx); err != nil {
+		t.Fatalf("handleNew: %v", err)
+	}
+	if got := binding.Get(); got != "" {
+		t.Fatalf("binding after /new = %q, want unbound draft", got)
+	}
+	if got := p.CurrentSessionID(); got != oldID {
+		t.Fatalf("current session after bound CLI /new = %q, want unchanged %q", got, oldID)
+	}
+	after, err := p.repo.List(context.Background())
+	if err != nil {
+		t.Fatalf("list sessions after /new: %v", err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("/new created a session: before=%d after=%d", len(before), len(after))
+	}
+	if !strings.Contains(output.String(), "draft ready") {
+		t.Fatalf("/new output = %q, want draft confirmation", output.String())
+	}
+}
+
+func TestEmptyBindingNewKeepsSessionDraft(t *testing.T) {
+	p := newPersistedPlugin(t, fixedProvider{content: "unused"})
+	initialID := p.CurrentSessionID()
+	initialSessions, err := p.repo.List(context.Background())
+	if err != nil {
+		t.Fatalf("list initial sessions: %v", err)
+	}
+	binding := &agentcontrol.SessionBinding{}
+	ctx, output := newContext()
+	ctx.Ctx = agentcontrol.WithBinding(context.Background(), binding)
+
+	if err := p.handleNew(ctx); err != nil {
+		t.Fatalf("handleNew in draft: %v", err)
+	}
+	if binding.Get() != "" {
+		t.Fatalf("draft binding = %q, want empty", binding.Get())
+	}
+	if p.CurrentSessionID() != initialID {
+		t.Fatalf("CurrentSessionID = %q, want unchanged %q", p.CurrentSessionID(), initialID)
+	}
+	if !strings.Contains(output.String(), "draft ready") {
+		t.Fatalf("handleNew output = %q, want draft confirmation", output.String())
+	}
+	items, err := p.repo.List(context.Background())
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(items) != len(initialSessions) {
+		t.Fatalf("/new in draft changed persisted sessions from %d to %d", len(initialSessions), len(items))
+	}
+	for i := range items {
+		if items[i].SessionID != initialSessions[i].SessionID {
+			t.Fatalf("/new in draft replaced session %q with %q", initialSessions[i].SessionID, items[i].SessionID)
+		}
 	}
 }
 

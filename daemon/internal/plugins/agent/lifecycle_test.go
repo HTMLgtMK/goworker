@@ -518,6 +518,10 @@ func TestConcurrentStartSessionDoesNotLeakDisplacedRuntimes(t *testing.T) {
 			defer wg.Done()
 			<-start
 			p.startSession()
+	// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 		}()
 	}
 	close(start)

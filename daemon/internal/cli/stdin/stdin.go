@@ -16,6 +16,7 @@ import (
 	"github.com/tinguo/goworker/ai-dispatch/task"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
+	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/app/config"
 	"github.com/tinguo/goworker/daemon/internal/cli/statusbar"
 	"github.com/tinguo/goworker/daemon/internal/core/engine"
@@ -40,6 +41,9 @@ const (
 type StdinFrontend struct {
 	engine *engine.Engine
 	editor *LineEditor
+	// binding scopes every command from this CLI frontend to its selected session.
+	binding      *agentcontrol.SessionBinding
+	connectionID string
 	// 终端列数，用于 markdown 渲染的 word wrap 和 HR 宽度。
 	// SIGWINCH goroutine 写、token 消费 goroutine 读，必须 atomic。
 	termWidth atomic.Int32
@@ -79,11 +83,13 @@ func NewStdinFrontend(engine *engine.Engine, config *config.StdinConfig) *StdinF
 
 	f := &StdinFrontend{
 		engine:   engine,
+		binding:  &agentcontrol.SessionBinding{},
 		sb:       sb,
 		stack:    NewConsumerStack(),
 		stream:   newStreamRenderer(nil),
 		cancelCh: make(chan struct{}, 1),
 	}
+	f.connectionID = fmt.Sprintf("stdin-%p", f)
 	f.stream.bind(f)
 	return f
 }
@@ -238,6 +244,7 @@ func (f *StdinFrontend) Run() error {
 	}
 	f.editor = editor
 	defer editor.Close()
+	defer f.releaseSessionReference()
 
 	// 命令补全候选：Commands() 在运行期不变（全部 Init 时注册），启动时缓存一次
 	editor.SetCompleter(newCompleter(f.engine.Commands()))
@@ -297,7 +304,15 @@ func (f *StdinFrontend) Run() error {
 			return nil
 		}
 
-		ctx := model.NewContext(context.Background(), f.Write, f.decide, nil)
+		if isDraftPrompt(line) && f.binding.Get() == "" {
+			if err := f.createDraftSession(); err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\r\n", err)
+				f.editor.PreserveInput(line)
+				continue
+			}
+		}
+
+		ctx := model.NewContext(agentcontrol.WithBinding(context.Background(), f.binding), f.Write, f.decide, nil)
 
 		// 注入 WriteToken — 所有渲染逻辑收敛至此
 		ctx.WriteToken = f.handleToken
@@ -345,12 +360,56 @@ func (k *keyWatcher) Consume(ev KeyEvent) bool {
 	return true
 }
 
-// runWithCancel 启动命令：挂载取消回调到常驻 keyWatcher，结束后卸载。
+// createDraftSession turns the CLI's empty draft into a bound session only when
+// the submitted input actually targets the agent.
+func (f *StdinFrontend) createDraftSession() error {
+	value, ok := f.engine.Capability(model.SessionSourceCapability)
+	if !ok {
+		return fmt.Errorf("session creation is unavailable")
+	}
+	source, ok := value.(model.BoundSessionSource)
+	if !ok {
+		return fmt.Errorf("session creation is unavailable")
+	}
+	var (
+		sessionID string
+		err       error
+	)
+	if creator, ok := value.(model.ConnectionBoundSessionCreator); ok {
+		sessionID, err = creator.CreateBoundSessionForConnection("", f.connectionID)
+	} else {
+		sessionID, err = source.CreateBoundSession("")
+		if err == nil {
+			if binder, ok := value.(model.MultiSessionBinder); ok {
+				binder.BindConnectionSessionReference(f.connectionID, sessionID)
+			}
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("create session: %w", err)
+	}
+	f.binding.Set(sessionID)
+	return nil
+}
+
+func (f *StdinFrontend) releaseSessionReference() {
+	if value, ok := f.engine.Capability(model.SessionSourceCapability); ok {
+		if binder, ok := value.(model.MultiSessionBinder); ok {
+			binder.BindConnectionSessionReference(f.connectionID, "")
+		}
+	}
+}
+
+// runWithCancel starts one command with cancellation and phase reporting.
 // 状态栏生命周期事件驱动：命令前发 PhaseBegin、结束后（含取消）发 PhaseEnd，
 // 阶段文本由命令内部经 ctx.Publish 发布，ProgressAddon 订阅并驱动 Bar。
 func (f *StdinFrontend) runWithCancel(ctx *model.Context, line string) {
 	f.cancelledByUser.Store(false)
-	f.agentCtx, f.agentCancel = context.WithCancel(context.Background())
+	parentCtx := ctx.Ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	f.agentCtx, f.agentCancel = context.WithCancel(parentCtx)
 
 	// 注入事件总线：命令（Session.Compact / handleNew 等）经此发阶段事件
 	ctx.Publish = f.sb.Publish
@@ -374,8 +433,12 @@ func (f *StdinFrontend) runWithCancel(ctx *model.Context, line string) {
 
 	// 注入可取消的 context（handleAgent 会 WithTimeout 派生，取消沿链传播）
 	ctx.Ctx = f.agentCtx
+	boundSessionID := f.binding.Get()
 
 	err := f.engine.Eval(ctx, line)
+	if boundSessionID != "" && f.binding.Get() == "" {
+		f.releaseSessionReference()
+	}
 
 	if !f.cancelledByUser.Load() && err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\r\n", err)

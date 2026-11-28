@@ -78,6 +78,26 @@ func TestConsume_ActiveConsumes(t *testing.T) {
 	}
 }
 
+func TestReadLine_PreservesInputForRetry(t *testing.T) {
+	ed, _ := testLineEditor()
+	ed.PreserveInput("retry 世界")
+
+	rch := readLineAsync(ed)
+	typeKey(ed, key(KeyEnter))
+
+	select {
+	case r := <-rch:
+		if r.line != "retry 世界" {
+			t.Fatalf("restored line = %q, want %q", r.line, "retry 世界")
+		}
+		if r.canceled {
+			t.Fatal("unexpected canceled")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for ReadLine")
+	}
+}
+
 // ---- 正常输入 ----
 
 func TestReadLine_NormalInput(t *testing.T) {

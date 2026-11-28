@@ -59,7 +59,6 @@ func (p *AgentPlugin) cleanupEmptySession(ctx context.Context, sessionID string)
 	if sessionID == "" || ctx == nil || p.repo == nil {
 		return
 	}
-
 	// Linearize against connection binding, current-session changes, run completion, and
 	// retirement. Repository.DeleteIfEmpty then takes the cross-process session lock and
 	// directory flock before its final on-disk check and detach.

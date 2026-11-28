@@ -123,6 +123,18 @@ func (p *AgentPlugin) CreateBoundSession(cwd string) (string, error) {
 	return id, err
 }
 
+// CreateBoundSessionForConnection creates a CLI-bound session and publishes its lifecycle
+// reference in the same transaction, so empty-session cleanup cannot race the first prompt.
+func (p *AgentPlugin) CreateBoundSessionForConnection(cwd, connectionID string) (string, error) {
+	if connectionID == "" {
+		return "", fmt.Errorf("agent: connection ID is required for scoped session creation")
+	}
+	id, _, err := p.createBoundSessionWithConnection(cwd, p.currentResources(), connectionID, false)
+	return id, err
+}
+
+var _ model.ConnectionBoundSessionCreator = (*AgentPlugin)(nil)
+
 // CreateBoundSessionWithRollback returns a retryable rollback bound to the exact
 // immutable ai-session snapshot created by this call. It is safe against concurrent
 // loads/binds because rollback and connection lifecycle changes share lifecycleMu.

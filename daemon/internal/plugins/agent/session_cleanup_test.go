@@ -27,7 +27,9 @@ func TestSessionCleanupInterval(t *testing.T) {
 
 func TestCleanupEmptySessionsPreservesReferencedAndHistoricalSessions(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "unused"})
-	emptyID := p.CurrentSessionID()
+	// 惰性默认会话（ensure 创建的那条）被豁免永不清理：“空会话”受害者另建一条
+	// 显式会话充当（它会被后续 newPersistedSession 挤出 current，成为可清理态）。
+	emptyID := newPersistedSession(t, p, fixedProvider{content: "unused"})
 
 	historyID := newPersistedSession(t, p, fixedProvider{content: "unused"})
 	historyStore, ok := p.repo.Peek(historyID)

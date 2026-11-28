@@ -241,6 +241,12 @@ type ConnectionScopedTransactionalBoundSessionCreator interface {
 	CreateBoundSessionWithRollbackForConnection(cwd, connectionID string) (sessionID string, rollback func() error, err error)
 }
 
+// ConnectionBoundSessionCreator creates a session and records its lifecycle reference
+// atomically, preventing cleanup from reaping it before the frontend's first run.
+type ConnectionBoundSessionCreator interface {
+	CreateBoundSessionForConnection(cwd, connectionID string) (sessionID string, err error)
+}
+
 // BoundSessionSource is an optional capability for connection-bound session
 // creation, loading, history, and archival. Implementations without it retain the
 // single-session fallback. ConnectionBinder separately records lifecycle references.

@@ -171,6 +171,10 @@ func TestGenerateSessionTitleDuringSessionRebuild(t *testing.T) {
 	go func() {
 		defer close(done)
 		p.startSession()
+	// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 	}()
 	for i := 0; i < 20; i++ {
 		title, err := p.GenerateSessionTitle(store.SessionID(), "client-1")

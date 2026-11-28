@@ -45,14 +45,23 @@ const defaultCapabilityWaitTimeout = 45 * time.Second
 const maxCapabilityWaitTimeout = 55 * time.Second
 
 // RouteSession implements agentcontrol.SessionRouter. It prefers the current
-// runtime, then resolves registered sessions; an unknown ID never falls back silently.
+// runtime, then registered sessions; after Stop it retains read-only routes so terminal
+// journal state remains observable. Unknown IDs never fall back silently.
 func (p *AgentPlugin) RouteSession(sessionID string) *runtimeagent.SessionRuntime {
 	if cur := p.currentSession(); cur != nil {
 		if sessionID == cur.ID || (sessionID == "" && p.CurrentSessionID() == "") {
 			return cur
 		}
 	}
-	return p.manager.Get(sessionID)
+	if rt := p.manager.Get(sessionID); rt != nil {
+		return rt
+	}
+	if rt, ok := p.shutdownSessions.Load(sessionID); ok {
+		if stopped, ok := rt.(*runtimeagent.SessionRuntime); ok {
+			return stopped
+		}
+	}
+	return nil
 }
 
 // SessionReadOnlyReason reports why an attached session cannot be modified.

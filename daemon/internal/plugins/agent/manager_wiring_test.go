@@ -32,6 +32,14 @@ func TestCurrentSessionSwapsOnNew(t *testing.T) {
 	cfg := &runtimeconfig.Config{Session: runtimeconfig.SessionConfig{Enabled: true, Dir: t.TempDir()}}
 	p := NewPlugin(cfg, runtimeconfig.Paths{})
 	p.startSession()
+	// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
+	// 惰性默认会话：boot 不再落会话记录，首边界在本测试显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 	t.Cleanup(func() { _ = p.Stop() })
 	old := p.currentSession()
 	if old == nil {
@@ -296,6 +304,14 @@ func TestNewRemovesOldRuntimeAndClosesStore(t *testing.T) {
 	// 迁移退役了「挂载 legacy 槽为 current」的启动行为（A2 模型：会话选择显式，
 	// 旧会话经 session/load 重开）。
 	p.startSession()
+	// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
+	// 惰性默认会话：boot 不再落会话记录，首边界在本测试显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 	t.Cleanup(func() { _ = p.Stop() })
 
 	if _, err := os.Stat(filepath.Join(root, legacyID, legacyID+".jsonl")); err != nil {

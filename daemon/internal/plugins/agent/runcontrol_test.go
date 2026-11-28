@@ -515,18 +515,25 @@ func newPersistedSession(t *testing.T, p *AgentPlugin, pv core.Provider) string 
 	if p.repo == nil {
 		t.Fatal("repo is nil: session persistence disabled (cfg.Session.Enabled=false?)")
 	}
-	st, err := p.repo.Create(context.Background(), session.CreateOptions{})
-	if err != nil {
-		t.Fatalf("repo.Create: %v", err)
-	}
-	journalStore := session.NewRunJournalStore(p.repo, st)
-	p.deps.Store = st
-	p.deps.RunJournal = journalStore
-	p.deps.RunEvents = journalStore
+	// 走生产建边界路径（createPendingBoundSession → 初始化器建 runtime）后显式
+	// 换 current——与 /new 的选轨语义一致；先切 NewProvider，runtime 在初始化器
+	// 里按 p.deps 基座捕获 provider。
 	p.deps.NewProvider = func(*runtimeconfig.Config) (core.Provider, error) { return pv, nil }
-	p.deps.TitleStore = nil // run-control tests do not exercise title generation.
-	p.refreshSession()
-	return st.SessionID()
+	resources := p.refreshResources()
+	newID, rollback, err := p.createPendingBoundSession("", resources)
+	if err != nil {
+		t.Fatalf("create persisted session: %v", err)
+	}
+	defer p.releasePendingSession(newID)
+	newRT := p.manager.Get(newID)
+	if newRT == nil {
+		rollback()
+		t.Fatalf("created session %q has no attached runtime", newID)
+	}
+	if err := p.swapCurrentRuntime(newRT); err != nil {
+		t.Fatalf("select persisted session %q: %v", newID, err)
+	}
+	return newID
 }
 
 // newPersistedPlugin 构造持久化启用的插件(跨会话测试的公共底座):真实
@@ -1064,19 +1071,26 @@ func TestCrossSessionStartRunNotBlockedByFsync(t *testing.T) {
 
 	// 会话 A 的 Run journal 换成闸门包装(内嵌真实 store,事件面 RunEvents 不
 	// 动):refreshSession 重建 current runtime,新会话本体吃进闸门 journal。
-	real := p.runJournalStore()
-	if real == nil {
-		t.Fatal("session A has no run journal store (persistence disabled?)")
+	stA := p.currentStore()
+	if stA == nil {
+		t.Fatal("session A has no store (persistence disabled?)")
 	}
+	real := session.NewRunJournalStore(p.repo, stA)
 	gated := &gatedRunJournal{
 		RunJournalStore: real,
 		entered:         make(chan struct{}),
 		release:         make(chan struct{}),
 	}
-	p.deps.RunJournal = gated
-	p.refreshSession()
-	if got := p.CurrentSessionID(); got != sidA {
-		t.Fatalf("refreshSession changed session id = %q, want %q", got, sidA)
+	// 以闸门 journal 重建 session A 的 current runtime（同 id 换轨）：StartRun 无
+	// Binding 时经 current 解析，闸门必须装进 current 的 journal 位；生产重建
+	// （buildRuntimeWithResources）按会话绑定新 journal 实例，闸门需显式注入。
+	gatedDeps := p.deps
+	gatedDeps.Store = stA
+	gatedDeps.RunJournal = gated
+	gatedDeps.RunEvents = gated
+	gatedRT := runtimeagent.NewSessionRuntime(sidA, runtimeagent.NewSession(gatedDeps))
+	if err := p.swapCurrentRuntime(gatedRT); err != nil {
+		t.Fatalf("swap gated runtime: %v", err)
 	}
 	p.BindConnectionSessionReference("conn-A", sidA)
 
