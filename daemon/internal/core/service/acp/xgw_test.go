@@ -437,6 +437,71 @@ func TestXGWCapabilitiesAdvertisedAndDiscoverable(t *testing.T) {
 	}
 }
 
+// x-goworker/commands/list 是 daemon 全局面（插件命令注册表），不需要会话：惰性草稿页
+// 在任何 session/new 之前拉它做 / 补全。清单必须与 available_commands_update 同源
+// （别名展开为独立条目、daemon 来源标注），保证草稿页补全与真实会话一致。
+func TestXGWCommandsListServesCommandTableWithoutSession(t *testing.T) {
+	serverEnd, clientEnd := net.Pipe()
+	commands := func() []model.Command {
+		return []model.Command{
+			{Name: "/model", Description: "查看/设置 LLM 配置", Aliases: []string{"/llm"}},
+		}
+	}
+	handler := NewFrontendHandlerFactory(nil, commands, &fakeSessionSource{}, NewSessionGate())().(*FrontendHandler)
+	server, err := aiacp.NewServer(serverEnd, handler, frontendSessionLifecycleOptions(handler)...)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	registerXGWMethods(server, handler)
+	server.Start()
+	t.Cleanup(func() { _ = server.Close() })
+	client, err := aiacp.NewClient("xgw-commands-test", clientEnd, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.Initialize(context.Background()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	var raw json.RawMessage
+	if err := client.Call(context.Background(), XMethodCapabilities, nil, &raw); err != nil {
+		t.Fatalf("x-goworker/capabilities: %v", err)
+	}
+	var capabilities xgwprotocol.CapabilitiesResult
+	if err := json.Unmarshal(raw, &capabilities); err != nil {
+		t.Fatalf("decode capabilities %s: %v", raw, err)
+	}
+	if !slices.Contains(capabilities.Methods, XMethodCommandsList) {
+		t.Fatalf("capabilities methods = %v, want %s", capabilities.Methods, XMethodCommandsList)
+	}
+
+	// No session/new has occurred: this lookup is deliberately available on the draft page.
+	raw = nil
+	if err := client.Call(context.Background(), XMethodCommandsList, nil, &raw); err != nil {
+		t.Fatalf("x-goworker/commands/list: %v", err)
+	}
+	var result XCommandsResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatalf("decode commands %s: %v", raw, err)
+	}
+	want := []XCommand{
+		{Name: "model", Description: "查看/设置 LLM 配置", Source: "daemon"},
+		{Name: "llm", Description: "(alias of /model)", Source: "daemon"},
+	}
+	if !reflect.DeepEqual(result.Commands, want) {
+		t.Fatalf("commands = %v, want %v", result.Commands, want)
+	}
+	update := availableCommandsUpdateBody(commands())
+	var updateBody availableCommandsUpdate
+	if err := json.Unmarshal(update.Raw, &updateBody); err != nil {
+		t.Fatalf("decode available_commands_update %s: %v", update.Raw, err)
+	}
+	if !reflect.DeepEqual(result.Commands, updateBody.AvailableCommands) {
+		t.Fatalf("x-goworker/commands/list = %v, available_commands_update = %v", result.Commands, updateBody.AvailableCommands)
+	}
+}
+
 func TestXGWCapabilitiesReflectBackendSupport(t *testing.T) {
 	serverEnd, clientEnd := net.Pipe()
 	handler := NewFrontendHandlerFactory(nil, nil, &fakeSessionSource{}, NewSessionGate())().(*FrontendHandler)
@@ -473,7 +538,7 @@ func TestXGWCapabilitiesReflectBackendSupport(t *testing.T) {
 	if len(capabilities.Notifications) != 0 {
 		t.Fatalf("notifications = %v, want none without run control", capabilities.Notifications)
 	}
-	for _, method := range []string{XMethodRunStart, XMethodSessionAttach, XMethodSessionArchive} {
+	for _, method := range []string{XMethodRunStart, XMethodSessionAttach, XMethodSessionArchive, XMethodCommandsList} {
 		if err := client.Call(context.Background(), method, map[string]any{}, &raw); err == nil {
 			t.Fatalf("unsupported method %q was registered", method)
 		}

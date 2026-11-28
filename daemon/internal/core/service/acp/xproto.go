@@ -22,6 +22,7 @@ const (
 	XMethodSessionTitleSet      = xgwprotocol.MethodSessionTitleSet
 	XMethodSessionTitleGenerate = xgwprotocol.MethodSessionTitleGenerate
 	XMethodSessionModes         = xgwprotocol.MethodSessionModes
+	XMethodCommandsList         = xgwprotocol.MethodCommandsList
 
 	XProviderMethodList   = xgwprotocol.ProviderMethodList
 	XProviderMethodDetail = xgwprotocol.ProviderMethodDetail
@@ -57,6 +58,8 @@ type XSessionTitleSetResult = xgwprotocol.XSessionTitleSetResult
 type XSessionTitleGenerateParams = xgwprotocol.XSessionTitleGenerateParams
 type XSessionTitleGenerateResult = xgwprotocol.XSessionTitleGenerateResult
 type XSessionModesResult = xgwprotocol.XSessionModesResult
+type XCommandsResult = xgwprotocol.XCommandsResult
+type XCommand = xgwprotocol.XCommand
 type SessionModeChoice = xgwprotocol.SessionModeChoice
 
 func XProviderMethods() []string { return xgwprotocol.ProviderMethods() }

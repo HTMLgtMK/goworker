@@ -165,6 +165,9 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 	if fh.sessions != nil {
 		fh.registerXGWMethod(server, XMethodSessionModes, fh.xgwSessionModes)
 	}
+	if fh.commands != nil {
+		fh.registerXGWMethod(server, XMethodCommandsList, fh.xgwCommandsList)
+	}
 	registerXGWProviderMethods(server, fh)
 }
 
@@ -344,6 +347,17 @@ func (h *FrontendHandler) xgwSessionModes(_ context.Context, _ json.RawMessage) 
 		choices = append(choices, SessionModeChoice{ID: mode.ID, Name: mode.Name, Description: mode.Description})
 	}
 	return XSessionModesResult{CurrentModeID: state.CurrentModeID, AvailableModes: choices}, nil
+}
+
+// xgwCommandsList serves the daemon-level slash command table without a session: the
+// registry is global (plugin commands), and lazy draft pages need it before any
+// session exists. Same source data as available_commands_update, so the wire list
+// matches what a session receives exactly (aliases expanded, "daemon" source tag).
+func (h *FrontendHandler) xgwCommandsList(_ context.Context, _ json.RawMessage) (any, error) {
+	if h.commands == nil {
+		return nil, xgwError("%s: command table unavailable", XMethodCommandsList)
+	}
+	return XCommandsResult{Commands: availableCommandsFromDomain(h.commands())}, nil
 }
 
 // xgwApprovalRespond validates the decision wire value, then delegates atomic lease,

@@ -20,6 +20,7 @@ const (
 	MethodSessionTitleSet      = "x-goworker/session/title/set"
 	MethodSessionTitleGenerate = "x-goworker/session/title/generate"
 	MethodSessionModes         = "x-goworker/session/modes"
+	MethodCommandsList         = "x-goworker/commands/list"
 	NotificationSessionEvents  = "x-goworker/session/events"
 
 	ProviderMethodList       = "x-goworker/providers"
@@ -179,6 +180,20 @@ type SessionModeChoice struct {
 	Description string `json:"description,omitempty"`
 }
 
+// XCommandsResult is the daemon-level slash command table. Commands are a global
+// daemon surface (plugin registry), not session state — clients fetch them without
+// a session (lazy draft pages) and the same list also reaches sessions via
+// available_commands_update.
+type XCommandsResult struct {
+	Commands []XCommand `json:"commands"`
+}
+
+type XCommand struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Source      string `json:"source,omitempty"`
+}
+
 // Methods returns a fresh list of all request names in this protocol version.
 // The list is a directory; a connection advertises only methods with handlers.
 func Methods() []string {
@@ -195,6 +210,7 @@ func Methods() []string {
 		MethodSessionTitleSet,
 		MethodSessionTitleGenerate,
 		MethodSessionModes,
+		MethodCommandsList,
 		ProviderMethodList,
 		ProviderMethodDetail,
 		ProviderMethodCurrentGet,

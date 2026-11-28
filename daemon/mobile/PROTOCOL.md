@@ -103,6 +103,7 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 | `x-goworker/session/title/generate` | 请求 | `{sessionId}` | `{title, source}` | control lease（声明的 `sessionId` 的 lease）；按需用会话首个 user/assistant 轮生成并追加标题，标题为纯 last-wins，手动与自动生成不设优先级 |
 | `x-goworker/approval/respond` | 请求 | `{sessionId, requestId, decision}` | `{accepted}` | control lease（声明的 `sessionId` 的 lease） |
 | `x-goworker/session/modes` | 请求 | `{}` | `{currentModeId, availableModes}` | 不需要（只读展示面） |
+| `x-goworker/commands/list` | 请求 | `{}` | `{commands: [{name, description, source}]}` | 不需要（全局只读清单；无需 session） |
 | `x-goworker/providers` | 请求 | `{}` | `{revision, current, providers}` | 不需要（只读） |
 | `x-goworker/provider/detail` | 请求 | `{name}` | `{revision, current, provider}` | 不需要（只读） |
 | `x-goworker/provider/current/get` | 请求 | `{}` | `{revision, current}` | 不需要（只读当前选择） |
@@ -110,6 +111,11 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 | `x-goworker/provider/upsert` | 请求 | `{revision, name, type, endpoint, endpointAction?, authType?, secretAction, apiKey?, models, current?}` | `{revision, current, provider}` | 独立的 connection-level provider-write 授权 |
 | `x-goworker/provider/remove` | 请求 | `{revision, name}` | `{revision}` | 独立的 connection-level provider-write 授权 |
 | `x-goworker/session/events` | **服务端通知** | `SessionEvent`（原样 JSON，蛇形键；逐事件投递；标题更新为 `seq:0` 的 live-only 通知，不进入回放） | — | attach 建立订阅后下行；observe/control 均可收 |
+
+- **`x-goworker/commands/list`** 返回 daemon 全局 slash command 清单，不依赖 session，也不需要先调用 `session/new`。`name` 不含前导 `/`；别名展开为独立条目，描述为 `(alias of /主命令)`；`source` 为 `daemon`。其条目与会话收到的 `available_commands_update.availableCommands` 完全一致，可用于新建会话前的草稿输入框补全。
+- 客户端先检查 initialize 的 `agentCapabilities.x-goworker.version`，再读
+  `x-goworker/capabilities.methods`；只有方法清单包含 `x-goworker/commands/list` 时才调用。
+  方法未列出时，不要探测调用。
 
 - **`state` 取值**：`queued` / `running` / `waiting_input`（HITL 等审批）/
   `waiting_capability`（设备工具等重绑）/ `completed` / `failed` /
@@ -300,8 +306,11 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
    provider 写方法）。客户端按发现结果启用功能，发现清单不构成授权——Session 控制
    lease 与 Provider 写授权仍分别在服务端执行。
 3. **降级路径**：initialize 未声明 x-goworker 时，旧客户端可保留试探性 attach
-   （吃 `-32601` 即回退纯标准面：prompt 阻塞语义 + session/update 流）；
-   新实现以握手通告为准，不做方法级试探。
+   （吃 `-32601` 即回退纯标准面：prompt 阻塞语义 + session/update 流）；新实现以
+   握手通告为准，不做方法级试探。对于无 `x-goworker/commands/list` 的旧 daemon / 较早
+   版本，客户端不要发起该请求；等创建会话后使用标准 ACP 的
+   `available_commands_update` 填充或更新补全清单。若该 session 尚未推送命令清单，
+   草稿阶段保持无命令补全即可，不能把 `-32601` 当成空清单覆盖缓存。
 
 `version: 1` 定义发现协议本身的兼容性；方法清单向后兼容地增删，未知方法由
 客户端忽略，不因增方法升版本。已知方法目录的唯一事实源是
