@@ -27,6 +27,7 @@ func NewAIStorageAdapter(repository *Repository) *AIStorageAdapter {
 }
 
 var _ ai_session.Storage = (*AIStorageAdapter)(nil)
+var _ ai_session.ConditionalEmptyDeleter = (*AIStorageAdapter)(nil)
 
 func (a *AIStorageAdapter) Create(ctx context.Context, value ai_session.Session) error {
 	if a == nil || a.repository == nil {
@@ -117,6 +118,18 @@ func (a *AIStorageAdapter) List(ctx context.Context) ([]ai_session.Session, erro
 		result = append(result, value)
 	}
 	return result, nil
+}
+
+// DeleteIfEmpty implements ai_session.ConditionalEmptyDeleter through Repository's atomic check-and-detach.
+func (a *AIStorageAdapter) DeleteIfEmpty(ctx context.Context, id ai_session.ID) (bool, error) {
+	if err := validateAIStorageRequest(ctx, a, id); err != nil {
+		return false, err
+	}
+	deleted, err := a.repository.DeleteIfEmpty(ctx, id.String())
+	if err != nil {
+		return deleted, fmt.Errorf("session: conditionally delete ai-session %q: %w", id, err)
+	}
+	return deleted, nil
 }
 
 func (a *AIStorageAdapter) Delete(ctx context.Context, id ai_session.ID) error {

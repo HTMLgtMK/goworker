@@ -12,6 +12,115 @@ import (
 	"time"
 )
 
+func TestDeleteIfEmptyRevokesRegistryTransactionally(t *testing.T) {
+	backing := newMemoryStorage()
+	storage := &gatedEmptyDeleter{
+		Storage: backing,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		delete:  true,
+		err:     errors.New("tombstone cleanup failed"),
+	}
+	manager := newManager(t, storage, WithIDGenerator(func() (ID, error) { return testID(91), nil }))
+	created, err := manager.Create(context.Background(), CreateOptions{Metadata: map[string]string{"origin": "empty"}})
+	if err != nil {
+		t.Fatalf("Create(): %v", err)
+	}
+
+	deleteDone := make(chan error, 1)
+	go func() {
+		_, err := manager.DeleteIfEmpty(context.Background(), created.ID())
+		deleteDone <- err
+	}()
+	<-storage.entered
+	if manager.visibility.TryRLock() {
+		manager.visibility.RUnlock()
+		t.Fatal("manager visibility lock was not held after persistence deletion")
+	}
+
+	getStarted := make(chan struct{})
+	getDone := make(chan error, 1)
+	go func() {
+		close(getStarted)
+		_, err := manager.Get(context.Background(), created.ID())
+		getDone <- err
+	}()
+	<-getStarted
+	listStarted := make(chan struct{})
+	listDone := make(chan error, 1)
+	go func() {
+		close(listStarted)
+		_, err := manager.List(context.Background())
+		listDone <- err
+	}()
+	<-listStarted
+
+	close(storage.release)
+	if err := <-deleteDone; !errors.Is(err, storage.err) {
+		t.Fatalf("DeleteIfEmpty() error = %v, want cleanup error %v", err, storage.err)
+	}
+	if err := <-getDone; !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get() after committed deletion = %v, want ErrNotFound", err)
+	}
+	if err := <-listDone; err != nil {
+		t.Fatalf("List() after deletion: %v", err)
+	}
+	listed, err := manager.List(context.Background())
+	if err != nil || len(listed) != 0 {
+		t.Fatalf("List() after deletion = (%v, %v), want no sessions", listed, err)
+	}
+	if _, ok := backing.snapshot(created.ID()); ok {
+		t.Fatal("persisted session remains after conditional deletion")
+	}
+}
+
+func TestDeleteIfEmptyDoesNotRevokeRegistryWhenPersistenceRetainsSession(t *testing.T) {
+	backing := newMemoryStorage()
+	storage := &gatedEmptyDeleter{
+		Storage: backing,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		delete:  false,
+	}
+	manager := newManager(t, storage, WithIDGenerator(func() (ID, error) { return testID(92), nil }))
+	created, err := manager.Create(context.Background(), CreateOptions{})
+	if err != nil {
+		t.Fatalf("Create(): %v", err)
+	}
+
+	close(storage.release)
+	deleted, err := manager.DeleteIfEmpty(context.Background(), created.ID())
+	if err != nil || deleted {
+		t.Fatalf("DeleteIfEmpty() = (%v, %v), want (false, nil)", deleted, err)
+	}
+	got, err := manager.Get(context.Background(), created.ID())
+	if err != nil || got.ID() != created.ID() {
+		t.Fatalf("Get() after skipped deletion = (%v, %v), want registered snapshot", got.ID(), err)
+	}
+}
+
+type gatedEmptyDeleter struct {
+	Storage
+	entered chan struct{}
+	release chan struct{}
+	delete  bool
+	err     error
+}
+
+func (s *gatedEmptyDeleter) DeleteIfEmpty(ctx context.Context, id ID) (bool, error) {
+	if !s.delete {
+		close(s.entered)
+		<-s.release
+		return false, s.err
+	}
+	if err := s.Storage.Delete(ctx, id); err != nil {
+		return false, err
+	}
+	close(s.entered)
+	<-s.release
+	return true, s.err
+}
+
 func TestAbandonCreatedDeletesOnlyOwnedSnapshotAndRevokesRegistry(t *testing.T) {
 	store := newMemoryStorage()
 	manager := newManager(t, store, WithIDGenerator(func() (ID, error) { return testID(90), nil }))

@@ -139,14 +139,19 @@ func (p *AgentPlugin) CreateBoundSessionWithRollbackForConnection(cwd, connectio
 	if connectionID == "" {
 		return "", nil, fmt.Errorf("agent: connection ID is required for scoped session creation")
 	}
-	return p.createBoundSessionWithConnection(cwd, p.currentResources(), connectionID)
+	return p.createBoundSessionWithConnection(cwd, p.currentResources(), connectionID, false)
 }
 
 func (p *AgentPlugin) createBoundSessionWithResources(cwd string, resources *sessionResources) (string, func() error, error) {
-	return p.createBoundSessionWithConnection(cwd, resources, "")
+	return p.createBoundSessionWithConnection(cwd, resources, "", false)
 }
 
-func (p *AgentPlugin) createBoundSessionWithConnection(cwd string, resources *sessionResources, connectionID string) (string, func() error, error) {
+// createPendingBoundSession protects /new's runtime until it becomes current or is rolled back.
+func (p *AgentPlugin) createPendingBoundSession(cwd string, resources *sessionResources) (string, func() error, error) {
+	return p.createBoundSessionWithConnection(cwd, resources, "", true)
+}
+
+func (p *AgentPlugin) createBoundSessionWithConnection(cwd string, resources *sessionResources, connectionID string, pending bool) (string, func() error, error) {
 	if p.repo == nil {
 		return "", nil, fmt.Errorf("agent: session persistence disabled")
 	}
@@ -167,10 +172,9 @@ func (p *AgentPlugin) createBoundSessionWithConnection(cwd string, resources *se
 	if resources != nil {
 		metadata[resourceSnapshotMetadataKey] = resources.id
 	}
-	if connectionID != "" {
-		// Publish the connection reference in the same lifecycle transaction as the
-		// managed-session initializer. A concurrent load/rollback cannot observe a
-		// created-but-unreferenced session in the gap before the handler commits routing.
+	if connectionID != "" || pending {
+		// Publish the connection reference or provisional /new reference in the same
+		// lifecycle transaction as the managed-session initializer.
 		p.lifecycleMu.Lock()
 		defer p.lifecycleMu.Unlock()
 	}
@@ -180,6 +184,12 @@ func (p *AgentPlugin) createBoundSessionWithConnection(cwd string, resources *se
 	}
 	if connectionID != "" && p.control != nil {
 		p.control.BindSessionReference(connectionID, created.ID().String())
+	}
+	if pending {
+		if p.pendingSessions == nil {
+			p.pendingSessions = make(map[string]struct{})
+		}
+		p.pendingSessions[created.ID().String()] = struct{}{}
 	}
 	var rollbackMu sync.Mutex
 	rolledBack := false

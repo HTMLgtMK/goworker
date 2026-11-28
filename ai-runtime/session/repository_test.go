@@ -40,6 +40,133 @@ func listContains(list []Metadata, id string) bool {
 	return false
 }
 
+func TestRepositoryDeleteIfEmpty(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	repo, err := OpenRepository(root)
+	if err != nil {
+		t.Fatalf("OpenRepository: %v", err)
+	}
+	defer repo.Close()
+
+	empty, err := repo.Create(ctx, CreateOptions{CWD: "/tmp/empty-workspace"})
+	if err != nil {
+		t.Fatalf("Create empty session: %v", err)
+	}
+	emptyID := empty.SessionID()
+	if got := empty.Workspace(); got != "/tmp/empty-workspace" {
+		t.Fatalf("Workspace = %q, want /tmp/empty-workspace", got)
+	}
+	if deleted, err := repo.DeleteIfEmpty(ctx, emptyID); err != nil || deleted {
+		t.Fatalf("DeleteIfEmpty open session = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if err := repo.CloseSession(emptyID); err != nil {
+		t.Fatalf("CloseSession empty: %v", err)
+	}
+	if deleted, err := repo.DeleteIfEmpty(ctx, emptyID); err != nil || !deleted {
+		t.Fatalf("DeleteIfEmpty empty session = (%v, %v), want (true, nil)", deleted, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, emptyID)); !os.IsNotExist(err) {
+		t.Fatalf("empty session directory still exists: stat err = %v", err)
+	}
+
+	withHistory, err := repo.Create(ctx, CreateOptions{})
+	if err != nil {
+		t.Fatalf("Create session with history: %v", err)
+	}
+	historyID := withHistory.SessionID()
+	if _, err := withHistory.Commit(msgs("user", "retain this history")); err != nil {
+		t.Fatalf("Commit history: %v", err)
+	}
+	if err := repo.CloseSession(historyID); err != nil {
+		t.Fatalf("CloseSession history: %v", err)
+	}
+	if deleted, err := repo.DeleteIfEmpty(ctx, historyID); err != nil || deleted {
+		t.Fatalf("DeleteIfEmpty session with history = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, historyID)); err != nil {
+		t.Fatalf("history session was removed: %v", err)
+	}
+}
+
+func TestRepositoryDeleteIfEmptySkipsMalformedRecords(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	repo, err := OpenRepository(root)
+	if err != nil {
+		t.Fatalf("OpenRepository: %v", err)
+	}
+	defer repo.Close()
+
+	st, err := repo.Create(ctx, CreateOptions{})
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+	id := st.SessionID()
+	if err := repo.CloseSession(id); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	dataPath := filepath.Join(root, id, id+".jsonl")
+	data, err := os.ReadFile(dataPath)
+	if err != nil {
+		t.Fatalf("ReadFile session data: %v", err)
+	}
+	if err := os.WriteFile(dataPath, append([]byte("not-json\n"), data...), 0o600); err != nil {
+		t.Fatalf("WriteFile malformed fixture: %v", err)
+	}
+	if deleted, err := repo.DeleteIfEmpty(ctx, id); err != nil || deleted {
+		t.Fatalf("DeleteIfEmpty malformed session = (%v, %v), want (false, nil)", deleted, err)
+	}
+}
+
+func TestRepositoryDeleteIfEmptyPreservesOtherDataAndConcurrentStores(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	repo, err := OpenRepository(root)
+	if err != nil {
+		t.Fatalf("OpenRepository: %v", err)
+	}
+	defer repo.Close()
+
+	st, err := repo.Create(ctx, CreateOptions{})
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+	id := st.SessionID()
+	if err := repo.CloseSession(id); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, id, "runs"), 0o700); err != nil {
+		t.Fatalf("create run journal directory: %v", err)
+	}
+	if deleted, err := repo.DeleteIfEmpty(ctx, id); err != nil || deleted {
+		t.Fatalf("DeleteIfEmpty session with run data = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, id, "runs")); err != nil {
+		t.Fatalf("remove run journal fixture: %v", err)
+	}
+
+	otherRepo, err := OpenRepository(root)
+	if err != nil {
+		t.Fatalf("open second repository: %v", err)
+	}
+	if _, err := otherRepo.Open(id); err != nil {
+		t.Fatalf("open session in second repository: %v", err)
+	}
+	if deleted, err := repo.DeleteIfEmpty(ctx, id); err != nil || deleted {
+		t.Fatalf("DeleteIfEmpty concurrently open session = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if err := otherRepo.CloseSession(id); err != nil {
+		t.Fatalf("close session in second repository: %v", err)
+	}
+	if err := otherRepo.Close(); err != nil {
+		t.Fatalf("close second repository: %v", err)
+	}
+	if deleted, err := repo.DeleteIfEmpty(ctx, id); err != nil || !deleted {
+		t.Fatalf("DeleteIfEmpty after other repository closes = (%v, %v), want (true, nil)", deleted, err)
+	}
+}
+
 // TestRepositoryCreateOpenListDelete checks create, list, open, delete, and reopen behavior.
 func TestRepositoryCreateOpenListDelete(t *testing.T) {
 	ctx := context.Background()

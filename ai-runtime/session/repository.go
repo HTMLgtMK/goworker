@@ -320,6 +320,150 @@ func (r *Repository) List(ctx context.Context) ([]Metadata, error) {
 	return out, nil
 }
 
+// DeleteIfEmpty removes an unmounted per-ID session containing only metadata and
+// workspace declarations, with no run journals, archives, or other sidecars. Repository-ID and
+// directory locks remain held through the final check and detach, so concurrent opens or
+// writers cannot turn a stale emptiness observation into data loss. Legacy root slots and
+// sessions that are in use are conservatively skipped.
+func (r *Repository) DeleteIfEmpty(ctx context.Context, id string) (bool, error) {
+	if ctx == nil {
+		return false, errors.New("session: nil delete context")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !validSessionID(id) {
+		return false, nil
+	}
+
+	unlockID, err := r.lockSessionIDContext(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	defer unlockID()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	r.mu.Lock()
+	_, inUse := r.open[id]
+	r.mu.Unlock()
+	if inUse {
+		return false, nil
+	}
+
+	dir := filepath.Join(r.root, id)
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("session: inspect empty candidate %s: %w", id, err)
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	storeLock, err := acquireDirLock(dir)
+	if errors.Is(err, ErrStoreLocked) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("session: lock empty candidate %s: %w", id, err)
+	}
+	locked := true
+	defer func() {
+		if locked {
+			_ = releaseDirLock(storeLock)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	dataPath := resolveDataFilePath(dir)
+	if !isEmptySessionData(dataPath, id) {
+		return false, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, fmt.Errorf("session: inspect empty candidate %s: %w", id, err)
+	}
+	for _, entry := range entries {
+		if entry.Name() == "lock" || entry.Name() == filepath.Base(dataPath) {
+			entryInfo, err := entry.Info()
+			if err != nil {
+				return false, fmt.Errorf("session: inspect empty candidate entry %s/%s: %w", id, entry.Name(), err)
+			}
+			if !entryInfo.Mode().IsRegular() {
+				return false, nil
+			}
+			continue
+		}
+		// Runs, archives, and unknown sidecars are data, not cleanup debris.
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	tombstoneRoot := filepath.Join(r.root, ".repository-tombstones")
+	if err := os.MkdirAll(tombstoneRoot, 0o700); err != nil {
+		return false, fmt.Errorf("session: create tombstone dir: %w", err)
+	}
+	tombstone, err := os.MkdirTemp(tombstoneRoot, "deleted-")
+	if err != nil {
+		return false, fmt.Errorf("session: reserve delete tombstone: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, errors.Join(err, wrapRepositoryCleanupError("remove unused delete tombstone", os.RemoveAll(tombstone)))
+	}
+	if err := os.Rename(dir, filepath.Join(tombstone, "store")); err != nil {
+		_ = os.RemoveAll(tombstone)
+		return false, fmt.Errorf("session: detach empty session %s: %w", id, err)
+	}
+	unlockErr := releaseDirLock(storeLock)
+	locked = false
+	removeErr := os.RemoveAll(tombstone)
+	if err := errors.Join(
+		wrapRepositoryCleanupError("release deleted store lock", unlockErr),
+		wrapRepositoryCleanupError("remove deleted store", removeErr),
+	); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func isEmptySessionData(path, id string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+
+	metadataCount := 0
+	empty := true
+	lastGoodEnd, err := scanJSONL(path, func(line []byte, _ int64) bool {
+		if !empty {
+			return false
+		}
+		var rec Record
+		if err := json.Unmarshal(line, &rec); err != nil {
+			empty = false
+			return false
+		}
+		switch rec.Kind {
+		case kindMetadata:
+			metadataCount++
+			empty = metadataCount == 1 && rec.Meta != nil && rec.Meta.SessionID == id
+		case kindWorkspace:
+			empty = metadataCount == 1 && rec.Ws != nil && rec.Ws.Path != ""
+		default:
+			empty = false
+		}
+		return empty
+	})
+	return err == nil && empty && metadataCount == 1 && info.Size() == lastGoodEnd
+}
+
 // Delete 删除会话。判定顺序：
 //  1. open 缓存中存在 → ErrSessionInUse（打开着的 Store 不允许删文件）；
 //  2. 存在 <root>/<id> → os.RemoveAll 整目录（含其 archive）；
