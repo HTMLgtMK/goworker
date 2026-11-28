@@ -255,10 +255,11 @@ func (p *AgentPlugin) handleNew(ctx *model.Context) error {
 			}
 		}
 		resources := p.refreshResources()
-		newID, rollback, err := p.createBoundSessionWithResources(cwd, resources)
+		newID, rollback, err := p.createPendingBoundSession(cwd, resources)
 		if err != nil {
 			return fmt.Errorf("agent: /new create session: %w", err)
 		}
+		defer p.releasePendingSession(newID)
 		newRT := p.manager.Get(newID)
 		if newRT == nil {
 			rollbackErr := rollback()

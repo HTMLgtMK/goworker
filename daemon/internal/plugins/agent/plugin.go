@@ -104,13 +104,20 @@ type AgentPlugin struct {
 
 	// suspendMu/suspendedReaps 记录引用归零但仍有活动 run 的会话。run 终态回调
 	// 仅对台账中的会话重试收口，避免普通 run 结束时误释放 current 会话。
-	// lifecycleMu serializes binding changes, delayed reaping, and run completion handling.
-	lifecycleMu    sync.Mutex
-	suspendMu      sync.Mutex
-	suspendedReaps map[string]struct{}
+	// lifecycleMu serializes binding changes, provisional/current publication, delayed reaping, and run completion handling.
+	lifecycleMu     sync.Mutex
+	suspendMu       sync.Mutex
+	suspendedReaps  map[string]struct{}
+	pendingSessions map[string]struct{}
 
 	// bgFinalizers 计数插件派生的后台收尾任务。Stop 在关闭 memory 前等待它们完成。
 	bgFinalizers sync.WaitGroup
+
+	sessionCleanupMu      sync.Mutex
+	sessionCleanupCancel  context.CancelFunc
+	sessionCleanupStarted bool
+	sessionCleanupStopped bool
+	sessionCleanupWG      sync.WaitGroup
 }
 
 // NewPlugin builds the agent from injected runtime configuration and host paths. Session
@@ -193,6 +200,7 @@ func (p *AgentPlugin) swapCurrentRuntime(next *runtimeagent.SessionRuntime) erro
 	}
 
 	previous = p.current.Swap(next)
+	delete(p.pendingSessions, next.ID)
 	if previous == nil || previous == next {
 		return nil
 	}
@@ -449,12 +457,32 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	return nil
 }
 
-func (p *AgentPlugin) Start() error { return nil }
+func (p *AgentPlugin) Start() error {
+	p.sessionCleanupMu.Lock()
+	defer p.sessionCleanupMu.Unlock()
+	if p.sessionCleanupStopped {
+		return fmt.Errorf("agent: cannot start session cleanup after stop")
+	}
+	if p.sessionCleanupStarted {
+		return nil
+	}
+	p.sessionCleanupStarted = true
+	if p.repo == nil {
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p.sessionCleanupCancel = cancel
+	p.sessionCleanupWG.Add(1)
+	go p.runSessionCleanup(ctx)
+	return nil
+}
 
 // Stop 先关闭维护请求入口，取消并等待所有 run，再等待已登记的维护请求和后台
 // 固化，随后关闭 MCP、memory、store 与 repository。等待均为协作式；不能在 run
 // 仍可能写 store 时超时后强行关闭资源。外部工具需自行配置超时以保证收敛。
 func (p *AgentPlugin) Stop() error {
+	p.stopSessionCleanup()
 	// Serialize admission closure with title-store resolution: once closed, no adapter
 	// can pass its guard and then reopen a repository store afterward.
 	p.lifecycleMu.Lock()
@@ -602,6 +630,32 @@ func (p *AgentPlugin) persistToolAllowRule(rule sandbox.ToolAllowRule) error {
 	return nil
 }
 
+func (p *AgentPlugin) createBoundaryStore() *session.Store {
+	if p.repo == nil {
+		return nil
+	}
+	// Hold lifecycleMu from before persistence becomes visible until the provisional
+	// reference is published. Cleanup uses the same lock, so it cannot observe the
+	// directory in the create-to-reference gap.
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+
+	store := p.openSessionStore(p.currentSession() == nil)
+	if store != nil {
+		if p.pendingSessions == nil {
+			p.pendingSessions = make(map[string]struct{})
+		}
+		p.pendingSessions[store.SessionID()] = struct{}{}
+	}
+	return store
+}
+
+func (p *AgentPlugin) releasePendingSession(sessionID string) {
+	p.lifecycleMu.Lock()
+	delete(p.pendingSessions, sessionID)
+	p.lifecycleMu.Unlock()
+}
+
 func (p *AgentPlugin) startSession() {
 	p.startSessionMu.Lock()
 	defer p.startSessionMu.Unlock()
@@ -630,14 +684,9 @@ func (p *AgentPlugin) startSession() {
 		}
 	}
 
-	// ② 解析本会话边界的 store：首个边界（Init，current 尚为 nil）对已有 legacy
-	// 槽原地挂载，维持旧版「打开 <dir>/current.jsonl」的启动行为（用户数据不动）；
-	// /new 驱动的边界一律 Create 独立目录新会话（新会话一律进 <root>/<id>/，
-	// repository 的创建规则）。打开/创建失败降级纯内存。
-	var st *session.Store
-	if p.repo != nil {
-		st = p.openSessionStore(p.currentSession() == nil)
-	}
+	// ② 解析本会话边界的 store。创建与临时生命周期引用在同一 lifecycle 事务内，
+	// 清理器无法回收尚未绑定、尚未成为 current 的新会话。
+	st := p.createBoundaryStore()
 
 	// 启动恢复扫描（「Daemon 重启后」）：本会话边界的 store 若挂着上一进程遗留
 	// 的非终态 run journal（runs/*.jsonl 末记录 queued/running），追加 interrupted
@@ -723,6 +772,7 @@ func (p *AgentPlugin) startSession() {
 		rt.DeclareCWD(carriedCwd, nil)
 	}
 	if err := p.swapCurrentRuntime(rt); err != nil {
+		p.releasePendingSession(id)
 		slog.Debug("session: keep previous runtime registered", "id", rt.ID, "err", err)
 	}
 	// s 即刚注册进 current runtime 的会话本体（等价 p.currentSession().Session()）。

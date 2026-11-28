@@ -10,13 +10,14 @@ import (
 )
 
 var (
-	ErrAlreadyExists = errors.New("ai-session: session already exists")
-	ErrNotFound      = errors.New("ai-session: session not found")
-	ErrIDMismatch    = errors.New("ai-session: storage returned a different session ID")
-	ErrDuplicate     = errors.New("ai-session: storage returned duplicate session IDs")
-	ErrClosed        = errors.New("ai-session: manager is closed")
-	ErrInProgress    = errors.New("ai-session: session lifecycle operation is in progress")
-	ErrNilContext    = errors.New("ai-session: nil context")
+	ErrAlreadyExists                = errors.New("ai-session: session already exists")
+	ErrNotFound                     = errors.New("ai-session: session not found")
+	ErrIDMismatch                   = errors.New("ai-session: storage returned a different session ID")
+	ErrDuplicate                    = errors.New("ai-session: storage returned duplicate session IDs")
+	ErrClosed                       = errors.New("ai-session: manager is closed")
+	ErrInProgress                   = errors.New("ai-session: session lifecycle operation is in progress")
+	ErrNilContext                   = errors.New("ai-session: nil context")
+	ErrConditionalDeleteUnsupported = errors.New("ai-session: storage does not support conditional deletion")
 )
 
 const defaultMaxIDAttempts = 8
@@ -31,6 +32,12 @@ type Storage interface {
 	Get(context.Context, ID) (Session, error)
 	List(context.Context) ([]Session, error)
 	Delete(context.Context, ID) error
+}
+
+// ConditionalEmptyDeleter removes a session only when its persisted contents are empty.
+// The result is true if persistence was detached, even when post-delete cleanup returns an error.
+type ConditionalEmptyDeleter interface {
+	DeleteIfEmpty(context.Context, ID) (bool, error)
 }
 
 // CreateOptions contains only protocol- and business-neutral session metadata.
@@ -265,6 +272,46 @@ func (m *SessionManager) Get(ctx context.Context, id ID) (Session, error) {
 		return Session{}, fmt.Errorf("ai-session: storage returned invalid ID for %q: %w", id, err)
 	}
 	return cloneSession(got), nil
+}
+
+// DeleteIfEmpty conditionally removes persisted empty state and its registered snapshot
+// as one visibility transaction. Get/List and other lifecycle operations cannot observe
+// the interval between persistence detach and registry revocation.
+func (m *SessionManager) DeleteIfEmpty(ctx context.Context, id ID) (bool, error) {
+	if err := validateContext(ctx); err != nil {
+		return false, err
+	}
+	if err := id.Validate(); err != nil {
+		return false, err
+	}
+	deleter, ok := m.storage.(ConditionalEmptyDeleter)
+	if !ok {
+		return false, ErrConditionalDeleteUnsupported
+	}
+
+	m.visibility.Lock()
+	defer m.visibility.Unlock()
+
+	// Keep Close's WaitGroup admission ordered with its closed transition.
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return false, ErrClosed
+	}
+	m.inFlight.Add(1)
+	m.mu.Unlock()
+	defer m.inFlight.Done()
+
+	deleted, err := deleter.DeleteIfEmpty(ctx, id)
+	if deleted {
+		m.mu.Lock()
+		delete(m.registry, id)
+		m.mu.Unlock()
+	}
+	if err != nil {
+		return deleted, fmt.Errorf("ai-session: delete empty session %q: %w", id, err)
+	}
+	return deleted, nil
 }
 
 // AbandonCreated removes only the exact immutable snapshot returned by Create.
