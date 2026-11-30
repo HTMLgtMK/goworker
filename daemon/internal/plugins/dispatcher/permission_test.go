@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	aiacp "github.com/tinguo/goworker/ai-acp"
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	dispatch "github.com/tinguo/goworker/ai-dispatch"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
@@ -65,6 +66,48 @@ func TestAskPermissionPolicy_NoSubscriberDenies(t *testing.T) {
 	}
 	if optionID != "" {
 		t.Errorf("optionID = %q, want empty", optionID)
+	}
+}
+
+func TestAskPermissionPolicy_PreservesWorkerInput(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	received := make(chan protocol.PermissionRequest, 1)
+	observer := newACPPeer(t, func(req protocol.PermissionRequest) (any, error) {
+		received <- req
+		return protocol.SelectedPermissionOutcome("allow_once"), nil
+	})
+	p.addACPRoute("task_precision", acpRoute{server: observer, sessionID: "observer-session"})
+
+	workerEnd, clientEnd := net.Pipe()
+	client, err := aiacp.NewClient("worker", clientEnd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	client.SetCallbacks(aiacp.ClientCallbacks{OnPermission: p.askPermissionPolicy("task_precision")})
+	worker := protocol.NewConn(workerEnd)
+	go func() { _ = worker.Serve() }()
+	t.Cleanup(func() { _ = worker.Close() })
+
+	request := testPermissionRequest()
+	request.SessionID = "worker-session"
+	request.ToolCall.RawInput = json.RawMessage(`{"id":9007199254740993,"nested":[-9007199254740993,1.234567890123456789]}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var response protocol.PermissionResponse
+	if err := worker.Call(ctx, protocol.MethodSessionRequestPermission, request, &response); err != nil {
+		t.Fatalf("worker permission request: %v", err)
+	}
+	if response.Outcome.OptionID != "allow_once" {
+		t.Fatalf("outcome = %+v", response.Outcome)
+	}
+	select {
+	case got := <-received:
+		if got.SessionID != "observer-session" || string(got.ToolCall.RawInput) != string(request.ToolCall.RawInput) {
+			t.Fatalf("forwarded session = %q, input = %s", got.SessionID, got.ToolCall.RawInput)
+		}
+	default:
+		t.Fatal("observer did not receive permission")
 	}
 }
 

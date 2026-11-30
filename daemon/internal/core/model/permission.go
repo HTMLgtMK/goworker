@@ -14,6 +14,7 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/tinguo/goworker/ai-acp/protocol"
@@ -36,18 +37,8 @@ type PermissionAsker interface {
 // PermissionFromInterrupt 把一次 HITL 中断译成 ACP 授权请求。
 // sessionID 由 RequestPermission 填进请求（这里留空，避免两处真相）。
 //
-// 呈现取舍：title 用 Command 而非 Description —— 用户要判断的是"这条命令能不能
-// 跑"，risk_reason 是判断依据，拼进 title 的副行（webview 按单行渲染，多行会被
-// 压扁）；裸工具名不含信息量，拿它当标题等于让用户盲签。命令为空（非 bash 类
-// 工具）才退到 ToolName。
+// title 和 name 使用工具的 function name；参数和风险信息独立透传。
 func PermissionFromInterrupt(req *hitl.InterruptRequest) protocol.PermissionRequest {
-	title := req.Command
-	if title == "" {
-		title = req.ToolName
-	}
-	if req.RiskReason != "" {
-		title = title + "\n" + req.RiskReason
-	}
 	options := []protocol.PermissionOption{
 		{OptionID: hitlOptionAllow, Name: "Allow once", Kind: "allow_once"},
 		{OptionID: hitlOptionReject, Name: "Reject", Kind: "reject_once"},
@@ -60,10 +51,43 @@ func PermissionFromInterrupt(req *hitl.InterruptRequest) protocol.PermissionRequ
 	return protocol.PermissionRequest{
 		ToolCall: protocol.ToolCallInfo{
 			ToolCallID: req.ID,
-			Title:      title,
+			Title:      req.ToolName,
+			Name:       req.ToolName,
+			RawInput:   permissionRawInput(req),
+			Meta:       permissionMeta(req),
 		},
 		Options: options,
 	}
+}
+
+func permissionRawInput(req *hitl.InterruptRequest) json.RawMessage {
+	if req.Command == "" {
+		return nil
+	}
+	if req.ToolName != "bash" && json.Valid([]byte(req.Command)) {
+		return json.RawMessage(req.Command)
+	}
+	// Marshaling a string or a map of strings cannot fail.
+	var input any = req.Command
+	if req.ToolName == "bash" {
+		input = map[string]string{"command": req.Command}
+	}
+	encoded, _ := json.Marshal(input)
+	return encoded
+}
+
+func permissionMeta(req *hitl.InterruptRequest) map[string]any {
+	risk := make(map[string]string)
+	if req.RiskReason != "" {
+		risk["riskReason"] = req.RiskReason
+	}
+	if req.RiskLevel != "" {
+		risk["riskLevel"] = req.RiskLevel
+	}
+	if len(risk) == 0 {
+		return nil
+	}
+	return map[string]any{"goworker": risk}
 }
 
 // DecisionFromOption 把用户选中的 optionId 译回 hitl.Decision。

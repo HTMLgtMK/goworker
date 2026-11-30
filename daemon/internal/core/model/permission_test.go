@@ -3,7 +3,6 @@ package model
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/tinguo/goworker/ai-acp/protocol"
@@ -23,7 +22,7 @@ func (s *stubAsker) RequestPermission(_ context.Context, sessionID string, req p
 	return s.optionID, s.err
 }
 
-func TestPermissionFromInterrupt_UsesCommandAsTitle(t *testing.T) {
+func TestPermissionFromInterrupt_UsesToolNameAsTitle(t *testing.T) {
 	req := &hitl.InterruptRequest{
 		ID:         "req-1",
 		ToolName:   "bash",
@@ -35,12 +34,8 @@ func TestPermissionFromInterrupt_UsesCommandAsTitle(t *testing.T) {
 	if got.ToolCall.ToolCallID != "req-1" {
 		t.Errorf("toolCallId = %q, want req-1", got.ToolCall.ToolCallID)
 	}
-	// 标题必须带命令本身：用户判断的是"这条命令能不能跑"，裸工具名等于盲签。
-	if !strings.Contains(got.ToolCall.Title, "rm -rf build/") {
-		t.Errorf("title %q 未包含命令", got.ToolCall.Title)
-	}
-	if !strings.Contains(got.ToolCall.Title, "destructive command") {
-		t.Errorf("title %q 未包含风险原因", got.ToolCall.Title)
+	if got.ToolCall.Title != "bash" {
+		t.Errorf("title = %q, want bash", got.ToolCall.Title)
 	}
 	// sessionID 留给 RequestPermission 填，翻译层不该自作主张。
 	if got.SessionID != "" {
@@ -49,7 +44,7 @@ func TestPermissionFromInterrupt_UsesCommandAsTitle(t *testing.T) {
 }
 
 func TestPermissionFromInterrupt_FallsBackToToolName(t *testing.T) {
-	// 非 bash 工具没有 command 字段，退到工具名而不是给出空标题。
+	// 参数为空时标题仍为工具名。
 	got := PermissionFromInterrupt(&hitl.InterruptRequest{ID: "req-2", ToolName: "mcp_write"})
 	if got.ToolCall.Title != "mcp_write" {
 		t.Errorf("title = %q, want mcp_write", got.ToolCall.Title)

@@ -79,8 +79,12 @@ func (h *lifecycleHandler) Prompt(ctx context.Context, sessionID string, prompt 
 		return protocol.StopCancelled, nil
 	}
 	option, err := reporter.RequestPermission(ctx, sessionID, protocol.PermissionRequest{
-		ToolCall: protocol.ToolCallInfo{ToolCallID: "tool-1", Title: "shell"},
-		Options:  []protocol.PermissionOption{{OptionID: "allow", Kind: "allow_once"}},
+		ToolCall: protocol.ToolCallInfo{
+			ToolCallID: "tool-1", Title: "shell", Name: "bash",
+			RawInput: json.RawMessage(`{"command":"ls","accountId":9007199254740993}`),
+			Meta:     map[string]any{"goworker": map[string]any{"riskReason": "review"}},
+		},
+		Options: []protocol.PermissionOption{{OptionID: "allow", Kind: "allow_once"}},
 	})
 	if err != nil {
 		return "", err
@@ -147,13 +151,15 @@ func TestClientServerSessionLifecycleAndPermission(t *testing.T) {
 
 	var update protocol.SessionUpdate
 	var updateMu sync.Mutex
+	permissions := make(chan protocol.PermissionRequest, 1)
 	client.SetCallbacks(ClientCallbacks{
 		OnUpdate: func(value protocol.SessionUpdate) {
 			updateMu.Lock()
 			update = value
 			updateMu.Unlock()
 		},
-		OnPermission: func(context.Context, protocol.PermissionRequest) (string, error) {
+		OnPermission: func(_ context.Context, req protocol.PermissionRequest) (string, error) {
+			permissions <- req
 			return "allow", nil
 		},
 	})
@@ -163,6 +169,33 @@ func TestClientServerSessionLifecycleAndPermission(t *testing.T) {
 	}
 	if stop != protocol.StopEndTurn {
 		t.Fatalf("stop reason = %q, want %q", stop, protocol.StopEndTurn)
+	}
+	select {
+	case permission := <-permissions:
+		encoded, err := json.Marshal(permission)
+		if err != nil {
+			t.Fatalf("marshal forwarded permission: %v", err)
+		}
+		var forwarded struct {
+			ToolCall struct {
+				RawInput struct {
+					Command   string      `json:"command"`
+					AccountID json.Number `json:"accountId"`
+				} `json:"rawInput"`
+			} `json:"toolCall"`
+		}
+		if err := json.Unmarshal(encoded, &forwarded); err != nil {
+			t.Fatalf("decode forwarded permission: %v", err)
+		}
+		if permission.SessionID != sessionID || permission.ToolCall.Name != "bash" || forwarded.ToolCall.RawInput.Command != "ls" || forwarded.ToolCall.RawInput.AccountID != "9007199254740993" {
+			t.Fatalf("forwarded permission = %s", encoded)
+		}
+		meta, ok := permission.ToolCall.Meta["goworker"].(map[string]any)
+		if !ok || meta["riskReason"] != "review" {
+			t.Fatalf("permission meta = %#v", permission.ToolCall.Meta)
+		}
+	default:
+		t.Fatal("permission callback not received")
 	}
 	updateMu.Lock()
 	defer updateMu.Unlock()

@@ -376,7 +376,15 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
 | 方法/通知 | 说明 |
 |---|---|
 | `session/update`（通知） | 流式增量：`agent_message_chunk` / `agent_thought_chunk`（thinking）/ `tool_call` / `tool_call_update`（状态 pending→completed） |
-| `session/request_permission`（请求） | HITL 唯一出口：params 含 `sessionId` / `toolCall{toolCallId,title}` / `options[{optionId,...}]`；客户端弹对话框，返回选中的 optionId；超时/取消一律按拒绝语义 |
+| `session/request_permission`（请求） | params 含 `sessionId` / `toolCall` / `options[{optionId,...}]`；客户端弹对话框，返回选中的 optionId；超时/取消一律按拒绝语义 |
+
+`toolCall` 的 `toolCallId` 是本次审批 ID；`title` 和 `name` 均为工具的 function name，不拼接参数或风险原因。其他字段均可选：
+
+- `name`：原始工具名，设备工具保留 `sys_` 前缀；它不是展示标题。
+- `rawInput`：工具参数。bash 使用 `{"command":"原始命令"}`；其他工具的合法 JSON 直接作为 JSON 值发送，无法解析时保留原始字符串；没有输入时省略。
+- `_meta.goworker.riskReason` / `_meta.goworker.riskLevel`：独立的风险原因和等级，缺失时省略。
+
+例如 `toolCall` 可以是 `{"toolCallId":"req-1","title":"bash","name":"bash","rawInput":{"command":"ls"},"_meta":{"goworker":{"riskReason":"review","riskLevel":"high"}}}`。客户端应使用结构化字段展示参数和风险信息；没有匹配工具 schema 时展示原始参数。仅显示 `title` 的旧客户端无法展示参数及风险原因。`sys_` 仅针对已知设备工具的 schema 查找做前缀映射，不修改原始名称。审批响应仍然只携带 optionId，本次不增加编辑能力。
 
 ## 线程模型
 
