@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -41,6 +42,17 @@ type Metadata struct {
 // 非 Unix 平台使用无锁实现，不返回此错误。
 var ErrStoreLocked = errors.New("session: store is locked by another holder")
 
+var (
+	ErrStoreClosed          = errors.New("session: store is closed")
+	ErrSessionArchived      = errors.New("session: archived session is read-only")
+	ErrScopedRuleExists     = errors.New("session: scoped rule already exists")
+	ErrScopedRuleMissing    = errors.New("session: scoped rule does not exist")
+	ErrSecurityStateInvalid = errors.New("session: security state is invalid; refusing security mutations")
+	ErrStorePoisoned        = errors.New("session: store is unusable after an uncertain append")
+)
+
+const securityPoisonMarker = ".security-state-poisoned"
+
 // Store 管理会话的 jsonl 持久化存储。
 type Store struct {
 	mu sync.Mutex
@@ -50,6 +62,10 @@ type Store struct {
 
 	file *os.File // 追加写入句柄，Open 后保持打开
 	lock *os.File // 跨进程文件锁句柄（flock on <dir>/lock，unix；非 unix 恒 nil）
+
+	appendPoisoned bool
+	appendBlocked  bool
+	syncAppend     func() error // nil uses file.Sync; injectable for storage-failure tests
 
 	recs         []Record // 全部记录（仅加载时填充，后续追加写文件不维护内存全量——但为了回溯便捷保留）
 	metadata     Metadata
@@ -101,12 +117,27 @@ func Open(dir string) (*Store, error) {
 		return nil, fmt.Errorf("session: restrict file %s: %w", path, err)
 	}
 
-	// 崩溃恢复：文件在最后一条合法记录之后还有剩余字节 → 末尾是无法解析的
-	// 尾行（appendRecord 单次 Write 写到一半崩溃留下的部分行）→ 截断回最后
-	// 一条合法记录并落盘。lastGoodEnd 语义保证只有「坏行是最后一行」才触发：
-	// 中部坏行之后还有合法记录时 lastGoodEnd == 文件大小，不截断——中部坏行
-	// 维持 loadRecords 的跳过语义不动（纯追加原则，文件头注释）。
-	if info, statErr := f.Stat(); statErr == nil && info.Size() > lastGoodEnd {
+	// Preserve a malformed tail when valid security history precedes it; otherwise
+	// retain the legacy partial-tail repair without risking restoration of a grant.
+	hasMalformedRecord := false
+	hasSecurityHistory := false
+	for _, rec := range recs {
+		switch rec.Kind {
+		case kindSecurityInvalid:
+			hasMalformedRecord = true
+		case kindSecurityState, kindSecurityRule:
+			hasSecurityHistory = true
+		}
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		_ = releaseDirLock(lock)
+		return nil, fmt.Errorf("session: stat file %s: %w", path, err)
+	}
+	malformedTail := hasMalformedRecord && info.Size() > lastGoodEnd
+	preserveMalformedTail := malformedTail && hasSecurityHistory
+	if info.Size() > lastGoodEnd && !preserveMalformedTail {
 		if truncErr := f.Truncate(lastGoodEnd); truncErr != nil {
 			f.Close()
 			_ = releaseDirLock(lock)
@@ -118,6 +149,13 @@ func Open(dir string) (*Store, error) {
 			return nil, fmt.Errorf("session: sync repaired tail %s: %w", path, syncErr)
 		}
 		slog.Warn("session: repaired partial tail", "path", path, "offset", lastGoodEnd)
+	}
+
+	poisoned, err := securityAppendPoisoned(dir)
+	if err != nil {
+		_ = f.Close()
+		_ = releaseDirLock(lock)
+		return nil, fmt.Errorf("session: check security poison marker: %w", err)
 	}
 
 	metadata, hasMetadata := metadataFromRecords(recs)
@@ -140,12 +178,14 @@ func Open(dir string) (*Store, error) {
 	}
 
 	s := &Store{
-		path:         path,
-		dir:          dir,
-		file:         f,
-		recs:         recs,
-		metadata:     metadata,
-		titleVersion: titleFromRecords(recs).Version,
+		path:           path,
+		dir:            dir,
+		file:           f,
+		appendPoisoned: poisoned,
+		appendBlocked:  preserveMalformedTail,
+		recs:           recs,
+		metadata:       metadata,
+		titleVersion:   titleFromRecords(recs).Version,
 	}
 	if needsMetadata {
 		// Metadata is append-only and written exactly once. Old files are
@@ -582,6 +622,227 @@ func (s *Store) Archived() bool {
 	return archivedFromRecords(s.recs)
 }
 
+// SetApprovalMode appends a versioned session approval mode record.
+func (s *Store) SetApprovalMode(mode ApprovalMode) error {
+	if !validApprovalMode(mode) {
+		return fmt.Errorf("session: invalid approval mode %q", mode)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if archivedFromRecords(s.recs) {
+		return ErrSessionArchived
+	}
+	if s.file == nil {
+		return ErrStoreClosed
+	}
+	if s.appendPoisoned {
+		return ErrStorePoisoned
+	}
+	state, valid := replaySecurityState(s.recs)
+	if !valid {
+		return ErrSecurityStateInvalid
+	}
+	if state.Revision == ^uint64(0) {
+		return fmt.Errorf("session: security revision exhausted")
+	}
+	rec := newSecurityStateRecord(state.Revision+1, mode, time.Now())
+	if err := s.appendRecord(rec); err != nil {
+		return fmt.Errorf("session: persist approval mode: %w", err)
+	}
+	s.recs = append(s.recs, rec)
+	return nil
+}
+
+// AddScopedRule appends a validated session-only authorization grant.
+func (s *Store) AddScopedRule(rule ScopedRule) error {
+	if err := validateScopedRule(rule); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if archivedFromRecords(s.recs) {
+		return ErrSessionArchived
+	}
+	if s.file == nil {
+		return ErrStoreClosed
+	}
+	if s.appendPoisoned {
+		return ErrStorePoisoned
+	}
+	state, valid := replaySecurityState(s.recs)
+	if !valid {
+		return ErrSecurityStateInvalid
+	}
+	for _, existing := range state.Rules {
+		if existing.ID == rule.ID {
+			return ErrScopedRuleExists
+		}
+	}
+	if state.Revision == ^uint64(0) {
+		return fmt.Errorf("session: security revision exhausted")
+	}
+	rule = cloneScopedRule(rule)
+	rule.CreatedAt = time.Now()
+	rec := newSecurityRuleRecord(state.Revision+1, "grant", rule, rule.CreatedAt)
+	if err := s.appendRecord(rec); err != nil {
+		return fmt.Errorf("session: persist scoped rule %s: %w", rule.ID, err)
+	}
+	s.recs = append(s.recs, rec)
+	return nil
+}
+
+// RevokeScopedRule appends a tombstone for an active session-only authorization.
+func (s *Store) RevokeScopedRule(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("session: scoped rule id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if archivedFromRecords(s.recs) {
+		return ErrSessionArchived
+	}
+	if s.file == nil {
+		return ErrStoreClosed
+	}
+	if s.appendPoisoned {
+		return ErrStorePoisoned
+	}
+	state, valid := replaySecurityState(s.recs)
+	if !valid {
+		return ErrSecurityStateInvalid
+	}
+
+	found := false
+	for _, existing := range state.Rules {
+		if existing.ID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ErrScopedRuleMissing
+	}
+	if state.Revision == ^uint64(0) {
+		return fmt.Errorf("session: security revision exhausted")
+	}
+	rec := newSecurityRuleRecord(state.Revision+1, "revoke", ScopedRule{ID: id}, time.Now())
+	if err := s.appendRecord(rec); err != nil {
+		return fmt.Errorf("session: revoke scoped rule %s: %w", id, err)
+	}
+	s.recs = append(s.recs, rec)
+	return nil
+}
+
+// SecurityState returns a defensive copy of the latest valid session security state.
+// Missing or invalid records leave the approval mode at Manual and never grant access.
+func (s *Store) SecurityState() SecurityState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.appendPoisoned {
+		return SecurityState{ApprovalMode: ApprovalModeManual}
+	}
+	return securityStateFromRecords(s.recs)
+}
+
+func validApprovalMode(mode ApprovalMode) bool {
+	return mode == ApprovalModeManual || mode == ApprovalModeAcceptEdits || mode == ApprovalModeAuto
+}
+
+func validateScopedRule(rule ScopedRule) error {
+	if strings.TrimSpace(rule.ID) == "" || rule.ID != strings.TrimSpace(rule.ID) || len(rule.ID) > 256 {
+		return fmt.Errorf("session: scoped rule id is required and must be at most 256 bytes")
+	}
+	if strings.TrimSpace(rule.ToolID) == "" || rule.ToolID != strings.TrimSpace(rule.ToolID) || len(rule.ToolID) > 256 {
+		return fmt.Errorf("session: scoped rule tool id is required and must be at most 256 bytes")
+	}
+	if strings.TrimSpace(rule.Risk) == "" || rule.Risk != strings.TrimSpace(rule.Risk) || len(rule.Risk) > 64 {
+		return fmt.Errorf("session: scoped rule risk is required and must be at most 64 bytes")
+	}
+	if len(rule.Scope) == 0 || len(rule.Scope) > 64*1024 {
+		return fmt.Errorf("session: scoped rule scope must be a JSON object under 64 KiB")
+	}
+	var scope map[string]json.RawMessage
+	if err := json.Unmarshal(rule.Scope, &scope); err != nil || scope == nil {
+		return fmt.Errorf("session: scoped rule scope must be a JSON object")
+	}
+	if len(rule.Effects) > 64 {
+		return fmt.Errorf("session: scoped rule has too many effects")
+	}
+	for _, effect := range rule.Effects {
+		if strings.TrimSpace(effect) == "" || len(effect) > 128 {
+			return fmt.Errorf("session: scoped rule effect must be non-empty and at most 128 bytes")
+		}
+	}
+	return nil
+}
+
+func securityStateFromRecords(recs []Record) SecurityState {
+	state, _ := replaySecurityState(recs)
+	return state
+}
+
+func replaySecurityState(recs []Record) (SecurityState, bool) {
+	state := SecurityState{ApprovalMode: ApprovalModeManual}
+	rules := make(map[string]ScopedRule)
+	for _, rec := range recs {
+		switch rec.Kind {
+		case kindSecurityInvalid:
+			return SecurityState{ApprovalMode: ApprovalModeManual}, false
+		case kindSecurityState:
+			if rec.Security == nil || rec.Security.Version != 1 || !validApprovalMode(rec.Security.ApprovalMode) ||
+				rec.Security.Revision <= state.Revision || rec.Security.CreatedAt.IsZero() {
+				return SecurityState{ApprovalMode: ApprovalModeManual}, false
+			}
+			state.ApprovalMode = rec.Security.ApprovalMode
+			state.Revision = rec.Security.Revision
+		case kindSecurityRule:
+			if rec.Rule == nil || rec.Rule.Version != 1 || rec.Rule.Revision <= state.Revision || rec.Rule.CreatedAt.IsZero() {
+				return SecurityState{ApprovalMode: ApprovalModeManual}, false
+			}
+			switch rec.Rule.Action {
+			case "grant":
+				rule := ScopedRule{
+					ID: rec.Rule.RuleID, ToolID: rec.Rule.ToolID,
+					Scope: append(json.RawMessage(nil), rec.Rule.Scope...),
+					Risk:  rec.Rule.Risk, Effects: append([]string(nil), rec.Rule.Effects...),
+					CreatedAt: rec.Rule.CreatedAt,
+				}
+				if validateScopedRule(rule) != nil {
+					return SecurityState{ApprovalMode: ApprovalModeManual}, false
+				}
+				if _, exists := rules[rule.ID]; exists {
+					return SecurityState{ApprovalMode: ApprovalModeManual}, false
+				}
+				rules[rule.ID] = rule
+			case "revoke":
+				if rec.Rule.RuleID == "" || rec.Rule.RuleID != strings.TrimSpace(rec.Rule.RuleID) ||
+					rec.Rule.ToolID != "" || len(rec.Rule.Scope) != 0 || rec.Rule.Risk != "" || len(rec.Rule.Effects) != 0 {
+					return SecurityState{ApprovalMode: ApprovalModeManual}, false
+				}
+				if _, ok := rules[rec.Rule.RuleID]; !ok {
+					return SecurityState{ApprovalMode: ApprovalModeManual}, false
+				}
+				delete(rules, rec.Rule.RuleID)
+			default:
+				return SecurityState{ApprovalMode: ApprovalModeManual}, false
+			}
+			state.Revision = rec.Rule.Revision
+		}
+	}
+	state.Rules = make([]ScopedRule, 0, len(rules))
+	for _, rule := range rules {
+		state.Rules = append(state.Rules, cloneScopedRule(rule))
+	}
+	slices.SortFunc(state.Rules, func(a, b ScopedRule) int { return strings.Compare(a.ID, b.ID) })
+	return state, true
+}
+
+func cloneScopedRule(rule ScopedRule) ScopedRule {
+	rule.Scope = append(json.RawMessage(nil), rule.Scope...)
+	rule.Effects = append([]string(nil), rule.Effects...)
+	return rule
+}
+
 // Title 返回最后一条 title 记录，没有则零值。
 func (s *Store) Title() TitleState {
 	s.mu.Lock()
@@ -777,18 +1038,100 @@ func restrictArchivePermissions(dir string) error {
 // appendRecord 将一条记录序列化后追加到文件末尾并 fsync。
 // 调用方必须持有 s.mu。
 func (s *Store) appendRecord(r Record) error {
+	if s.file == nil {
+		return ErrStoreClosed
+	}
+	if s.appendPoisoned {
+		return ErrStorePoisoned
+	}
+	if s.appendBlocked {
+		return ErrSecurityStateInvalid
+	}
 	data, err := json.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("marshal record: %w", err)
 	}
 	data = append(data, '\n')
-	if _, err := s.file.Write(data); err != nil {
-		return fmt.Errorf("write record: %w", err)
+	offset, err := s.file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return fmt.Errorf("locate append offset: %w", err)
 	}
-	if err := s.file.Sync(); err != nil {
-		return fmt.Errorf("sync after write: %w", err)
+	n, writeErr := s.file.Write(data)
+	if writeErr != nil {
+		return s.rollbackFailedAppend(offset, fmt.Errorf("write record: %w", writeErr))
+	}
+	if n != len(data) {
+		return s.rollbackFailedAppend(offset, fmt.Errorf("write record: %w", io.ErrShortWrite))
+	}
+
+	var syncErr error
+	if s.syncAppend != nil {
+		syncErr = s.syncAppend()
+	} else {
+		syncErr = s.file.Sync()
+	}
+	if syncErr != nil {
+		return s.rollbackFailedAppend(offset, fmt.Errorf("sync after write: %w", syncErr))
 	}
 	return nil
+}
+
+func (s *Store) rollbackFailedAppend(offset int64, appendErr error) error {
+	if err := s.file.Truncate(offset); err != nil {
+		return s.poisonAfterFailedRollback(appendErr, fmt.Errorf("truncate failed: %w", err))
+	}
+	if err := s.file.Sync(); err != nil {
+		return s.poisonAfterFailedRollback(appendErr, fmt.Errorf("sync rollback failed: %w", err))
+	}
+	return appendErr
+}
+
+func (s *Store) poisonAfterFailedRollback(appendErr, rollbackErr error) error {
+	s.appendPoisoned = true
+	markerErr := persistSecurityPoisonMarker(s.dir)
+	if markerErr != nil {
+		return fmt.Errorf("%w: append failed: %v; rollback failed: %v; persist fail-closed marker failed: %v", ErrStorePoisoned, appendErr, rollbackErr, markerErr)
+	}
+	return fmt.Errorf("%w: append failed: %v; rollback failed: %v", ErrStorePoisoned, appendErr, rollbackErr)
+}
+
+func securityAppendPoisoned(dir string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dir, securityPoisonMarker))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func persistSecurityPoisonMarker(dir string) error {
+	path := filepath.Join(dir, securityPoisonMarker)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return syncDirectory(dir)
+	}
+	if err != nil {
+		return err
+	}
+	if syncErr := file.Sync(); syncErr != nil {
+		_ = file.Close()
+		return syncErr
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
+}
+
+func syncDirectory(dir string) error {
+	file, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 // hasID 检查 id 是否已存在于记录的 msg/compact 节点中。
@@ -926,15 +1269,15 @@ func resolveDataFilePath(dir string) string {
 	return v2
 }
 
-// loadRecords skips malformed JSONL rows with a warning and returns the byte offset of
-// the last valid row. Open truncates only an invalid trailing row (or trailing whitespace)
-// and syncs the repair; an interior bad row followed by valid data is preserved and skipped,
-// maintaining append-only history.
+// loadRecords skips malformed JSONL rows during conversation replay, but adds an internal
+// sentinel so security replay fails closed. Open preserves malformed tails when security
+// history precedes them; otherwise it retains the legacy partial-tail repair behavior.
 func loadRecords(path string) (recs []Record, lastGoodEnd int64, err error) {
 	lastGoodEnd, err = scanJSONL(path, func(line []byte, lineEnd int64) bool {
 		var r Record
 		if uerr := json.Unmarshal(line, &r); uerr != nil {
-			slog.Warn("session: skip bad jsonl line", "err", uerr, "line_preview", truncate(string(line), 80))
+			slog.Warn("session: skip malformed jsonl row and fail closed on security replay", "err", uerr, "line_preview", truncate(string(line), 80))
+			recs = append(recs, Record{Kind: kindSecurityInvalid})
 			return false
 		}
 		recs = append(recs, r)

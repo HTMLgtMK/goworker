@@ -12,15 +12,18 @@ import (
 
 // 记录类型。
 const (
-	kindMsg        = "msg"
-	kindCompact    = "compact"
-	kindHead       = "head"
-	kindCheckpoint = "checkpoint"
-	kindCursor     = "cursor"
-	kindMetadata   = "metadata"
-	kindWorkspace  = "workspace" // 工作目录声明，读取时采用最后一条
-	kindArchived   = "archived"  // 不可逆的归档终态标记
-	kindTitle      = "title"     // 标题状态，读取时采用最后一条
+	kindMsg             = "msg"
+	kindCompact         = "compact"
+	kindHead            = "head"
+	kindCheckpoint      = "checkpoint"
+	kindCursor          = "cursor"
+	kindMetadata        = "metadata"
+	kindWorkspace       = "workspace"        // 工作目录声明，读取时采用最后一条
+	kindArchived        = "archived"         // 不可逆的归档终态标记
+	kindTitle           = "title"            // 标题状态，读取时采用最后一条
+	kindSecurityState   = "security_state"   // session 审批模式状态
+	kindSecurityRule    = "security_rule"    // session scoped rule grant/revoke event
+	kindSecurityInvalid = "security_invalid" // 内部 fail-closed replay sentinel; never serialized
 )
 
 // msgFields 真实消息（含 compact 时的保留段副本）。
@@ -94,6 +97,52 @@ type TitleState struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// ApprovalMode identifies how a session routes tool approvals.
+type ApprovalMode string
+
+const (
+	ApprovalModeManual      ApprovalMode = "manual"
+	ApprovalModeAcceptEdits ApprovalMode = "accept_edits"
+	ApprovalModeAuto        ApprovalMode = "auto"
+)
+
+// ScopedRule is an opaque, session-local authorization scope. The security engine
+// owns its interpretation; the session store only validates and persists its shape.
+type ScopedRule struct {
+	ID        string          `json:"id"`
+	ToolID    string          `json:"tool_id"`
+	Scope     json.RawMessage `json:"scope"`
+	Risk      string          `json:"risk"`
+	Effects   []string        `json:"effects,omitempty"`
+	CreatedAt time.Time       `json:"created_at,omitempty"`
+}
+
+// SecurityState is the latest replayed session approval mode and active scoped rules.
+type SecurityState struct {
+	ApprovalMode ApprovalMode `json:"approval_mode"`
+	Revision     uint64       `json:"revision"`
+	Rules        []ScopedRule `json:"rules,omitempty"`
+}
+
+type securityStateFields struct {
+	Version      uint16       `json:"version"`
+	Revision     uint64       `json:"revision"`
+	ApprovalMode ApprovalMode `json:"approval_mode"`
+	CreatedAt    time.Time    `json:"created_at"`
+}
+
+type securityRuleFields struct {
+	Version   uint16          `json:"version"`
+	Revision  uint64          `json:"revision"`
+	Action    string          `json:"action"`
+	RuleID    string          `json:"rule_id,omitempty"`
+	ToolID    string          `json:"tool_id,omitempty"`
+	Scope     json.RawMessage `json:"scope,omitempty"`
+	Risk      string          `json:"risk,omitempty"`
+	Effects   []string        `json:"effects,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
 type TitleUpdated struct {
 	Title        string `json:"title"`
 	TitleVersion uint64 `json:"titleVersion"`
@@ -105,15 +154,17 @@ type TitleUpdated struct {
 type Record struct {
 	Kind string `json:"kind"`
 
-	Msg   *msgFields        // kind == kindMsg（含副本）
-	Comp  *compactFields    // kind == kindCompact
-	Head  *headFields       // kind == kindHead
-	CK    *checkpointFields // kind == kindCheckpoint
-	Cur   *cursorFields     // kind == kindCursor
-	Meta  *metadataFields   // kind == kindMetadata
-	Ws    *workspaceFields  // kind == kindWorkspace
-	Arc   *archivedFields   // kind == kindArchived
-	Title *TitleState       // kind == kindTitle
+	Msg      *msgFields           // kind == kindMsg（含副本）
+	Comp     *compactFields       // kind == kindCompact
+	Head     *headFields          // kind == kindHead
+	CK       *checkpointFields    // kind == kindCheckpoint
+	Cur      *cursorFields        // kind == kindCursor
+	Meta     *metadataFields      // kind == kindMetadata
+	Ws       *workspaceFields     // kind == kindWorkspace
+	Arc      *archivedFields      // kind == kindArchived
+	Title    *TitleState          // kind == kindTitle
+	Security *securityStateFields // kind == kindSecurityState
+	Rule     *securityRuleFields  // kind == kindSecurityRule
 }
 
 // NodeID 返回节点 id（msg/compact/checkpoint 有，head/cursor 无则空串）。
@@ -189,6 +240,14 @@ func (r Record) Created() time.Time {
 		if r.Title != nil {
 			return r.Title.CreatedAt
 		}
+	case kindSecurityState:
+		if r.Security != nil {
+			return r.Security.CreatedAt
+		}
+	case kindSecurityRule:
+		if r.Rule != nil {
+			return r.Rule.CreatedAt
+		}
 	}
 	return time.Time{}
 }
@@ -222,6 +281,15 @@ func (r Record) MarshalJSON() ([]byte, error) {
 		Path         string                     `json:"path,omitempty"`
 		Title        string                     `json:"title,omitempty"`
 		TitleVersion uint64                     `json:"titleVersion,omitempty"`
+		Version      uint16                     `json:"version,omitempty"`
+		Revision     uint64                     `json:"revision,omitempty"`
+		ApprovalMode ApprovalMode               `json:"approval_mode,omitempty"`
+		Action       string                     `json:"action,omitempty"`
+		RuleID       string                     `json:"rule_id,omitempty"`
+		ToolID       string                     `json:"tool_id,omitempty"`
+		Scope        json.RawMessage            `json:"scope,omitempty"`
+		Risk         string                     `json:"risk,omitempty"`
+		Effects      []string                   `json:"effects,omitempty"`
 		CreatedAt    time.Time                  `json:"created_at"`
 	}
 
@@ -266,9 +334,23 @@ func (r Record) MarshalJSON() ([]byte, error) {
 			f.Title = r.Title.Title
 			f.TitleVersion = r.Title.Version
 		}
-	case kindArchived:
-		// archived 无附加字段：created_at 已在 flat 初始化时由 r.Created() 填充。
-		// case 保留为文档锚点，与本函数上方的同步纪律注释呼应。
+	case kindSecurityState:
+		if r.Security != nil {
+			f.Version = r.Security.Version
+			f.Revision = r.Security.Revision
+			f.ApprovalMode = r.Security.ApprovalMode
+		}
+	case kindSecurityRule:
+		if r.Rule != nil {
+			f.Version = r.Rule.Version
+			f.Revision = r.Rule.Revision
+			f.Action = r.Rule.Action
+			f.RuleID = r.Rule.RuleID
+			f.ToolID = r.Rule.ToolID
+			f.Scope = r.Rule.Scope
+			f.Risk = r.Rule.Risk
+			f.Effects = r.Rule.Effects
+		}
 	}
 	return json.Marshal(f)
 }
@@ -339,6 +421,18 @@ func (r *Record) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		r.Title = &f
+	case kindSecurityState:
+		var f securityStateFields
+		if err := json.Unmarshal(data, &f); err != nil {
+			return err
+		}
+		r.Security = &f
+	case kindSecurityRule:
+		var f securityRuleFields
+		if err := json.Unmarshal(data, &f); err != nil {
+			return err
+		}
+		r.Rule = &f
 	}
 	return nil
 }
@@ -416,6 +510,20 @@ func newArchivedRecord(created time.Time) Record {
 
 func newTitleRecord(title string, created time.Time) Record {
 	return Record{Kind: kindTitle, Title: &TitleState{Title: title, CreatedAt: created}}
+}
+
+func newSecurityStateRecord(revision uint64, mode ApprovalMode, created time.Time) Record {
+	return Record{Kind: kindSecurityState, Security: &securityStateFields{
+		Version: 1, Revision: revision, ApprovalMode: mode, CreatedAt: created,
+	}}
+}
+
+func newSecurityRuleRecord(revision uint64, action string, rule ScopedRule, created time.Time) Record {
+	return Record{Kind: kindSecurityRule, Rule: &securityRuleFields{
+		Version: 1, Revision: revision, Action: action, RuleID: rule.ID,
+		ToolID: rule.ToolID, Scope: append(json.RawMessage(nil), rule.Scope...),
+		Risk: rule.Risk, Effects: append([]string(nil), rule.Effects...), CreatedAt: created,
+	}}
 }
 
 // ── 记录与消息互转 ──────────────────────────────────────────────────────
