@@ -27,6 +27,8 @@ type RunRequest struct {
 	// ToolSource 是本轮请求的连接级工具源（nil = 无）。
 	// 惰性调用：probe 发生在 Session.Run 收集工具的时机。
 	ToolSource func(ctx context.Context) []core.Tool
+
+	securitySnapshot *session.SecurityState
 }
 
 // ToolCollectionOptions controls which built-in tools are collected for a run.
@@ -64,6 +66,9 @@ type Session struct {
 	workDir        string                  // 会话工作目录（SessionDeps.CWD 的运行时可变副本，锁内读写）
 	toolAllowRules []sandbox.ToolAllowRule // 会话级外部工具授权快照（锁内更新）
 
+	securityMu    sync.Mutex
+	securityState session.SecurityState
+
 	// titleOnce is the default when the host does not provide a logical-session guard.
 	titleOnce sync.Once
 
@@ -87,6 +92,14 @@ type RunStateJournal interface {
 	AppendState(rec session.RunStateRecord) error
 }
 
+// SecurityStateStore persists approval mode and scoped grants for one logical session.
+type SecurityStateStore interface {
+	SecurityState() session.SecurityState
+	SetApprovalMode(session.ApprovalMode) error
+	AddScopedRule(session.ScopedRule) error
+	RevokeScopedRule(id string) error
+}
+
 // SessionDeps 是会话构造输入包：插件级资源 + 本会话参数，Init 组装后每次 NewSession 复用。
 // 其余字段跨会话不变。可变资源（instructions）的装载在 plugin 层，这里只收最终值。
 type SessionDeps struct {
@@ -101,6 +114,7 @@ type SessionDeps struct {
 	NewProvider          func(cfg *runtimeconfig.Config) (core.Provider, error) // 按当前 default_provider 构造协议适配器
 	Instruction          *memory.InstructionSet                                 // 会话边界刷新（Init / /new 经 startSession 重载）
 	Store                ConversationStore                                      // nil = 持久化禁用（接口字段必须真 nil，typed-nil 会让禁用判断失效）
+	SecurityStore        SecurityStateStore                                     // nil = session 安全状态不可持久化
 	RunJournal           RunStateJournal                                        // nil = Run 状态不持久化（接口字段必须真 nil，typed-nil 陷阱同 Store）
 	RunEvents            EventJournal                                           // nil = 不启用事件流（P2+P3 的 daemon 不接线，openQuestion ④；P5 随 x-goworker 协议接入；接口字段必须真 nil，typed-nil 陷阱同 Store/RunJournal）
 	PersistAllowRule     func(sandbox.AllowRule) error                          // 持久化 bash allow_always 规则

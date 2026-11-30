@@ -1,0 +1,174 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/tinguo/goworker/ai-runtime/session"
+)
+
+var (
+	ErrSecurityPersistenceUnavailable = errors.New("agent: session security persistence unavailable")
+	ErrInvalidApprovalMode            = errors.New("agent: invalid session approval mode")
+	ErrScopedRuleConflict             = errors.New("agent: scoped rule ID conflicts with existing authorization")
+)
+
+// Session owns the latest security state for one logical conversation.
+func (s *Session) SecurityState() session.SecurityState {
+	s.securityMu.Lock()
+	defer s.securityMu.Unlock()
+	if s.deps.SecurityStore != nil {
+		s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
+	}
+	return cloneSecurityState(s.securityState)
+}
+
+// SetApprovalMode persists a session mode before exposing it to later runs.
+func (s *Session) SetApprovalMode(mode session.ApprovalMode) error {
+	if !validAgentApprovalMode(mode) {
+		return fmt.Errorf("%w: %q", ErrInvalidApprovalMode, mode)
+	}
+	if s.deps.SecurityStore == nil {
+		return ErrSecurityPersistenceUnavailable
+	}
+
+	s.securityMu.Lock()
+	defer s.securityMu.Unlock()
+	if err := s.deps.SecurityStore.SetApprovalMode(mode); err != nil {
+		return fmt.Errorf("agent: persist approval mode: %w", err)
+	}
+	s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
+	return nil
+}
+
+// AddScopedRule persists a session-only grant. Repeated grants with the same ID are idempotent.
+func (s *Session) AddScopedRule(rule session.ScopedRule) error {
+	if s.deps.SecurityStore == nil {
+		return ErrSecurityPersistenceUnavailable
+	}
+	s.securityMu.Lock()
+	defer s.securityMu.Unlock()
+
+	for {
+		err := s.deps.SecurityStore.AddScopedRule(rule)
+		if err == nil {
+			s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
+			return nil
+		}
+		if !errors.Is(err, session.ErrScopedRuleExists) {
+			return fmt.Errorf("agent: persist scoped rule %q: %w", rule.ID, err)
+		}
+
+		// Let the store enforce writability even for an equivalent duplicate. Once it
+		// reports an existing ID, consult authority to distinguish retry from conflict.
+		state := normalizedSecurityState(s.deps.SecurityStore.SecurityState())
+		s.securityState = state
+		if existing, ok := scopedRuleByID(state.Rules, rule.ID); ok {
+			if sameScopedRule(existing, rule) {
+				return nil
+			}
+			return fmt.Errorf("%w: %q", ErrScopedRuleConflict, rule.ID)
+		}
+		// A concurrent revoke won between the duplicate response and this read.
+		// Retry so this call still persists the requested grant.
+	}
+}
+
+// RevokeScopedRule persists removal of a session-only grant.
+func (s *Session) RevokeScopedRule(id string) error {
+	if s.deps.SecurityStore == nil {
+		return ErrSecurityPersistenceUnavailable
+	}
+	s.securityMu.Lock()
+	defer s.securityMu.Unlock()
+	if err := s.deps.SecurityStore.RevokeScopedRule(id); err != nil {
+		return fmt.Errorf("agent: revoke scoped rule %q: %w", id, err)
+	}
+	s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
+	return nil
+}
+
+func scopedRuleByID(rules []session.ScopedRule, id string) (session.ScopedRule, bool) {
+	for _, rule := range rules {
+		if rule.ID == id {
+			return rule, true
+		}
+	}
+	return session.ScopedRule{}, false
+}
+
+func sameScopedRule(left, right session.ScopedRule) bool {
+	if left.ID != right.ID || left.ToolID != right.ToolID || left.Risk != right.Risk || len(left.Effects) != len(right.Effects) {
+		return false
+	}
+	for i := range left.Effects {
+		if left.Effects[i] != right.Effects[i] {
+			return false
+		}
+	}
+	leftScope, leftErr := canonicalRuleScope(left.Scope)
+	rightScope, rightErr := canonicalRuleScope(right.Scope)
+	return leftErr == nil && rightErr == nil && bytes.Equal(leftScope, rightScope)
+}
+
+func canonicalRuleScope(raw json.RawMessage) ([]byte, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("session: scoped rule scope has trailing JSON")
+		}
+		return nil, err
+	}
+	return json.Marshal(value)
+}
+
+func validAgentApprovalMode(mode session.ApprovalMode) bool {
+	return mode == session.ApprovalModeManual || mode == session.ApprovalModeAcceptEdits || mode == session.ApprovalModeAuto
+}
+
+func normalizedSecurityState(state session.SecurityState) session.SecurityState {
+	if !validAgentApprovalMode(state.ApprovalMode) {
+		return session.SecurityState{ApprovalMode: session.ApprovalModeManual}
+	}
+	return cloneSecurityState(state)
+}
+
+func cloneSecurityState(state session.SecurityState) session.SecurityState {
+	state.Rules = append([]session.ScopedRule(nil), state.Rules...)
+	for i := range state.Rules {
+		state.Rules[i].Scope = append([]byte(nil), state.Rules[i].Scope...)
+		state.Rules[i].Effects = append([]string(nil), state.Rules[i].Effects...)
+	}
+	return state
+}
+
+type securityStateSnapshotContextKey struct{}
+
+func withSecurityStateSnapshot(ctx context.Context, state session.SecurityState) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, securityStateSnapshotContextKey{}, cloneSecurityState(state))
+}
+
+// SecurityStateSnapshotFromContext returns the immutable security state captured for a run.
+func SecurityStateSnapshotFromContext(ctx context.Context) (session.SecurityState, bool) {
+	if ctx == nil {
+		return session.SecurityState{}, false
+	}
+	state, ok := ctx.Value(securityStateSnapshotContextKey{}).(session.SecurityState)
+	if !ok {
+		return session.SecurityState{}, false
+	}
+	return cloneSecurityState(state), true
+}

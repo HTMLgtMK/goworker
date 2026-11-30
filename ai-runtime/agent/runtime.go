@@ -74,30 +74,40 @@ func NewSessionRuntime(id string, s *Session) *SessionRuntime {
 	}
 }
 
-// reserveRun atomically checks the admission state and records a queued run.
-func (r *SessionRuntime) reserveRun(run *AgentRun) (*Session, error) {
+// reserveRun atomically checks the admission state, records a queued run, and captures
+// its security state before a concurrent approval-mode update can take effect.
+func (r *SessionRuntime) reserveRun(run *AgentRun) (*Session, session.SecurityState, error) {
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.archived {
-		return nil, ErrSessionArchived
+		return nil, session.SecurityState{}, ErrSessionArchived
 	}
 	if r.retired {
-		return nil, ErrSessionRetired
+		return nil, session.SecurityState{}, ErrSessionRetired
 	}
 	if r.readOnlyErr != nil {
-		return nil, fmt.Errorf("%w: %v", ErrSessionReadOnly, r.readOnlyErr)
+		return nil, session.SecurityState{}, fmt.Errorf("%w: %v", ErrSessionReadOnly, r.readOnlyErr)
 	}
 	if r.active != nil {
-		return nil, ErrRunActive
+		return nil, session.SecurityState{}, ErrRunActive
 	}
 	if r.session == nil {
-		return nil, ErrSessionNotBound
+		return nil, session.SecurityState{}, ErrSessionNotBound
 	}
+
+	r.session.securityMu.Lock()
+	securitySnapshot := normalizedSecurityState(r.session.securityState)
+	if r.session.deps.SecurityStore != nil {
+		securitySnapshot = normalizedSecurityState(r.session.deps.SecurityStore.SecurityState())
+		r.session.securityState = securitySnapshot
+	}
+	r.session.securityMu.Unlock()
+
 	r.active = run
-	return r.session, nil
+	return r.session, securitySnapshot, nil
 }
 
 // releaseRunReservation removes and terminalizes a run that failed before execution started.

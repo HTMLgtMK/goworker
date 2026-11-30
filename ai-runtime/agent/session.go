@@ -32,6 +32,10 @@ func NewSession(deps SessionDeps) *Session {
 		deps:           deps,
 		workDir:        deps.CWD,
 		toolAllowRules: toolAllowRules,
+		securityState:  session.SecurityState{ApprovalMode: session.ApprovalModeManual},
+	}
+	if deps.SecurityStore != nil {
+		s.securityState = normalizedSecurityState(deps.SecurityStore.SecurityState())
 	}
 	_ = s.refreshConversation() // 构造时无并发，锁无害；与运行时共用统一刷新路径
 	return s
@@ -125,6 +129,16 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 		// 未进入 ReAct，不创建 AgentRun：记取消态，成功/失败/持久化均无从谈起。
 		return RunResult{State: RunCancelled}, nil
 	}
+
+	// A run observes one immutable session-security revision. Changes made while it
+	// executes are visible only to a later Run.
+	var securitySnapshot session.SecurityState
+	if req.securitySnapshot != nil {
+		securitySnapshot = cloneSecurityState(*req.securitySnapshot)
+	} else {
+		securitySnapshot = s.SecurityState()
+	}
+	ctx = withSecurityStateSnapshot(ctx, securitySnapshot)
 
 	cfg := req.Config
 	if cfg == nil {
