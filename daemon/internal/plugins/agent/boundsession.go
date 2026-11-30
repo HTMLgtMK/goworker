@@ -154,6 +154,7 @@ func (p *AgentPlugin) createInMemoryBoundSession(cwd, connectionID string) (stri
 		}
 	}
 	deps.Store, deps.TitleStore, deps.TitleOnce = nil, nil, nil
+	deps.SecurityStore = nil
 	deps.RunJournal, deps.RunEvents, deps.SessionEvent = nil, nil, nil
 	rt := runtimeagent.NewSessionRuntime(id, runtimeagent.NewSession(deps))
 	p.declareSessionCWD(rt, declared)
@@ -518,6 +519,7 @@ func (p *AgentPlugin) buildRuntimeWithResources(st *session.Store, resources *se
 		}
 	}
 	deps.Store = st
+	deps.SecurityStore = st
 	deps.TitleStore = &generatedTitleStore{plugin: p, sessionID: st.SessionID()}
 	deps.TitleOnce = p.titleOnceFor(st.SessionID())
 	deps.SessionEvent = p.sessionEventPublisher(st.SessionID())

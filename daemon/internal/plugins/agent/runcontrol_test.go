@@ -13,6 +13,7 @@ import (
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/session"
+	aisession "github.com/tinguo/goworker/ai-session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
@@ -559,6 +560,98 @@ func newPersistedPlugin(t *testing.T, pv core.Provider) *AgentPlugin {
 		t.Fatal("no current session id (store mount failed)")
 	}
 	return p
+}
+
+func TestSessionSecurityStoreIsScopedAndRestoredAfterRestart(t *testing.T) {
+	root := t.TempDir()
+	cfg := runtimeconfig.Default()
+	cfg.Session.Dir = root
+	cfg.Session.Enabled = true
+	cfg.Memory.Enabled = false
+
+	p := NewPlugin(cfg, runtimeconfig.Paths{})
+	if err := p.Init(initHub(cfg)); err != nil {
+		t.Fatalf("Init first plugin: %v", err)
+	}
+	p.deps.NewProvider = func(*runtimeconfig.Config) (core.Provider, error) {
+		return fixedProvider{content: "test"}, nil
+	}
+	p.refreshSession()
+	sidA := p.CurrentSessionID()
+	if sidA == "" {
+		t.Fatal("first plugin did not mount a session")
+	}
+	p.BindConnectionSessionReference("security-A", sidA)
+	sidB := newPersistedSession(t, p, fixedProvider{content: "test"})
+
+	rtA, rtB := p.manager.Get(sidA), p.manager.Get(sidB)
+	if rtA == nil || rtB == nil {
+		t.Fatal("expected both persisted runtimes to be registered")
+	}
+	if err := rtA.Session().SetApprovalMode(session.ApprovalModeAcceptEdits); err != nil {
+		t.Fatalf("set mode for A: %v", err)
+	}
+	if err := rtB.Session().SetApprovalMode(session.ApprovalModeAuto); err != nil {
+		t.Fatalf("set mode for B: %v", err)
+	}
+	if got := rtA.Session().SecurityState().ApprovalMode; got != session.ApprovalModeAcceptEdits {
+		t.Fatalf("A approval mode = %q, want accept_edits", got)
+	}
+	if got := rtB.Session().SecurityState().ApprovalMode; got != session.ApprovalModeAuto {
+		t.Fatalf("B approval mode = %q, want auto", got)
+	}
+
+	if err := p.Stop(); err != nil {
+		t.Fatalf("Stop first plugin: %v", err)
+	}
+
+	p2 := NewPlugin(cfg, runtimeconfig.Paths{})
+	if err := p2.Init(initHub(cfg)); err != nil {
+		t.Fatalf("Init restarted plugin: %v", err)
+	}
+	t.Cleanup(func() { _ = p2.Stop() })
+	if err := p2.ensureAISessionManager(); err != nil {
+		t.Fatalf("create restarted ai-session manager: %v", err)
+	}
+	for _, tc := range []struct {
+		id   string
+		want session.ApprovalMode
+	}{
+		{id: sidA, want: session.ApprovalModeAcceptEdits},
+		{id: sidB, want: session.ApprovalModeAuto},
+	} {
+		id, err := aisession.ParseID(tc.id)
+		if err != nil {
+			t.Fatalf("ParseID(%q): %v", tc.id, err)
+		}
+		if _, err := p2.aiSessions.Load(context.Background(), id); err != nil {
+			t.Fatalf("load session %s after restart: %v", tc.id, err)
+		}
+		rt := p2.manager.Get(tc.id)
+		if rt == nil {
+			t.Fatalf("loaded session %s has no runtime", tc.id)
+		}
+		if got := rt.Session().SecurityState().ApprovalMode; got != tc.want {
+			t.Errorf("session %s approval mode = %q, want %q", tc.id, got, tc.want)
+		}
+	}
+
+	persistedStore, ok := p2.repo.Peek(sidA)
+	if !ok {
+		t.Fatalf("session %s store was not opened by load", sidA)
+	}
+	p2.deps.SecurityStore = persistedStore
+	memoryID, err := p2.createInMemoryBoundSession(t.TempDir(), "memory-connection")
+	if err != nil {
+		t.Fatalf("create in-memory session: %v", err)
+	}
+	memoryRuntime := p2.manager.Get(memoryID)
+	if memoryRuntime == nil {
+		t.Fatalf("in-memory session %s has no runtime", memoryID)
+	}
+	if err := memoryRuntime.Session().SetApprovalMode(session.ApprovalModeAuto); !errors.Is(err, runtimeagent.ErrSecurityPersistenceUnavailable) {
+		t.Fatalf("in-memory session SetApprovalMode error = %v, want persistence unavailable", err)
+	}
 }
 
 // TestCrossSessionRunControl(C3 修复验收):Session A 后台 run 运行中,创建
