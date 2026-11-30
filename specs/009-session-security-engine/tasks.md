@@ -60,9 +60,9 @@
 
 **目标**：每个 session 的模式及授权可独立设置、重启恢复，变更从下一轮生效。**独立验收**：创建 A/B，分别切模式并持久授权，重启加载后状态不串；只读归档、无持久化和写失败均不能假报成功。
 
-- [ ] T029 [P] [US3] 在 `ai-runtime/session/security_state_test.go` 先写 append-only 恢复、无效旧记录回退 Manual、归档只读、持久化失败、崩溃尾记录和 rewind/compact 不回退安全状态的 RED 测试。
+- [x] T029 [P] [US3] 在 `ai-runtime/session/security_state_test.go` 先写 append-only 恢复、无效旧记录回退 Manual、归档只读、持久化失败、崩溃尾记录和 rewind/compact 不回退安全状态的 RED 测试。
 - [ ] T030 [P] [US3] 在 `ai-runtime/agent/security_session_test.go` 先写双 session 隔离、同时批准去重、本轮快照与下一轮模式切换、纯内存宿主不提供持久选项的 RED 测试。
-- [ ] T031 [US3] 在 `ai-runtime/session/record.go`、`ai-runtime/session/store.go` 增加版本化 append-only security state / scoped rule 记录，复用现有文件锁、同步与崩溃恢复，禁止修改不可变 metadata。
+- [x] T031 [US3] 在 `ai-runtime/session/record.go`、`ai-runtime/session/store.go` 增加版本化 append-only security state / scoped rule 记录，复用现有文件锁、同步与崩溃恢复，禁止修改不可变 metadata。
 - [ ] T032 [US3] 在 `ai-runtime/agent/session.go`、`ai-runtime/agent/spec.go` 装载和维护 session 模式/规则：默认 Manual；已有 session 恢复最新有效值；session store 缺失或写失败不得声称授权持久化成功。
 - [ ] T033 [US3] 在 `daemon/internal/plugins/agent/plugin.go`、`boundsession.go` 和 `ai-runtime/agent/session.go` 替换用户 Allow always 全局写入为当前 session 写入，成功后才执行当前工具；修正强制人工仍提供永久选项的问题。
 - [ ] T034 [US3] 在 `daemon/internal/core/acpworker/acp_worker.go` 注入 session 安全状态存储接口；没有持久存储的 worker 不提供永久授权，确保 dispatcher 路径不会把进程内配置误称为持久化。
