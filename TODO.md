@@ -47,6 +47,18 @@
 
 ---
 
+## Session 生命周期与资源快照（PR #18 遗留）
+
+来源：PR #18 第二轮 review，基线 `55ce33f`。以下问题暂缓修复；已核对代码路径，尚未针对这些并发时序单独复现。CI #59 通过不代表这些边界已被覆盖。
+
+- [ ] **P1 — 共享 Profile 写入协调**：`refreshResources` 每次创建独立的 `InstructionSet` 和 `Profile`，但各实例可能写同一个 `USER.md`；实例级 mutex 不互斥，固定 `.profile.tmp` 还可能产生写入与 rename 竞争。将只读 instruction 快照与共享可写 Profile 分离，保证同一文件的读改写串行化；补多 session 并发写入、内容不丢失及临时文件竞争测试。涉及 `daemon/internal/plugins/agent/resources.go`、`ai-memory/rules.go`、`ai-memory/profile.go`。
+- [ ] **P1 — 禁止回滚已使用的 session**：创建响应确定未发送时的回滚目前只检查当前连接引用和活跃 Run；Run 完成后仍可能删除已有会话数据和 RunJournal。`x-goworker/session/attach` 不等同于 lifecycle binding，不能只依赖当前引用判断是否用过。建立与使用/Run admission 同步的创建、发布、使用和回滚边界；一旦 session 已被使用，禁止创建事务物理删除。补覆盖其他连接 attach、完成 Run、响应失败以及并发交错的测试，并修正现有 Run 完成后允许回滚的测试预期。涉及 `daemon/internal/plugins/agent/boundsession.go`、`daemon/internal/core/service/acp/xgw.go`。
+- [ ] **P1 — session/load 最终 cwd 就绪后再开放执行**：历史 session 没有持久化 workspace 时，`aiSessions.Load` 的 initializer 可能先以临时 cwd 注册 runtime，之后才应用客户端 cwd；并发 Run 可能使用错误目录。确保最终 cwd 恢复策略完成后再发布，或在 load 完成前禁止 Run admission；补真实 load 与 attach/run 并发屏障测试。涉及 `daemon/internal/plugins/agent/boundsession.go`。
+- [ ] **P2 — MCP 连接复用与资源回收**：目前每次 `/new` 刷新会创建 MCP client，旧资源快照及进程保留到 daemon 停止。为 MCP client 建立明确的复用与所有权策略；释放不再被 runtime 或在途调用使用的资源，创建失败时也要清理未使用资源，同时不得中断旧 session 的调用。补重复 `/new`、资源配置变化、并发调用与关闭时序测试。涉及 `daemon/internal/plugins/agent/resources.go`、`daemon/internal/plugins/agent/mcp.go`。
+- [ ] **P2 — 资源快照 ID 跨进程碰撞**：进程内自增的 `resource-N` 被写入持久化 session metadata，daemon 重启后可能命中新进程的不同资源。若快照只在进程内有效，应避免把该 ID 当作跨重启标识，并明确历史 session 重载时使用当前资源的降级语义；若要求恢复旧版本，则需要真正持久化快照。补跨重启资源 ID 与重载测试。涉及 `daemon/internal/plugins/agent/resources.go`、`daemon/internal/plugins/agent/boundsession.go`。
+
+---
+
 ## Android 前端（`android-frontend-acp` 分支 + goworkerandroid 工程）
 
 架构：gomobile 管道桥（`daemon/mobile`）+ 进程内嵌入 ACP worker，Kotlin 实现 ACP Client。

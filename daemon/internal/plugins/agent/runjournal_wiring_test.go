@@ -177,6 +177,10 @@ func TestLoadBoundSessionMarksInterruptedRunsAfterInitializerMountsRuntime(t *te
 	if err := previous.Init(initHub(cfg)); err != nil {
 		t.Fatalf("previous Init: %v", err)
 	}
+	// 惰性默认会话：boot 不落会话记录，stale 边界显式触发。
+	if _, err := previous.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 	previousStopped := false
 	t.Cleanup(func() {
 		if !previousStopped {
@@ -501,20 +505,10 @@ func TestAgentRunJournalsThroughDaemon(t *testing.T) {
 	}
 	p.refreshSession()
 
-	// P5-4 断言：持久化启用变体下 deps.RunEvents 非 nil，且与 deps.RunJournal 是
-	// 同一个 *session.RunJournalStore 实例（事件持久化与 run 状态 journal 同源，
-	// startSession 的 st != nil 分支组装，plugin.go）。
-	jr, ok := p.deps.RunJournal.(*session.RunJournalStore)
-	if !ok {
-		t.Fatalf("deps.RunJournal type = %T, want *session.RunJournalStore", p.deps.RunJournal)
-	}
-	ev, ok := p.deps.RunEvents.(*session.RunJournalStore)
-	if !ok {
-		t.Fatalf("deps.RunEvents type = %T, want *session.RunJournalStore", p.deps.RunEvents)
-	}
-	if jr != ev {
-		t.Fatalf("deps.RunEvents and deps.RunJournal must be the same *session.RunJournalStore instance")
-	}
+	// P5-4 不变量（事件持久化与 run 状态 journal 同一个 *session.RunJournalStore）
+	// 惰性默认会话后改为按会话边界组装（buildRuntimeWithResources 同时绑定
+	// deps.RunJournal/RunEvents 为同一实例），并由下方 journal 文件断言端到端覆盖
+	// （queued/running/completed 三条 state 与事件同文件混存）。
 
 	ctx, _ := newContext("hello")
 	if err := p.handleAgent(ctx); err != nil {

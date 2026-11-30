@@ -218,8 +218,16 @@ func callbacksFromPlugin(ctx *model.Context) runtimeagent.RunCallbacks {
 // ---- /new 命令 ----
 
 func (p *AgentPlugin) handleNew(ctx *model.Context) error {
-	if ctx != nil && ctx.Ctx != nil && agentcontrol.BindingFromCtx(ctx.Ctx) != nil {
-		return fmt.Errorf("agent: /new is not supported in an ACP prompt; use the standard ACP session/new method")
+	if ctx != nil && ctx.Ctx != nil {
+		if binding := agentcontrol.BindingFromCtx(ctx.Ctx); binding != nil {
+			if agentcontrol.ClientIDFromCtx(ctx.Ctx) != "" {
+				return fmt.Errorf("agent: /new is not supported in an ACP prompt; use the standard ACP session/new method")
+			}
+			if binding.Get() == "" {
+				ctx.Writer("✔ New session draft ready\n")
+				return nil
+			}
+		}
 	}
 	return p.withSession(ctx.Ctx, func(runCtx context.Context) error {
 		runContext := withPluginContext(ctx, runCtx)
@@ -247,6 +255,23 @@ func (p *AgentPlugin) handleNew(ctx *model.Context) error {
 			pending = old.Conversation()
 		}
 		consolidate := p.memory != nil && len(pending) > 0
+
+		if binding := agentcontrol.BindingFromCtx(runCtx); binding != nil && agentcontrol.ClientIDFromCtx(runCtx) == "" {
+			binding.Set("")
+			runContext.Writer("✔ New session draft ready\n")
+			runContext.Writer("✔ STM cleared, memory will be retrieved on every query\\n")
+			if consolidate {
+				p.bgFinalizers.Add(1)
+				go func() {
+					defer p.bgFinalizers.Done()
+					old.CheckpointSync(context.Background(), pending, callbacksFromPlugin(runContext))
+				}()
+			}
+			if oldRT != nil {
+				p.tryReleaseSession(oldRT.ID)
+			}
+			return nil
+		}
 
 		cwd := ""
 		if oldRT != nil {
@@ -551,6 +576,10 @@ func selectedContextWindow(cfg *runtimeconfig.Config) int {
 // ---- /usage 命令 ----
 
 func (p *AgentPlugin) handleUsage(ctx *model.Context) error {
+	if isUnboundDraft(ctx.Ctx) {
+		ctx.Writer("(no active session)\n")
+		return nil
+	}
 	return p.withSession(ctx.Ctx, func(runCtx context.Context) error {
 		runContext := withPluginContext(ctx, runCtx)
 		// /usage 不执行工具（无嵌套 Eval 可换会话），闭包内一次性解析本回合会话
@@ -665,7 +694,19 @@ func (p *AgentPlugin) handleSkills(ctx *model.Context) error {
 
 // ---- /history 命令 ----
 
+func isUnboundDraft(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	binding := agentcontrol.BindingFromCtx(ctx)
+	return binding != nil && binding.Get() == ""
+}
+
 func (p *AgentPlugin) handleHistory(ctx *model.Context) error {
+	if isUnboundDraft(ctx.Ctx) {
+		ctx.Writer("(no conversation history yet — run /agent first)\n")
+		return nil
+	}
 	return p.withSession(ctx.Ctx, func(runCtx context.Context) error {
 		runContext := withPluginContext(ctx, runCtx)
 		var conv []core.Message

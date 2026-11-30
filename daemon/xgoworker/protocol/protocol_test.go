@@ -31,6 +31,7 @@ func TestMethodDirectoryIncludesReservedProviderMethods(t *testing.T) {
 		MethodSessionTitleSet,
 		MethodSessionTitleGenerate,
 		MethodSessionModes,
+		MethodCommandsList,
 		ProviderMethodList,
 		ProviderMethodDetail,
 		ProviderMethodCurrentGet,

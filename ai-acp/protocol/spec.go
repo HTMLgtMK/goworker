@@ -283,8 +283,11 @@ type PermissionRequest struct {
 }
 
 type ToolCallInfo struct {
-	ToolCallID string `json:"toolCallId"`
-	Title      string `json:"title,omitempty"`
+	ToolCallID string          `json:"toolCallId"`
+	Title      string          `json:"title,omitempty"`
+	Name       string          `json:"name,omitempty"`
+	RawInput   json.RawMessage `json:"rawInput,omitempty"`
+	Meta       map[string]any  `json:"_meta,omitempty"`
 }
 
 type PermissionOption struct {

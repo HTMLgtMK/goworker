@@ -22,16 +22,16 @@ type SessionBinding struct {
 	sessionID string
 }
 
-// Set 记录本连接选择的会话(runtime id)。空串 = 清除选择(/new 收口摘发起方
-// Binding 的形态),此后 Get 返回空、解析回落 current 语义。线程安全:请求
-// goroutine(声明)与 prompt 执行链(解析)并发访问。
+// Set records this connection's selected runtime ID. An empty value means the connection
+// is in an unbound draft; it must not be routed to a process-wide current session.
+// Thread-safe because request goroutines may declare and resolve concurrently.
 func (b *SessionBinding) Set(id string) {
 	b.mu.Lock()
 	b.sessionID = id
 	b.mu.Unlock()
 }
 
-// Get 返回本连接当前选择的会话 id;空 = 未选择/已清除(回落 current 语义)。
+// Get returns this connection's selected session ID; empty means no session is bound.
 func (b *SessionBinding) Get() string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -44,8 +44,8 @@ func (b *SessionBinding) Get() string {
 // 「标准 ACP 会话解析优先读 Binding」的唯一通道——命令链本身没有会话参数。
 type bindingContextKey struct{}
 
-// WithBinding 把连接的 SessionBinding 挂上请求 ctx。b 为 nil 时不包装(等价
-// 无绑定调用方,回落 current 语义)。
+// WithBinding attaches a connection's session selector to a request context. A nil binding
+// means a legacy unscoped caller; a non-nil empty binding remains explicitly unbound.
 func WithBinding(ctx context.Context, b *SessionBinding) context.Context {
 	if b == nil {
 		return ctx
@@ -53,8 +53,8 @@ func WithBinding(ctx context.Context, b *SessionBinding) context.Context {
 	return context.WithValue(ctx, bindingContextKey{}, b)
 }
 
-// BindingFromCtx 取回请求携带的连接级 SessionBinding;nil = 无绑定调用方
-// (CLI 命令、stdio、测试、后台 Run 的嵌套命令),消费方回落 current 语义。
+// BindingFromCtx retrieves the request's connection-level selector. Nil means an unscoped
+// caller; a non-nil selector with an empty ID is an explicit draft and must not use current.
 func BindingFromCtx(ctx context.Context) *SessionBinding {
 	b, _ := ctx.Value(bindingContextKey{}).(*SessionBinding)
 	return b

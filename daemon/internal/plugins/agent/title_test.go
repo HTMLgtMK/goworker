@@ -167,19 +167,23 @@ func TestGenerateSessionTitleDuringSessionRebuild(t *testing.T) {
 	provider := &titleTestProvider{response: &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Content: "stable title"}}}}}
 	p.providerFactory = func(*runtimeconfig.Config) (core.Provider, error) { return provider, nil }
 
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
 		p.startSession()
+		// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+		_, err := p.ensureDefaultSession()
+		done <- err
 	}()
 	for i := 0; i < 20; i++ {
 		title, err := p.GenerateSessionTitle(store.SessionID(), "client-1")
 		if err != nil || title != "stable title" {
-			<-done
-			t.Fatalf("GenerateSessionTitle = %q, %v", title, err)
+			rebuildErr := <-done
+			t.Fatalf("GenerateSessionTitle = %q, %v; ensureDefaultSession: %v", title, err, rebuildErr)
 		}
 	}
-	<-done
+	if err := <-done; err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 }
 
 func TestGenerateSessionTitleUsesOneConfigSnapshot(t *testing.T) {

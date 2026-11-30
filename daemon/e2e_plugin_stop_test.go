@@ -63,8 +63,9 @@ func TestE2E_PluginStopConvergesInFlightRunAndReleasesHandles(t *testing.T) {
 	cfg.Session.Dir = filepath.Join(dir, "sessions")
 	cfg.Memory.Enabled = false
 
-	// 真实插件装配链：NewPlugin + Init（startSession 建 repo/首会话，provider
-	// 经 acpworker.ProviderFactory 从 cfg 解析到 mock 服务）。
+	// 真实插件装配链：NewPlugin + Init（startSession 建 repo，provider 经
+	// acpworker.ProviderFactory 从 cfg 解析到 mock 服务）。惰性默认会话：Init
+	// 不落会话记录，首边界显式触发。
 	hub := &model.Hub{
 		Config:             cfg,
 		RegisterCommand:    func(model.Command) error { return nil },
@@ -75,9 +76,9 @@ func TestE2E_PluginStopConvergesInFlightRunAndReleasesHandles(t *testing.T) {
 	if err := p.Init(hub); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	sid := p.CurrentSessionID()
-	if sid == "" {
-		t.Fatal("no current session id after Init")
+	sid, err := p.CreateBoundSession("")
+	if err != nil {
+		t.Fatalf("CreateBoundSession: %v", err)
 	}
 
 	// 在飞后台 Run：持 lease 提交（fencing），等 run 真实开工（RunStatus 的

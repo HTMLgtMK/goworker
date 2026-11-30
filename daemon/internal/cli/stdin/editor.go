@@ -17,15 +17,16 @@ const maxHistory = 50
 // KeyDecoder translates bytes to key events; this consumer handles editing keys only.
 // Cancellation keys pass through to keyWatcher, which interrupts ReadLine via cancelCh.
 type LineEditor struct {
-	keyCh    chan KeyEvent   // dispatch 投递的编辑按键
-	cancelCh <-chan struct{} // keyWatcher 触发的取消信号
-	active   atomic.Bool     // 是否有活跃的 ReadLine 会话
-	state    *term.State
-	Prompt   string   // 输入提示符；HITL 输入独占一行，直接用默认 "> "
-	buf      []rune   // 以 rune 为单位跟踪输入（正确支持中文等 UTF-8）
-	pos      int      // rune 索引
-	history  []string // 历史记录，最新在末尾
-	histIdx  int      // -1 = 新输入，0 到 len-1 = 历史中的索引
+	keyCh        chan KeyEvent   // dispatch 投递的编辑按键
+	cancelCh     <-chan struct{} // keyWatcher 触发的取消信号
+	active       atomic.Bool     // 是否有活跃的 ReadLine 会话
+	state        *term.State
+	Prompt       string   // 输入提示符；HITL 输入独占一行，直接用默认 "> "
+	buf          []rune   // 以 rune 为单位跟踪输入（正确支持中文等 UTF-8）
+	pos          int      // rune 索引
+	pendingInput string   // Session 创建失败后，下次提示恢复未执行的输入
+	history      []string // 历史记录，最新在末尾
+	histIdx      int      // -1 = 新输入，0 到 len-1 = 历史中的索引
 
 	termWidth     int
 	renderedRows  int
@@ -70,6 +71,12 @@ func (e *LineEditor) Close() error {
 // SetCompleter 注入命令补全器（frontend 启动时从 engine.Commands() 构建）。
 func (e *LineEditor) SetCompleter(c *completer) { e.ac = c }
 
+// PreserveInput restores a consumed line after draft-session creation fails.
+// The next ReadLine displays it as editable input instead of silently dropping it.
+func (e *LineEditor) PreserveInput(line string) {
+	e.pendingInput = line
+}
+
 // Consume 实现 Consumer：只关注编辑键，且仅在有活跃读行会话时消费。
 // 取消键（KeyEsc/KeyCtrlC）或非编辑键一律放行给栈底 keyWatcher；
 // 无活跃会话时的编辑键也放行（agent 运行期的误敲最终被 keyWatcher 丢弃）。
@@ -99,8 +106,15 @@ func (e *LineEditor) ReadLine() (line string, canceled bool, err error) {
 	default:
 	}
 
-	e.buf = e.buf[:0]
-	e.pos = 0
+	// A failed draft-session creation must not consume the user's prompt.
+	if e.pendingInput != "" {
+		e.buf = []rune(e.pendingInput)
+		e.pos = len(e.buf)
+		e.pendingInput = ""
+	} else {
+		e.buf = e.buf[:0]
+		e.pos = 0
+	}
 	e.histIdx = -1
 	e.resetPopup()
 	e.drawPrompt()

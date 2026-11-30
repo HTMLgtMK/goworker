@@ -50,6 +50,10 @@ func TestNewCreatesIndependentStore(t *testing.T) {
 	// 首周期（Plan A4）：legacy 槽迁移入 per-id（数据不丢、可 load），current 换成
 	// Create 的新会话——「迁移数据保留 + 新会话独立」两个意图同一夹具覆盖。
 	p.startSession()
+	// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 
 	migrated, err := os.Stat(filepath.Join(root, oldID, oldID+".jsonl"))
 	if err != nil || migrated.IsDir() {
@@ -168,6 +172,10 @@ func TestNewWithoutPersistenceFailsWithoutSwitching(t *testing.T) {
 	cfg.Session.Enabled = false
 	p := NewPlugin(cfg, runtimeconfig.Paths{})
 	p.startSession()
+	// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 	t.Cleanup(func() { _ = p.Stop() })
 	oldID := p.CurrentSessionID()
 	ctx, output := newContext()
@@ -261,6 +269,10 @@ func TestCurrentStoreTracksSession(t *testing.T) {
 	cfg := &runtimeconfig.Config{Session: runtimeconfig.SessionConfig{Enabled: true, Dir: root}}
 	p := NewPlugin(cfg, runtimeconfig.Paths{})
 	p.startSession()
+	// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 	t.Cleanup(func() { _ = p.Stop() })
 
 	// /new 前：current 是首周期 Create 的会话，对它造数（构造即水合，

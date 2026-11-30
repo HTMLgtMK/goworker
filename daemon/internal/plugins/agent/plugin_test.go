@@ -335,6 +335,37 @@ func (p fixedProvider) ChatStream(context.Context, *core.ChatRequest) (<-chan co
 	return nil, errors.New("not implemented")
 }
 
+// ensureDefaultSession is a test fixture helper for legacy tests that need an explicitly
+// selected runtime. Production requests never call this; user-facing session creation is
+// owned by CLI prompt submission or ACP session/new.
+func (p *AgentPlugin) ensureDefaultSession() (*runtimeagent.SessionRuntime, error) {
+	if rt := p.currentSession(); rt != nil {
+		return rt, nil
+	}
+	resources := p.currentResources()
+	if p.repo == nil {
+		rt := runtimeagent.NewSessionRuntime("current", runtimeagent.NewSession(p.deps))
+		p.associateResources(rt.ID, resources)
+		if err := p.swapCurrentRuntime(rt); err != nil {
+			return nil, err
+		}
+		return rt, nil
+	}
+	id, rollback, err := p.createPendingBoundSession("", resources)
+	if err != nil {
+		return nil, err
+	}
+	defer p.releasePendingSession(id)
+	rt := p.manager.Get(id)
+	if rt == nil {
+		return nil, errors.Join(errors.New("test session has no runtime"), rollback())
+	}
+	if err := p.swapCurrentRuntime(rt); err != nil {
+		return nil, errors.Join(err, rollback())
+	}
+	return rt, nil
+}
+
 // seedRuns 走公开 Run API 播种会话：每轮追加 user input + assistant 回复。
 // daemon 拿不到 Session 内部字段，这是唯一正当的填充路径。
 func seedRuns(p *AgentPlugin, inputs ...string) {
@@ -355,15 +386,32 @@ func (p *AgentPlugin) setMemory(c *memory.Client) {
 	p.refreshSession()
 }
 
-// refreshSession routes test session reconstruction through the same lifecycle transaction as production.
+// refreshSession 重建会话 runtime（同 id 换轨，与旧 helper 语义一致）：memory
+// 等基座变更是值拷贝，必须重建 runtime 才传导（setMemory 同款）。无 current 时
+// 走惰性首边界（ensureDefaultSession：持久化建边界或内存态降级）。Panic 保持
+// helper 的 fail-fast 契约。
 func (p *AgentPlugin) refreshSession() {
-	s := runtimeagent.NewSession(p.deps)
-	id := "current"
-	if st, ok := p.deps.Store.(*session.Store); ok && st != nil {
-		id = st.SessionID()
+	if rt := p.currentSession(); rt != nil {
+		resources := p.refreshResources()
+		st := p.storeFor(rt)
+		if st == nil {
+			rt = runtimeagent.NewSessionRuntime("current", runtimeagent.NewSession(p.deps))
+			p.associateResources(rt.ID, resources)
+			if err := p.swapCurrentRuntime(rt); err != nil {
+				panic(err)
+			}
+			return
+		}
+		rebuilt, err := p.buildRuntimeWithResources(st, resources)
+		if err != nil {
+			panic(err)
+		}
+		if err := p.swapCurrentRuntime(rebuilt); err != nil {
+			panic(err)
+		}
+		return
 	}
-	rt := runtimeagent.NewSessionRuntime(id, s)
-	if err := p.swapCurrentRuntime(rt); err != nil {
+	if _, err := p.ensureDefaultSession(); err != nil {
 		panic(err)
 	}
 }
@@ -669,6 +717,8 @@ func TestCollectTools_IncludesSkills(t *testing.T) {
 	hub, _ := testHub(cfg)
 	p := newAgentPlugin(hub)
 	p.skills = []skills.Skill{{Name: "gofmt", Description: "格式化 Go 代码", Content: "用 gofmt 清理代码。"}}
+	// 惰性 ensure 已发布资源代快照：collectTools 从代快照读技能，注入要写进当前代。
+	p.currentResources().skills = append([]skills.Skill(nil), p.skills...)
 
 	tools := p.collectTools(nil, runtimeagent.ToolCollectionOptions{})
 	var found *core.Tool
@@ -698,8 +748,13 @@ func TestHandleSkills_ListsSkills(t *testing.T) {
 		{Name: "gofmt", Description: "格式化 Go 代码", Content: "..."},
 		{Name: "db", Description: "数据库操作", Content: "..."},
 	}
+	// handleSkills reads the current immutable resource generation.
+	resources := &sessionResources{skills: append([]skills.Skill(nil), p.skills...)}
+	p.publishResources(resources)
+	p.associateResources(p.CurrentSessionID(), resources)
 
 	ctx, buf := newContext()
+	ctx.Ctx = nil // Session-independent command reads the published resource generation.
 	if err := p.handleSkills(ctx); err != nil {
 		t.Fatalf("handleSkills: %v", err)
 	}
@@ -840,6 +895,10 @@ func TestNewRefreshesRealResourcesWithoutChangingOldSession(t *testing.T) {
 			t.Errorf("Stop: %v", err)
 		}
 	})
+	// 惰性默认会话：Init 不落会话，首边界显式触发（资源代一随边界定格）。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 	oldID := p.currentSession().ID
 	oldResources := p.resourcesForSession(oldID)
 	if oldResources == nil || len(oldResources.skills) != 1 || !strings.Contains(oldResources.instruction.Snapshot(), "generation one") {
@@ -1081,6 +1140,11 @@ func TestHandleMCP_ShowsServers(t *testing.T) {
 	p := newAgentPlugin(hub)
 	p.mcpClients = make(map[string]mcp.Client)
 	p.mcpTools = []core.Tool{{Name: "mcp_filesystem_read", Description: "x"}}
+	// 惰性 ensure 已发布资源代快照：handleMCP 从代快照读 MCP 工具，注入要写进当前代。
+	if res := p.currentResources(); res != nil {
+		res.clients = p.mcpClients
+		res.mcpTools = append([]core.Tool(nil), p.mcpTools...)
+	}
 
 	ctx, buf := newContext()
 	if err := p.handleMCP(ctx); err != nil {
@@ -1500,6 +1564,35 @@ func TestHandleTask_DisabledShowsHint(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "未启用") {
 		t.Errorf("output = %q, want disabled hint", buf.String())
+	}
+}
+
+func TestInitLeavesCLIInDraftWithoutPersistingSession(t *testing.T) {
+	cfg := runtimeconfig.Default()
+	cfg.Session.Enabled = true
+	cfg.Session.Dir = t.TempDir()
+	cfg.Memory.Enabled = false
+	hub := &model.Hub{
+		Config:             cfg,
+		RegisterCommand:    func(model.Command) error { return nil },
+		SetFallbackHandler: func(func(*model.Context) error) {},
+		Tools:              func() []model.Tool { return nil },
+	}
+	p := NewPlugin(cfg, runtimeconfig.Paths{})
+	if err := p.Init(hub); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Stop() })
+
+	if p.currentSession() != nil {
+		t.Fatal("Init created a current runtime; CLI should remain in a session draft")
+	}
+	items, err := p.repo.List(context.Background())
+	if err != nil {
+		t.Fatalf("list sessions after Init: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("Init persisted %d sessions, want none", len(items))
 	}
 }
 

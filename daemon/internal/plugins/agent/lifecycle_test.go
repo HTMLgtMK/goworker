@@ -511,6 +511,7 @@ func TestSameIDSwapDefersDisplacedRuntimeCleanupUntilRunDone(t *testing.T) {
 func TestConcurrentStartSessionDoesNotLeakDisplacedRuntimes(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "x"})
 	start := make(chan struct{})
+	errs := make(chan error, 2)
 	var wg sync.WaitGroup
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
@@ -518,10 +519,19 @@ func TestConcurrentStartSessionDoesNotLeakDisplacedRuntimes(t *testing.T) {
 			defer wg.Done()
 			<-start
 			p.startSession()
+			// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+			_, err := p.ensureDefaultSession()
+			errs <- err
 		}()
 	}
 	close(start)
 	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("ensureDefaultSession: %v", err)
+		}
+	}
 
 	current := p.currentSession()
 	if current == nil || p.manager.Get(current.ID) != current {

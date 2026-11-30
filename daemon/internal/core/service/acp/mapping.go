@@ -95,42 +95,41 @@ func TokenToUpdate(token core.Token) protocol.SessionUpdateBody {
 	}
 }
 
-// availableCommand 是 available_commands_update 里的一条命令补全项。
-// name 不带前导 /（UI 侧补全统一展示为 /name）。
-type availableCommand struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Source      string `json:"source,omitempty"` // 固定 "daemon"，标注命令来自 daemon 引擎
-}
-
 // availableCommandsUpdate 是 ACP available_commands_update 的透传载荷，
 // 供前端 chat 面板做 slash command 补全。整体经 Raw 透传，不重组。
 type availableCommandsUpdate struct {
-	SessionUpdate     string             `json:"sessionUpdate"` // 固定 "available_commands_update"
-	AvailableCommands []availableCommand `json:"availableCommands"`
+	SessionUpdate     string     `json:"sessionUpdate"` // 固定 "available_commands_update"
+	AvailableCommands []XCommand `json:"availableCommands"`
 }
 
-// availableCommandsUpdateBody 从命令清单构建完整透传载荷。
-// 别名展开为独立条目（description 标注 alias of /xxx），空清单也照发（清空旧状态）。
-func availableCommandsUpdateBody(cmds []model.Command) protocol.SessionUpdateBody {
-	out := make([]availableCommand, 0, len(cmds))
+// availableCommandsFromDomain 是 slash command 清单唯一映射入口。
+// 别名展开为独立条目（description 标注 alias of /xxx），name 不带前导 /，
+// source 固定为 daemon。x-goworker/commands/list 与 available_commands_update 共用。
+func availableCommandsFromDomain(cmds []model.Command) []XCommand {
+	out := make([]XCommand, 0, len(cmds))
 	for _, cmd := range cmds {
-		out = append(out, availableCommand{
+		out = append(out, XCommand{
 			Name:        strings.TrimPrefix(cmd.Name, "/"),
 			Description: cmd.Description,
 			Source:      "daemon",
 		})
 		for _, alias := range cmd.Aliases {
-			out = append(out, availableCommand{
+			out = append(out, XCommand{
 				Name:        strings.TrimPrefix(alias, "/"),
 				Description: fmt.Sprintf("(alias of %s)", cmd.Name),
 				Source:      "daemon",
 			})
 		}
 	}
+	return out
+}
+
+// availableCommandsUpdateBody 从命令清单构建完整透传载荷。
+// 空清单也照发（清空旧状态）。
+func availableCommandsUpdateBody(cmds []model.Command) protocol.SessionUpdateBody {
 	data, err := json.Marshal(availableCommandsUpdate{
 		SessionUpdate:     protocol.UpdateAvailableCommands,
-		AvailableCommands: out,
+		AvailableCommands: availableCommandsFromDomain(cmds),
 	})
 	if err != nil {
 		// 这些字段都是字符串/切片，json.Marshal 不会失败；真失败就跳过本次下发。

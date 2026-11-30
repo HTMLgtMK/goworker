@@ -871,13 +871,17 @@ func TestAgentPlugin_SetSessionValidatesSandboxBoundary(t *testing.T) {
 	// cwd 注入缺省执行域（Plan A4 定案 #5——「作废」丢弃无效标记，执行域由
 	// tmp 每会话目录兜底；沙箱校验靠第二 allowed root 放行，见下）
 	p.SetSession("sess_e", outside) // 置无效
-	p.startSession()
+	// 生产语义的新边界是 /new：有效声明跨界携带，无效丢弃并注入缺省执行域。
+	newCtxE, _ := newContext("")
+	if err := p.handleNew(newCtxE); err != nil {
+		t.Fatalf("handleNew: %v", err)
+	}
 	if err := p.sessionCWDError(); err != nil {
-		t.Errorf("cwdErr after startSession = %v, want nil (无效标记随旧会话作废)", err)
+		t.Errorf("cwdErr after /new = %v, want nil (无效标记随旧会话作废)", err)
 	}
 	injected := p.currentSessionCwd()
 	if !isTmpWorkspacePath(injected) {
-		t.Errorf("sessionCwd after startSession = %q, want injected default domain under %s", injected, tmpWorkspaceRoot())
+		t.Errorf("sessionCwd after /new = %q, want injected default domain under %s", injected, tmpWorkspaceRoot())
 	}
 	// 注入域必须通过沙箱校验（第二 allowed root 的存在性由此断言）——否则
 	// AllowedWorkDir 部署上注入即无效标记、prompt 全被挡，A4 落空。
@@ -889,12 +893,15 @@ func TestAgentPlugin_SetSessionValidatesSandboxBoundary(t *testing.T) {
 
 	// 有效声明跨会话保留：重新声明界内 cwd 后重建，新会话继续生效
 	p.SetSession("sess_f", inside)
-	p.startSession()
+	newCtxF, _ := newContext("")
+	if err := p.handleNew(newCtxF); err != nil {
+		t.Fatalf("handleNew: %v", err)
+	}
 	if err := p.sessionCWDError(); err != nil {
-		t.Errorf("cwdErr after redeclare+startSession = %v, want nil", err)
+		t.Errorf("cwdErr after redeclare+/new = %v, want nil", err)
 	}
 	if got := p.currentSessionCwd(); got != inside {
-		t.Errorf("sessionCwd after redeclare+startSession = %q, want %q", got, inside)
+		t.Errorf("sessionCwd after redeclare+/new = %q, want %q", got, inside)
 	}
 }
 
@@ -1009,6 +1016,10 @@ func TestAgentPlugin_ActiveSessionIDSemantics(t *testing.T) {
 	// /new（startSession 重建会话）：活动标记跨会话保留，cwd 声明沿用
 	p.SetSession("t4", inside)
 	p.startSession()
+	// 惰性默认会话：boot 不落会话记录，首边界显式触发。
+	if _, err := p.ensureDefaultSession(); err != nil {
+		t.Fatalf("ensureDefaultSession: %v", err)
+	}
 	if got := p.ActiveSessionID(); got != "t4" {
 		t.Fatalf("ActiveSessionID after startSession = %q, want t4 (survives /new reset)", got)
 	}

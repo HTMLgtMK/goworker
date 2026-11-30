@@ -123,6 +123,52 @@ func (p *AgentPlugin) CreateBoundSession(cwd string) (string, error) {
 	return id, err
 }
 
+// CreateBoundSessionForConnection creates a CLI-bound session and publishes its lifecycle
+// reference in the same transaction, so empty-session cleanup cannot race the first prompt.
+func (p *AgentPlugin) CreateBoundSessionForConnection(cwd, connectionID string) (string, error) {
+	if connectionID == "" {
+		return "", fmt.Errorf("agent: connection ID is required for scoped session creation")
+	}
+	if p.repo == nil {
+		return p.createInMemoryBoundSession(cwd, connectionID)
+	}
+	id, _, err := p.createBoundSessionWithConnection(cwd, p.currentResources(), connectionID, false)
+	return id, err
+}
+
+func (p *AgentPlugin) createInMemoryBoundSession(cwd, connectionID string) (string, error) {
+	declared, err := normalizeSessionCWD(cwd)
+	if err != nil {
+		return "", err
+	}
+	if err := p.workspaceReadOnlyReason(declared); err != nil {
+		return "", err
+	}
+	id := session.NewSessionID()
+	resources := p.currentResources()
+	deps := p.deps
+	if resources != nil && resources.id != "" {
+		deps.Instruction = resources.instruction
+		deps.CollectTools = func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
+			return p.collectToolsWithResources(cfg, resources, options)
+		}
+	}
+	deps.Store, deps.TitleStore, deps.TitleOnce = nil, nil, nil
+	deps.RunJournal, deps.RunEvents, deps.SessionEvent = nil, nil, nil
+	rt := runtimeagent.NewSessionRuntime(id, runtimeagent.NewSession(deps))
+	p.declareSessionCWD(rt, declared)
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if err := p.manager.Register(rt); err != nil {
+		return "", fmt.Errorf("agent: register in-memory session: %w", err)
+	}
+	p.associateResources(id, resources)
+	p.control.BindSessionReference(connectionID, id)
+	return id, nil
+}
+
+var _ model.ConnectionBoundSessionCreator = (*AgentPlugin)(nil)
+
 // CreateBoundSessionWithRollback returns a retryable rollback bound to the exact
 // immutable ai-session snapshot created by this call. It is safe against concurrent
 // loads/binds because rollback and connection lifecycle changes share lifecycleMu.
