@@ -9,6 +9,102 @@ import (
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 )
 
+func TestLoad_ReviewerConfigIsIndependentAndLegacyConfigStaysUnconfigured(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	legacy := "llm:\n  current: {provider: openai, model: gpt-4o}\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedLegacy := Load(path)
+	if loadedLegacy == nil {
+		t.Fatal("Load rejected legacy configuration")
+	}
+	if loadedLegacy.Reviewer.Configured() {
+		t.Fatal("legacy configuration implicitly enabled reviewer")
+	}
+	if err := loadedLegacy.Reviewer.Validate(); err != nil {
+		t.Fatalf("Validate omitted reviewer config: %v", err)
+	}
+
+	configured := `
+llm:
+  current: {provider: openai, model: gpt-4o}
+reviewer:
+  provider:
+    type: anthropic
+    endpoint: https://review.example/private-token/v1?key=query-secret
+    api_key: reviewer-secret
+    auth_type: x-api-key
+    models:
+      reviewer-model: {context_window: 8192, max_tokens: 1024}
+  model: reviewer-model
+  timeout_seconds: 12
+  max_input_bytes: 4096
+  max_output_bytes: 128
+  max_concurrent: 3
+`
+	if err := os.WriteFile(path, []byte(configured), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Load(path)
+	if cfg == nil {
+		t.Fatal("Load rejected valid reviewer configuration")
+	}
+	if !cfg.Reviewer.Configured() || cfg.Reviewer.Model != "reviewer-model" || cfg.Reviewer.TimeoutSeconds != 12 ||
+		cfg.Reviewer.MaxInputBytes != 4096 || cfg.Reviewer.MaxOutputBytes != 128 || cfg.Reviewer.MaxConcurrent != 3 {
+		t.Fatalf("reviewer config = %+v", cfg.Reviewer)
+	}
+	if cfg.LLM.Current.Provider != "openai" || cfg.LLM.Current.Model != "gpt-4o" {
+		t.Fatalf("reviewer config changed main LLM selection: %+v", cfg.LLM.Current)
+	}
+	display := cfg.Display()
+	for _, secret := range []string{"reviewer-secret", "private-token", "query-secret"} {
+		if strings.Contains(display, secret) {
+			t.Fatalf("Display leaked reviewer credential %q", secret)
+		}
+	}
+
+	runtimeCfg := cfg.ToRuntime()
+	if runtimeCfg.Reviewer.Model != cfg.Reviewer.Model || runtimeCfg.Reviewer.Provider.Endpoint != cfg.Reviewer.Provider.Endpoint {
+		t.Fatalf("ToRuntime lost reviewer config: %+v", runtimeCfg.Reviewer)
+	}
+	reviewerProvider := runtimeCfg.Reviewer.Provider
+	reviewerModel := reviewerProvider.Models["reviewer-model"]
+	reviewerModel.ContextWindow = 1
+	reviewerProvider.Models["reviewer-model"] = reviewerModel
+	runtimeCfg.Reviewer.Provider = reviewerProvider
+	if cfg.Reviewer.Provider.Models["reviewer-model"].ContextWindow != 8192 {
+		t.Fatal("ToRuntime shares reviewer model map")
+	}
+	cfg.ApplyRuntime(runtimeCfg)
+	if cfg.Reviewer.Provider.Models["reviewer-model"].ContextWindow != 1 {
+		t.Fatal("ApplyRuntime did not copy reviewer config")
+	}
+
+	if err := Save(cfg, path); err != nil {
+		t.Fatalf("Save reviewer config: %v", err)
+	}
+	reloaded := Load(path)
+	if reloaded == nil || reloaded.Reviewer.Model != "reviewer-model" || reloaded.Reviewer.TimeoutSeconds != 12 {
+		t.Fatalf("reviewer config did not survive Save/Load: %+v", reloaded)
+	}
+}
+
+func TestLoad_RejectsIncompleteReviewerConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, data := range []string{
+		"reviewer:\n  max_input_bytes: 100\n",
+		"reviewer:\n  provider:\n    type: openai\n    endpoint: https://review.example/v1\n    models: {model: {context_window: 8192, thinking: {request_mode: auto, effort: medium}}}\n  model: model\n  timeout_seconds: 0\n  max_input_bytes: 100\n  max_output_bytes: 100\n  max_concurrent: 1\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if cfg := Load(path); cfg != nil {
+			t.Fatalf("Load accepted invalid reviewer configuration: %s", data)
+		}
+	}
+}
+
 func TestDefault_IncludesLog(t *testing.T) {
 	cfg := Default()
 	if cfg.Log.Level != "info" {

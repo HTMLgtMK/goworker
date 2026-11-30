@@ -51,6 +51,7 @@ func cloneRuntimeConfig(cfg *runtimeconfig.Config) *runtimeconfig.Config {
 	}
 	clone := *cfg
 	clone.LLM = cfg.LLM.Clone()
+	clone.Reviewer = cfg.Reviewer.Clone()
 	clone.Sandbox.DeniedPatterns = append([]string(nil), cfg.Sandbox.DeniedPatterns...)
 	clone.Sandbox.RiskyPatterns = append(cfg.Sandbox.RiskyPatterns[:0:0], cfg.Sandbox.RiskyPatterns...)
 	clone.Sandbox.SafeCommands = append([]string(nil), cfg.Sandbox.SafeCommands...)

@@ -24,6 +24,7 @@ import (
 type Config struct {
 	Frontend FrontendConfig               `yaml:"frontend"`
 	LLM      runtimeconfig.LLMConfig      `yaml:"llm"`
+	Reviewer runtimeconfig.ReviewerConfig `yaml:"reviewer,omitempty"`
 	Memory   runtimeconfig.MemoryConfig   `yaml:"memory"`
 	Sandbox  SandboxConfig                `yaml:"sandbox"`
 	Session  runtimeconfig.SessionConfig  `yaml:"session"`
@@ -157,6 +158,7 @@ func fromSandbox(s sandbox.SandboxConfig) SandboxConfig {
 func (c *Config) ToRuntime() *runtimeconfig.Config {
 	return &runtimeconfig.Config{
 		LLM:      c.LLM.Clone(),
+		Reviewer: c.Reviewer.Clone(),
 		Memory:   c.Memory,
 		Sandbox:  c.Sandbox.ToSandbox(),
 		Session:  c.Session,
@@ -168,6 +170,7 @@ func (c *Config) ToRuntime() *runtimeconfig.Config {
 // ApplyRuntime 把插件持有的 ai-runtime 配置回写到解析层（SaveConfig 双向同步）。
 func (c *Config) ApplyRuntime(r *runtimeconfig.Config) {
 	c.LLM = r.LLM.Clone()
+	c.Reviewer = r.Reviewer.Clone()
 	c.Memory = r.Memory
 	c.Session = r.Session
 	c.MCP = r.MCP
@@ -244,6 +247,11 @@ func (c *Config) Display() string {
 		provider.Endpoint = RedactEndpoint(provider.Endpoint)
 		cfg.LLM.Providers[name] = provider
 	}
+	cfg.Reviewer = c.Reviewer.Clone()
+	if cfg.Reviewer.Provider.APIKey != "" {
+		cfg.Reviewer.Provider.APIKey = "***"
+	}
+	cfg.Reviewer.Provider.Endpoint = RedactEndpoint(cfg.Reviewer.Provider.Endpoint)
 	data, _ := yaml.Marshal(cfg)
 	return string(data)
 }
@@ -530,6 +538,7 @@ func Load(path string) *Config {
 		return nil
 	}
 	cfg.LLM = cfg.LLM.WithDefaults()
+	cfg.Reviewer = cfg.Reviewer.WithDefaults()
 	if cfg.Sandbox.AutoMaxRisk != "" {
 		if _, err := sandbox.ParseRiskLevel(cfg.Sandbox.AutoMaxRisk); err != nil {
 			slog.Error("config: invalid sandbox.auto_max_risk", "err", err)
@@ -538,6 +547,10 @@ func Load(path string) *Config {
 	}
 	if err := cfg.LLM.Validate(); err != nil {
 		slog.Error("config: invalid LLM configuration", "err", err)
+		return nil
+	}
+	if err := cfg.Reviewer.Validate(); err != nil {
+		slog.Error("config: invalid reviewer configuration", "err", err)
 		return nil
 	}
 	if err := cfg.Dispatch.Validate(); err != nil {
@@ -549,6 +562,9 @@ func Load(path string) *Config {
 
 // Save 原子写入配置文件：先写临时文件再 rename，避免 crash 丢数据。
 func Save(cfg *Config, path string) error {
+	if err := cfg.Reviewer.Validate(); err != nil {
+		return fmt.Errorf("config: invalid reviewer configuration: %w", err)
+	}
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
 		return err

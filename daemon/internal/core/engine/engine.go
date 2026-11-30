@@ -275,6 +275,7 @@ func cloneRuntimeConfig(src *runtimeconfig.Config) *runtimeconfig.Config {
 	}
 	clone := *src
 	clone.LLM = src.LLM.Clone()
+	clone.Reviewer = src.Reviewer.Clone()
 	clone.Sandbox.DeniedPatterns = append([]string(nil), src.Sandbox.DeniedPatterns...)
 	clone.Sandbox.RiskyPatterns = append(src.Sandbox.RiskyPatterns[:0:0], src.Sandbox.RiskyPatterns...)
 	clone.Sandbox.SafeCommands = append([]string(nil), src.Sandbox.SafeCommands...)
@@ -317,6 +318,7 @@ func cloneDaemonConfig(src *config.Config) *config.Config {
 	}
 	clone := *src
 	clone.LLM = src.LLM.Clone()
+	clone.Reviewer = src.Reviewer.Clone()
 	clone.Sandbox.DeniedPatterns = append([]string(nil), src.Sandbox.DeniedPatterns...)
 	clone.Sandbox.RiskyPatterns = append(src.Sandbox.RiskyPatterns[:0:0], src.Sandbox.RiskyPatterns...)
 	clone.Sandbox.SafeCommands = append([]string(nil), src.Sandbox.SafeCommands...)
