@@ -126,15 +126,17 @@ func (mw *HITLMiddleware) checkPolicyTool(ev *core.BeforeToolEvent, policy sandb
 	argsJSON, _ := json.Marshal(ev.Args)
 	now := time.Now()
 	req := &hitl.InterruptRequest{
-		ID:             fmt.Sprintf("req-%d", reqID.Add(1)),
-		ToolName:       ev.Tool.Function.Name,
-		Command:        string(argsJSON),
-		RiskReason:     fmt.Sprintf("declared risk_level=%s (tool metadata)", policy.RiskLevel),
-		Description:    fmt.Sprintf("tool %s with args %s", ev.Tool.Function.Name, string(argsJSON)),
-		RiskLevel:      policy.RiskLevel.String(),
-		AllowAlwaysKey: policy.AllowAlwaysKey,
-		CreatedAt:      now,
-		ExpiresAt:      now.Add(hitl.DefaultTimeout),
+		ID:                     fmt.Sprintf("req-%d", reqID.Add(1)),
+		ToolName:               ev.Tool.Function.Name,
+		Command:                string(argsJSON),
+		RiskReason:             fmt.Sprintf("declared risk_level=%s (tool metadata)", policy.RiskLevel),
+		Description:            fmt.Sprintf("tool %s with args %s", ev.Tool.Function.Name, string(argsJSON)),
+		RiskLevel:              policy.RiskLevel.String(),
+		AllowAlwaysKey:         policy.AllowAlwaysKey,
+		AllowAlwaysPersistable: mw.toolAllowAlways != nil,
+		ForceHITL:              policy.ForceHITL,
+		CreatedAt:              now,
+		ExpiresAt:              now.Add(hitl.DefaultTimeout),
 	}
 	switch decision {
 	case "allow":
@@ -272,13 +274,15 @@ func (mw *HITLMiddleware) checkBash(ev *core.BeforeToolEvent) *core.MiddlewareRe
 			ID:          fmt.Sprintf("req-%d", reqID.Add(1)),
 			ToolName:    "bash",
 			Command:     cmdStr,
-			AllowAlways: true,
+			AllowAlways: false,
 			RiskReason:  riskReason(out),
 			RiskLevel:   out.Level.String(),
 			Effects:     out.Effects.Names(),
 			CreatedAt:   now,
 			ExpiresAt:   now.Add(hitl.DefaultTimeout),
 		}
+		// Bash Allow always stays disabled until rule scope and persistence are session-bound.
+		// The legacy handler writes a global rule.
 		return mw.confirm(ev, req, func(d hitl.Decision, outcome string) {
 			mw.recordAudit(out, string(d.Type), outcome)
 		})
@@ -392,6 +396,10 @@ func (mw *HITLMiddleware) confirm(ev *core.BeforeToolEvent, req *hitl.InterruptR
 	case hitl.DecisionApprove:
 		audit("executed")
 	case hitl.DecisionApproveAlways:
+		if req.ToolName == "bash" || req.ForceHITL || !req.AllowAlwaysPersistable || !req.AllowAlwaysScopeTrusted {
+			audit("blocked")
+			return mw.reject(ev, "⛔ allow_always is unavailable")
+		}
 		if req.AllowAlwaysKey == "" {
 			if mw.allowAlways == nil {
 				audit("blocked")

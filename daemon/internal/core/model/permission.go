@@ -2,9 +2,8 @@
 // hitl.InterruptRequest 译成 session/request_permission 的线上形状，再把用户
 // 选中的 optionId 译回 hitl.Decision。
 //
-// 一次性授权与命令级永久授权并存：bash 提供 allow_once / reject_once /
-// allow_always，声明 allow_always_key 的外部工具也提供相同能力。永久授权
-// 分别落到 bash 命令规则或独立的外部工具规则，不把 MCP 参数粗暴伪装成命令。
+// 一次性授权与可持久化的永久授权并存。allow_always 仅在请求明确声明规则可生成、
+// 持久化可用且作用域可信时呈现；客户端自报的外部工具 key 不构成可信作用域。
 //
 // 放在 model 包是因为两个 ACP 入口都要用它：主会话前端（core/service/acp 的
 // FrontendHandler）与 task worker（service 的 acpWorker）。model 是两者共同依赖的层
@@ -43,7 +42,8 @@ func PermissionFromInterrupt(req *hitl.InterruptRequest) protocol.PermissionRequ
 		{OptionID: hitlOptionAllow, Name: "Allow once", Kind: "allow_once"},
 		{OptionID: hitlOptionReject, Name: "Reject", Kind: "reject_once"},
 	}
-	if req.AllowAlways || req.AllowAlwaysKey != "" {
+	if !req.ForceHITL && (req.AllowAlways || req.AllowAlwaysKey != "") &&
+		req.AllowAlwaysPersistable && req.AllowAlwaysScopeTrusted {
 		options = append(options,
 			protocol.PermissionOption{OptionID: hitlOptionAllowAlways, Name: "Allow always", Kind: "allow_always"},
 		)

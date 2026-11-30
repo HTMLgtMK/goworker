@@ -219,7 +219,7 @@ func (e *interruptIDEmitter) Emit(_ context.Context, tok core.Token) {
 	}
 }
 
-func TestSessionToolAllowRulesSnapshotAndRefresh(t *testing.T) {
+func TestSessionToolAllowRulesSnapshotRejectsUntrustedScope(t *testing.T) {
 	cfg := runtimeconfig.Default()
 	persisted := 0
 	s := NewSession(SessionDeps{
@@ -266,15 +266,14 @@ func TestSessionToolAllowRulesSnapshotAndRefresh(t *testing.T) {
 		}
 	}()
 	mw.OnBeforeTool(ev)
-	if ev.Abort != nil {
-		t.Fatalf("allow_always aborted: %+v", ev.Abort)
+	if ev.Abort == nil {
+		t.Fatal("allow_always for client-declared scope must reject")
 	}
-	if persisted != 1 {
-		t.Fatalf("persist calls = %d, want 1", persisted)
+	if persisted != 0 {
+		t.Fatalf("persist calls = %d, want 0 for untrusted scope", persisted)
 	}
-	got := s.toolAllowRulesSnapshot()
-	if len(got) != 1 || got[0].Key != "custom-write" || got[0].MaxRisk != sandbox.RiskElevated {
-		t.Fatalf("refreshed session snapshot = %+v", got)
+	if got := s.toolAllowRulesSnapshot(); len(got) != 0 {
+		t.Fatalf("untrusted scope changed session snapshot: %+v", got)
 	}
 }
 
