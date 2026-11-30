@@ -241,6 +241,11 @@ type ConnectionScopedTransactionalBoundSessionCreator interface {
 	CreateBoundSessionWithRollbackForConnection(cwd, connectionID string) (sessionID string, rollback func() error, err error)
 }
 
+// SessionConsolidator checkpoints a specific session without changing its selection.
+type SessionConsolidator interface {
+	ConsolidateSession(context.Context, string) error
+}
+
 // ConnectionBoundSessionCreator creates a session and records its lifecycle reference
 // atomically, preventing cleanup from reaping it before the frontend's first run.
 type ConnectionBoundSessionCreator interface {

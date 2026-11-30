@@ -576,6 +576,10 @@ func selectedContextWindow(cfg *runtimeconfig.Config) int {
 // ---- /usage 命令 ----
 
 func (p *AgentPlugin) handleUsage(ctx *model.Context) error {
+	if isUnboundDraft(ctx.Ctx) {
+		ctx.Writer("(no active session)\n")
+		return nil
+	}
 	return p.withSession(ctx.Ctx, func(runCtx context.Context) error {
 		runContext := withPluginContext(ctx, runCtx)
 		// /usage 不执行工具（无嵌套 Eval 可换会话），闭包内一次性解析本回合会话
@@ -690,7 +694,19 @@ func (p *AgentPlugin) handleSkills(ctx *model.Context) error {
 
 // ---- /history 命令 ----
 
+func isUnboundDraft(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	binding := agentcontrol.BindingFromCtx(ctx)
+	return binding != nil && binding.Get() == ""
+}
+
 func (p *AgentPlugin) handleHistory(ctx *model.Context) error {
+	if isUnboundDraft(ctx.Ctx) {
+		ctx.Writer("(no conversation history yet — run /agent first)\n")
+		return nil
+	}
 	return p.withSession(ctx.Ctx, func(runCtx context.Context) error {
 		runContext := withPluginContext(ctx, runCtx)
 		var conv []core.Message

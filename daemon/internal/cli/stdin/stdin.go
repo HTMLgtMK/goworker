@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/rivo/uniseg"
 
@@ -244,7 +245,13 @@ func (f *StdinFrontend) Run() error {
 	}
 	f.editor = editor
 	defer editor.Close()
-	defer f.releaseSessionReference()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		if err := f.finishSession(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: session consolidation failed: %v\r\n", err)
+		}
+	}()
 
 	// 命令补全候选：Commands() 在运行期不变（全部 Init 时注册），启动时缓存一次
 	editor.SetCompleter(newCompleter(f.engine.Commands()))
@@ -390,6 +397,23 @@ func (f *StdinFrontend) createDraftSession() error {
 	}
 	f.binding.Set(sessionID)
 	return nil
+}
+
+func (f *StdinFrontend) finishSession(ctx context.Context) error {
+	defer f.releaseSessionReference()
+	id := f.binding.Get()
+	if id == "" {
+		return nil
+	}
+	value, ok := f.engine.Capability(model.SessionSourceCapability)
+	if !ok {
+		return fmt.Errorf("session capability unavailable for %q", id)
+	}
+	consolidator, ok := value.(model.SessionConsolidator)
+	if !ok {
+		return fmt.Errorf("session consolidation unavailable for %q", id)
+	}
+	return consolidator.ConsolidateSession(ctx, id)
 }
 
 func (f *StdinFrontend) releaseSessionReference() {
