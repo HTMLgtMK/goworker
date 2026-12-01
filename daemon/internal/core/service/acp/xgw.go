@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -121,12 +122,27 @@ func (h *FrontendHandler) xgwCapabilities(context.Context, json.RawMessage) (any
 			Notifications: []string{},
 		}, nil
 	}
+	clientSupportsNotifications := h.clientSupportsSecurityNotifications()
 	registry.mu.RLock()
-	defer registry.mu.RUnlock()
-	return xgwprotocol.CapabilitiesResult{
-		Methods:       append([]string{}, registry.methods...),
-		Notifications: append([]string{}, registry.notifications...),
-	}, nil
+	methods := append([]string{}, registry.methods...)
+	notifications := append([]string{}, registry.notifications...)
+	registry.mu.RUnlock()
+	if !clientSupportsNotifications {
+		filtered := notifications[:0]
+		for _, notification := range notifications {
+			if notification != xgwprotocol.NotificationSessionSecurityUpdated {
+				filtered = append(filtered, notification)
+			}
+		}
+		notifications = filtered
+	}
+	return xgwprotocol.CapabilitiesResult{Methods: methods, Notifications: notifications}, nil
+}
+
+func (h *FrontendHandler) clientSupportsSecurityNotifications() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.clientSecurityNotifications
 }
 
 // registerXGWMethods installs daemon extensions before server.Start, only on
@@ -149,6 +165,9 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 		fh.registerXGWMethod(server, XMethodSessionAttach, fh.xgwSessionAttach)
 		fh.registerXGWMethod(server, XMethodSessionDetach, fh.xgwSessionDetach)
 		fh.registerXGWNotification(serverNotificationSessionEvents)
+		if fh.security != nil && fh.securityNotifications {
+			fh.registerXGWNotification(xgwprotocol.NotificationSessionSecurityUpdated)
+		}
 	}
 	if fh.legacyRules != nil {
 		fh.registerXGWMethod(server, XMethodLegacyRulesPreview, fh.xgwLegacyRulesPreview)
@@ -181,6 +200,26 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 }
 
 const serverNotificationSessionEvents = XMethodSessionEvents
+
+const agentSessionSecurityUpdatedEvent = "session.security.updated"
+
+func supportsSessionSecurityNotifications(capabilities protocol.ClientCapabilities) bool {
+	capability, ok := capabilities.Get(xgwprotocol.SessionSecurityNotificationsCapabilityKey)
+	if !ok {
+		return false
+	}
+	data, err := json.Marshal(capability)
+	if err != nil {
+		return false
+	}
+	var declared struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(data, &declared); err != nil {
+		return false
+	}
+	return declared.Version == xgwprotocol.SessionSecurityVersion
+}
 
 // xgw.go implements FrontendHandler's x-goworker methods and connection cleanup.
 // Public wire names and types live in daemon/xgoworker/protocol.
@@ -593,13 +632,38 @@ func (h *FrontendHandler) pumpSessionEvents(sessionID string, sub *xgwSubscripti
 				return
 			default:
 			}
-			if err := sink.Notify(XMethodSessionEvents, ev); err != nil {
+			if err := h.notifySessionEvent(sessionID, ev, sink); err != nil {
 				return
 			}
 		case <-sub.done:
 			return
 		}
 	}
+}
+
+func (h *FrontendHandler) notifySessionEvent(sessionID string, ev session.SessionEvent, sink xgwEventSink) error {
+	if ev.Type != agentSessionSecurityUpdatedEvent {
+		return sink.Notify(XMethodSessionEvents, ev)
+	}
+	if !h.securityNotifications || !h.clientSupportsSecurityNotifications() {
+		return nil
+	}
+
+	var update struct {
+		SessionID string `json:"sessionId"`
+		Revision  uint64 `json:"revision"`
+	}
+	if err := json.Unmarshal(ev.Payload, &update); err != nil {
+		slog.Warn("acp: ignore malformed session security invalidation", "session", sessionID, "err", err)
+		return nil
+	}
+	if update.SessionID != sessionID || ev.SessionID != sessionID || update.Revision == 0 {
+		slog.Warn("acp: ignore mismatched session security invalidation", "session", sessionID, "event_session", ev.SessionID, "payload_session", update.SessionID, "revision", update.Revision)
+		return nil
+	}
+	return sink.Notify(xgwprotocol.NotificationSessionSecurityUpdated, xgwprotocol.XSessionSecurityUpdatedNotification{
+		Version: xgwprotocol.SessionSecurityVersion, SessionID: sessionID, Revision: update.Revision,
+	})
 }
 
 // clearSub 是泵退出自清(调用方为 pumpSessionEvents 的 defer):仅当表内仍是

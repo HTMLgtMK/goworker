@@ -111,7 +111,10 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 | `x-goworker/provider/upsert` | 请求 | `{revision, name, type, endpoint, endpointAction?, authType?, secretAction, apiKey?, models, current?}` | `{revision, current, provider}` | 独立的 connection-level provider-write 授权 |
 | `x-goworker/provider/remove` | 请求 | `{revision, name}` | `{revision}` | 独立的 connection-level provider-write 授权 |
 | `x-goworker/session/events` | **服务端通知** | `SessionEvent`（原样 JSON，蛇形键；逐事件投递；标题更新为 `seq:0` 的 live-only 通知，不进入回放） | — | attach 建立订阅后下行；observe/control 均可收 |
+| `x-goworker/session/security/updated` | **服务端通知** | `{version, sessionId, revision}` | — | client 在 initialize 声明匹配版本的通知能力，且已 attach 订阅该 session 时下行 |
 
+- `x-goworker/session/security/updated` 是 security 状态的**失效提示**，不是状态快照或授权凭证。payload 为 `{"version":1,"sessionId":"session-A","revision":9}`；收到后按 `sessionId` 重新读取安全状态，不要把通知当作当前状态。通知只在服务端后端声明支持、客户端在 initialize 明确协商支持且该连接已通过 `x-goworker/session/attach` 订阅对应 session 时发送；attach 的 observe/control 模式均可订阅。当前可依赖的通知触发操作仅包括成功持久化的 revision-fenced approval-mode 更新和 scoped-rule 撤销。正向命令授权目前处于关闭处理中，不作为可用能力；不得依赖其授权或通知行为。其他 security mutation 尚不保证发布。
+- 旧客户端未在 initialize 声明该能力时不会收到此通知，且 `x-goworker/capabilities.notifications` 不会列出它。客户端不要仅凭本地协议目录推断当前连接支持；必须查动态能力清单。
 - **`x-goworker/commands/list`** 返回 daemon 全局 slash command 清单，不依赖 session，也不需要先调用 `session/new`。`name` 不含前导 `/`；别名展开为独立条目，描述为 `(alias of /主命令)`；`source` 为 `daemon`。其条目与会话收到的 `available_commands_update.availableCommands` 完全一致，可用于新建会话前的草稿输入框补全。
 - 客户端先检查 initialize 的 `agentCapabilities.x-goworker.version`，再读
   `x-goworker/capabilities.methods`；只有方法清单包含 `x-goworker/commands/list` 时才调用。
@@ -324,7 +327,7 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
 ```json
 → {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
      "protocolVersion":1,
-     "clientCapabilities":{"mobile":true,"x-device":{"tools":true}}
+     "clientCapabilities":{"mobile":true,"x-device":{"tools":true},"x-goworker.session-security-notifications":{"version":1}}
    }}
 ← {"jsonrpc":"2.0","id":1,"result":{
      "protocolVersion":1,
@@ -343,6 +346,13 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
   设备工具的客户端可以只声明 `{"mobile":true}`。
 - `x-device` key 存在性即门控，value 当前不解析。`{"x-device":{"tools":true}}`
   是现行声明形状；服务端不会检查嵌套的协议版本或 `sessionRunIdentity`。
+- `x-goworker.session-security-notifications` 是客户端对
+  `x-goworker/session/security/updated` 通知的显式 opt-in，必须声明
+  `{"version":1}`；缺失或版本不匹配时，服务端不会发送该通知，也不会在
+  `x-goworker/capabilities.notifications` 中广告。声明此能力不自动订阅任何会话：
+  客户端仍须对目标 `sessionId` 成功调用 `x-goworker/session/attach`，detach 或
+  连接关闭后不再收到该 session 的通知。通知只携带 revision 失效提示，收到后应
+  重新查询状态；旧客户端无需改动，行为保持兼容。
 - 声明 `x-device` 等同于承诺完整实现 `x-device/tools` 和当前版本的 `x-device/call`
   （含 `sessionId` / `runId` 必填字段及不确定结果不重试语义）。只支持旧
   `{name, arguments}` 形状的客户端已不兼容，必须先更新处理器再声明该 key。

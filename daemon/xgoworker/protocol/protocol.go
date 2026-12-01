@@ -54,6 +54,10 @@ const SessionSecurityVersion = 1
 // SessionSecurityCapabilityKey is the ACP capability key used to negotiate this API.
 const SessionSecurityCapabilityKey = "x-goworker.session-security"
 
+// SessionSecurityNotificationsCapabilityKey is the client capability key for opting in
+// to the session-security invalidation notification.
+const SessionSecurityNotificationsCapabilityKey = "x-goworker.session-security-notifications"
+
 // XSessionSecurityCapability advertises the supported session security API version.
 type XSessionSecurityCapability struct{}
 
@@ -62,6 +66,22 @@ var _ acpprotocol.Capability = XSessionSecurityCapability{}
 func (XSessionSecurityCapability) Key() string { return SessionSecurityCapabilityKey }
 
 func (XSessionSecurityCapability) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Version int `json:"version"`
+	}{Version: SessionSecurityVersion})
+}
+
+// XSessionSecurityNotificationsCapability lets a client declare support for
+// session-security invalidation notifications at the current API version.
+type XSessionSecurityNotificationsCapability struct{}
+
+var _ acpprotocol.Capability = XSessionSecurityNotificationsCapability{}
+
+func (XSessionSecurityNotificationsCapability) Key() string {
+	return SessionSecurityNotificationsCapabilityKey
+}
+
+func (XSessionSecurityNotificationsCapability) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Version int `json:"version"`
 	}{Version: SessionSecurityVersion})

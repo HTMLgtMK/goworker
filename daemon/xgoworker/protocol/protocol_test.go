@@ -16,6 +16,20 @@ func TestXGWorkerCapabilityWire(t *testing.T) {
 	}
 }
 
+func TestXSessionSecurityNotificationsCapabilityWire(t *testing.T) {
+	capability := XSessionSecurityNotificationsCapability{}
+	if capability.Key() != SessionSecurityNotificationsCapabilityKey {
+		t.Fatalf("capability key = %q, want %q", capability.Key(), SessionSecurityNotificationsCapabilityKey)
+	}
+	data, err := json.Marshal(capability)
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+	if string(data) != `{"version":1}` {
+		t.Fatalf("capability = %s, want {\"version\":1}", data)
+	}
+}
+
 func TestMethodDirectoryIncludesReservedProviderMethods(t *testing.T) {
 	methods := Methods()
 	for _, want := range []string{

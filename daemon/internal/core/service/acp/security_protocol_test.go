@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	aiacp "github.com/tinguo/goworker/ai-acp"
 	"github.com/tinguo/goworker/ai-acp/protocol"
@@ -20,20 +21,26 @@ import (
 
 func TestSessionSecurityRoutesAreCapabilityGated(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		security model.SessionSecuritySource
-		want     []string
+		name                  string
+		security              model.SessionSecuritySource
+		runs                  model.RunControlSource
+		securityNotifications bool
+		clientNotifications   bool
+		want                  []string
+		wantNotification      bool
 	}{
 		{name: "backend available", security: &protocolSecuritySource{}, want: []string{
 			XMethodSessionSecurityGet, XMethodSessionSecuritySet,
 			XMethodSessionSecurityRulesList, XMethodSessionSecurityRuleRevoke,
 		}},
+		{name: "event sender available", security: &protocolSecuritySource{}, runs: newFakeRunControl(), securityNotifications: true, clientNotifications: true, wantNotification: true},
+		{name: "event sender with legacy client", security: &protocolSecuritySource{}, runs: newFakeRunControl(), securityNotifications: true},
 		{name: "backend unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			serverConn, clientConn := net.Pipe()
 			defer clientConn.Close()
-			handler := &FrontendHandler{connectionID: "conn-test", security: tc.security}
+			handler := &FrontendHandler{connectionID: "conn-test", security: tc.security, securityNotifications: tc.securityNotifications, clientSecurityNotifications: tc.clientNotifications, runs: tc.runs}
 			server, err := aiacp.NewServer(serverConn, securityProtocolPromptHandler{})
 			if err != nil {
 				t.Fatalf("NewServer: %v", err)
@@ -59,14 +66,110 @@ func TestSessionSecurityRoutesAreCapabilityGated(t *testing.T) {
 			if containsString(got.Methods, XMethodLegacyRulesPreview) {
 				t.Errorf("legacy preview advertised without a preview backend: %v", got.Methods)
 			}
-			if containsString(got.Notifications, xgwprotocol.NotificationSessionSecurityUpdated) {
-				t.Fatal("security update notification advertised without a sender")
+			hasNotification := containsString(got.Notifications, xgwprotocol.NotificationSessionSecurityUpdated)
+			if hasNotification != tc.wantNotification {
+				t.Fatalf("security update notification advertised = %v, want %v: %v", hasNotification, tc.wantNotification, got.Notifications)
 			}
 			if (tc.security == nil) == containsString(got.Methods, XMethodSessionSecurityGet) {
 				t.Fatalf("security get registration does not match backend availability: %v", got.Methods)
 			}
 		})
 	}
+}
+
+func TestSessionSecurityInvalidationUsesAttachedSessionSubscription(t *testing.T) {
+	const sessionID = "session-a"
+	events := make(chan session.SessionEvent, 1)
+	notifications := make(chan struct {
+		method string
+		params any
+	}, 1)
+	sink := securityNotificationSink{notifications: notifications}
+	handler := &FrontendHandler{securityNotifications: true}
+	handler.InitializeReady(context.Background(), &capsReporter{caps: decodeCaps(t, `{"x-goworker.session-security-notifications":{"version":1}}`)})
+	sub := &xgwSubscription{sub: nil, done: make(chan struct{})}
+	defer close(sub.done)
+	go handler.pumpSessionEvents(sessionID, sub, events, sink)
+
+	events <- session.SessionEvent{
+		SessionID: sessionID,
+		Type:      "session.security.updated",
+		Payload:   json.RawMessage(`{"sessionId":"session-a","revision":8}`),
+	}
+	select {
+	case got := <-notifications:
+		if got.method != xgwprotocol.NotificationSessionSecurityUpdated {
+			t.Fatalf("notification method = %q", got.method)
+		}
+		notice, ok := got.params.(xgwprotocol.XSessionSecurityUpdatedNotification)
+		if !ok {
+			t.Fatalf("notification params type = %T", got.params)
+		}
+		if notice.Version != xgwprotocol.SessionSecurityVersion || notice.SessionID != sessionID || notice.Revision != 8 {
+			t.Fatalf("notification = %+v", notice)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("security invalidation was not forwarded")
+	}
+}
+
+func TestSessionSecurityInvalidationRequiresServerAndClientNegotiation(t *testing.T) {
+	const sessionID = "session-a"
+	event := session.SessionEvent{
+		SessionID: sessionID,
+		Type:      "session.security.updated",
+		Payload:   json.RawMessage(`{"sessionId":"session-a","revision":8}`),
+	}
+	for _, tc := range []struct {
+		name           string
+		serverSupports bool
+		clientCaps     string
+		wantNotify     bool
+	}{
+		{name: "both sides support notification", serverSupports: true, clientCaps: `{"x-goworker.session-security-notifications":{"version":1}}`, wantNotify: true},
+		{name: "server sender unavailable", clientCaps: `{"x-goworker.session-security-notifications":{"version":1}}`},
+		{name: "legacy client did not negotiate", serverSupports: true, clientCaps: `{}`},
+		{name: "client negotiated unsupported version", serverSupports: true, clientCaps: `{"x-goworker.session-security-notifications":{"version":2}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			notifications := make(chan struct {
+				method string
+				params any
+			}, 1)
+			handler := &FrontendHandler{securityNotifications: tc.serverSupports}
+			handler.InitializeReady(context.Background(), &capsReporter{caps: decodeCaps(t, tc.clientCaps)})
+			if err := handler.notifySessionEvent(sessionID, event, securityNotificationSink{notifications: notifications}); err != nil {
+				t.Fatalf("notifySessionEvent: %v", err)
+			}
+			if tc.wantNotify {
+				if len(notifications) != 1 {
+					t.Fatalf("notification count = %d, want 1", len(notifications))
+				}
+				if got := (<-notifications).method; got != xgwprotocol.NotificationSessionSecurityUpdated {
+					t.Fatalf("notification method = %q", got)
+				}
+				return
+			}
+			if len(notifications) != 0 {
+				t.Fatalf("unsupported notification was sent: %+v", <-notifications)
+			}
+		})
+	}
+}
+
+type securityNotificationSink struct {
+	notifications chan<- struct {
+		method string
+		params any
+	}
+}
+
+func (s securityNotificationSink) Notify(method string, params any) error {
+	s.notifications <- struct {
+		method string
+		params any
+	}{method: method, params: params}
+	return nil
 }
 
 func TestLegacyRulesPreviewRouteIsCapabilityGatedAndRoutesIdentity(t *testing.T) {

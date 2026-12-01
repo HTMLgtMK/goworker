@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -560,6 +562,90 @@ func newPersistedPlugin(t *testing.T, pv core.Provider) *AgentPlugin {
 		t.Fatal("no current session id (store mount failed)")
 	}
 	return p
+}
+
+func TestSessionSecurityMutationsPublishOnlyPersistedSessionScopedInvalidations(t *testing.T) {
+	p := newPersistedPlugin(t, fixedProvider{content: "test"})
+	sessionA := p.CurrentSessionID()
+	if sessionA == "" {
+		t.Fatal("missing session A")
+	}
+	p.BindConnectionSessionReference("security-client", sessionA)
+	sessionB := newPersistedSession(t, p, fixedProvider{content: "test"})
+
+	listenerA, stopA, err := p.sessionEvents.subscribe(sessionA)
+	if err != nil {
+		t.Fatalf("subscribe A: %v", err)
+	}
+	defer stopA()
+	listenerA2, stopA2, err := p.sessionEvents.subscribe(sessionA)
+	if err != nil {
+		t.Fatalf("subscribe second A client: %v", err)
+	}
+	defer stopA2()
+	listenerB, stopB, err := p.sessionEvents.subscribe(sessionB)
+	if err != nil {
+		t.Fatalf("subscribe B: %v", err)
+	}
+	defer stopB()
+
+	p.AcquireControl(sessionA, "security-client")
+	state, err := p.SetApprovalModeAtRevision(sessionA, "security-client", 0, session.ApprovalModeAuto)
+	if err != nil {
+		t.Fatalf("set approval mode: %v", err)
+	}
+	select {
+	case event := <-listenerA.events:
+		if event.Type != "session.security.updated" {
+			t.Fatalf("event type = %q, want %q", event.Type, "session.security.updated")
+		}
+		var notice struct {
+			SessionID string `json:"sessionId"`
+			Revision  uint64 `json:"revision"`
+		}
+		if err := json.Unmarshal(event.Payload, &notice); err != nil {
+			t.Fatalf("decode invalidation payload: %v", err)
+		}
+		if notice.SessionID != sessionA || notice.Revision != state.Revision {
+			t.Fatalf("invalidation = %+v, want session %q revision %d", notice, sessionA, state.Revision)
+		}
+		if strings.Contains(string(event.Payload), "approvalMode") || strings.Contains(string(event.Payload), "rules") {
+			t.Fatalf("invalidation carries authoritative state: %s", event.Payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("successful persisted mutation did not publish an invalidation")
+	}
+	select {
+	case event := <-listenerA2.events:
+		if event.Type != "session.security.updated" {
+			t.Fatalf("second client event type = %q", event.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second client attached to session A did not receive invalidation")
+	}
+	select {
+	case event := <-listenerB.events:
+		t.Fatalf("session B received session A invalidation: %+v", event)
+	default:
+	}
+
+	p.AcquireControl(sessionA, "security-client")
+	if _, err := p.SetApprovalModeAtRevision(sessionA, "security-client", 0, session.ApprovalModeManual); !errors.Is(err, session.ErrSecurityRevisionConflict) {
+		t.Fatalf("stale mutation error = %v, want revision conflict", err)
+	}
+	if _, err := p.RevokeScopedRuleAtRevision(sessionA, "security-client", "missing", state.Revision); err == nil {
+		t.Fatal("missing-rule mutation unexpectedly succeeded")
+	}
+	select {
+	case event := <-listenerA.events:
+		t.Fatalf("failed mutation published invalidation: %+v", event)
+	default:
+	}
+	select {
+	case event := <-listenerA2.events:
+		t.Fatalf("failed mutation reached second client: %+v", event)
+	default:
+	}
 }
 
 func TestSessionSecurityStoreIsScopedAndRestoredAfterRestart(t *testing.T) {

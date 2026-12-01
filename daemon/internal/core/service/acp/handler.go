@@ -28,6 +28,10 @@ type Evaluator = func(ctx *model.Context, input string) error
 // authorizer denies provider writes.
 type ProviderWriteAuthorizer func(connectionID string) bool
 
+type sessionSecurityNotificationSource interface {
+	SessionSecurityNotificationsAvailable() bool
+}
+
 type legacyRulesPreviewSource interface {
 	PreviewLegacyRules(sessionID, clientID string) ([]xgwprotocol.XLegacyRuleCandidate, error)
 }
@@ -74,8 +78,12 @@ type FrontendHandler struct {
 	// 降级同型。
 	runs model.RunControlSource
 	// security is optional and exposes only revision-fenced, session-scoped controls.
-	security    model.SessionSecuritySource
-	legacyRules legacyRulesPreviewSource
+	// securityNotifications is true only for sources that emit invalidations after their
+	// documented revision-fenced ACP security writes succeed.
+	security                    model.SessionSecuritySource
+	securityNotifications       bool
+	clientSecurityNotifications bool
+	legacyRules                 legacyRulesPreviewSource
 	// events 是 x-goworker 订阅泵的下行通知面:registerXGWMethods 注入本
 	// 连接的 *aiacp.Server。nil = 无 RunControlSource，订阅方法不会注册。
 	events xgwEventSink
@@ -173,6 +181,9 @@ func NewFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Comma
 			if security, ok := sessions.(model.SessionSecuritySource); ok {
 				handler.security = security
 			}
+			if notifier, ok := sessions.(sessionSecurityNotificationSource); ok {
+				handler.securityNotifications = notifier.SessionSecurityNotificationsAvailable()
+			}
 			if runs, ok := sessions.(model.RunControlSource); ok {
 				handler.runs = runs
 			}
@@ -206,8 +217,10 @@ func (h *FrontendHandler) InitializeReady(ctx context.Context, reporter aiacp.Re
 	if capable, ok := reporter.(interface {
 		ClientCapabilities() protocol.ClientCapabilities
 	}); ok {
+		clientCapabilities := capable.ClientCapabilities()
 		h.mu.Lock()
-		h.mobileClient = isMobileClient(capable.ClientCapabilities())
+		h.mobileClient = isMobileClient(clientCapabilities)
+		h.clientSecurityNotifications = supportsSessionSecurityNotifications(clientCapabilities)
 		h.mu.Unlock()
 	}
 	h.initializeOnce.Do(func() { h.initializeDeviceTools(ctx, reporter) })

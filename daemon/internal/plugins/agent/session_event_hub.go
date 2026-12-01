@@ -10,9 +10,24 @@ import (
 	"github.com/tinguo/goworker/ai-runtime/session"
 )
 
-const sessionEventBuffer = 32
+const (
+	sessionEventBuffer          = 32
+	sessionSecurityUpdatedEvent = "session.security.updated"
+)
+
+type sessionSecurityUpdated struct {
+	SessionID string `json:"sessionId"`
+	Revision  uint64 `json:"revision"`
+}
 
 var errSessionEventHubClosed = errors.New("agent: session event hub closed")
+
+func (p *AgentPlugin) publishSessionSecurityUpdated(sessionID string, revision uint64) {
+	p.sessionEventPublisher(sessionID)(sessionSecurityUpdatedEvent, sessionSecurityUpdated{
+		SessionID: sessionID,
+		Revision:  revision,
+	})
+}
 
 func (p *AgentPlugin) sessionEventPublisher(sessionID string) func(string, any) {
 	return func(eventType string, data any) {

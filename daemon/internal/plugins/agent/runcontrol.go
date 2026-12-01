@@ -140,17 +140,31 @@ func (p *AgentPlugin) runJournalStore() *session.RunJournalStore {
 // RunControlSource methods. Control orchestration, lease fencing, idempotency, and
 // approval ownership live in agentcontrol.Service; this plugin supplies runtime access.
 
+// SessionSecurityNotificationsAvailable reports whether the revision-fenced ACP approval-mode
+// and scoped-rule revocation methods publish invalidations after successful persistence.
+func (p *AgentPlugin) SessionSecurityNotificationsAvailable() bool { return true }
+
 // Session security control methods remain session-scoped and delegate lease fencing to agentcontrol.
 func (p *AgentPlugin) GetSecurityState(sessionID, connectionID string) (session.SecurityState, error) {
 	return p.control.GetSecurityState(sessionID, connectionID)
 }
 
 func (p *AgentPlugin) SetApprovalModeAtRevision(sessionID, connectionID string, expectedRevision uint64, mode session.ApprovalMode) (session.SecurityState, error) {
-	return p.control.SetApprovalModeAtRevision(sessionID, connectionID, expectedRevision, mode)
+	state, err := p.control.SetApprovalModeAtRevision(sessionID, connectionID, expectedRevision, mode)
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	p.publishSessionSecurityUpdated(sessionID, state.Revision)
+	return state, nil
 }
 
 func (p *AgentPlugin) RevokeScopedRuleAtRevision(sessionID, connectionID, ruleID string, expectedRevision uint64) (session.SecurityState, error) {
-	return p.control.RevokeScopedRuleAtRevision(sessionID, connectionID, ruleID, expectedRevision)
+	state, err := p.control.RevokeScopedRuleAtRevision(sessionID, connectionID, ruleID, expectedRevision)
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	p.publishSessionSecurityUpdated(sessionID, state.Revision)
+	return state, nil
 }
 
 // StartRun submits a background run. The connection's tool source and default-tool policy
