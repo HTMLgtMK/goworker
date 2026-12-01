@@ -4,6 +4,7 @@ package agentcontrol
 
 import (
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
+	"github.com/tinguo/goworker/ai-runtime/session"
 )
 
 // ClientKind 是 Principal 的调用方类别。V1 仅 Client(客户端连接);Internal
@@ -154,6 +155,67 @@ func (s *Service) SessionBindings(sessionID string) []string {
 // commit run under the same lease lock, so takeover cannot interleave with submission.
 func (s *Service) WithControl(sessionID, clientID string, fn func() error) error {
 	return s.leases.WithControl(sessionID, clientID, fn)
+}
+
+// GetSecurityState reads the routed session's persisted security state while holding its
+// control lease. Security changes are fenced against both takeover and runtime archive.
+func (s *Service) GetSecurityState(sessionID, clientID string) (session.SecurityState, error) {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	var state session.SecurityState
+	err = s.WithControl(sessionID, clientID, func() error {
+		var readErr error
+		state, readErr = rt.SecurityState()
+		return readErr
+	})
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	return state, nil
+}
+
+// ListScopedRules returns defensive copies of the current session's grants.
+func (s *Service) ListScopedRules(sessionID, clientID string) ([]session.ScopedRule, error) {
+	state, err := s.GetSecurityState(sessionID, clientID)
+	if err != nil {
+		return nil, err
+	}
+	return state.Rules, nil
+}
+
+// SetApprovalMode commits a session mode change under the caller's control lease.
+func (s *Service) SetApprovalMode(sessionID, clientID string, mode session.ApprovalMode) error {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return err
+	}
+	return s.WithControl(sessionID, clientID, func() error {
+		return rt.SetApprovalMode(mode)
+	})
+}
+
+// RevokeScopedRule removes one grant from the routed session under the caller's control lease.
+func (s *Service) RevokeScopedRule(sessionID, clientID, ruleID string) error {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return err
+	}
+	return s.WithControl(sessionID, clientID, func() error {
+		return rt.RevokeScopedRule(ruleID)
+	})
+}
+
+func (s *Service) securityRuntime(sessionID string) (*runtimeagent.SessionRuntime, error) {
+	if sessionID == "" {
+		return nil, sessionNotFoundErr(sessionID)
+	}
+	rt := s.route(sessionID)
+	if rt == nil || rt.ID != sessionID {
+		return nil, sessionNotFoundErr(sessionID)
+	}
+	return rt, nil
 }
 
 // TrackedRequest 返回 (sessionID, requestID) 的已记账 RunHandle(幂等表按键直查
