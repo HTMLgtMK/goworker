@@ -36,12 +36,36 @@ The Android mode/rule-management UI is not complete. A fake client can exercise 
 2. `spec.md` and both T003 contract files now exist, but their task-list entries remain unchecked. Review and approve those contracts, including the risk/mode matrix, legacy `sandbox.mode=off` interaction, trusted capability mapping, reviewer request bounds, protocol fencing, and migration contracts.
 3. T006+ is gated on that review/sign-off. Constitution approval itself is no longer pending. No 009 implementation or acceptance checks have run in this documentation work.
 
-## Configuration and defaults (proposed contract)
+## Configuration and defaults
+
+The historical gate and proposed matrix below describe design intent. The current shared control plane rejects `accept_edits`; do not treat the matrix as a statement that it can be enabled. Configure the independent reviewer in the daemon configuration, for example (replace the endpoint and model with an authorized deployment):
+
+```yaml
+reviewer:
+  provider:
+    type: openai
+    endpoint: http://127.0.0.1:8001/v1
+    models:
+      review-model: {}
+  model: review-model
+  timeout_seconds: 30
+  max_input_bytes: 8192
+  max_output_bytes: 4096
+  max_concurrent: 2
+```
+
+All four limits must be positive when configured. Configure credentials using the deployment's established secret-management mechanism; do not check them into the repository. The reviewer receives the operation, currently the bash command for eligible Auto requests, and the fixed review instructions. It does not receive tool execution capability. Remote providers can retain this data and charge for calls. `max_output_bytes` is checked after the response arrives, not a transport size limit.
+
+### Audit behavior
+
+`sandbox.audit_log: true` enables a lazily opened `audit/audit.jsonl`. Session-engine bash and permission-gated external-tool decisions use redacted records with session/run/tool identifiers where available, risk, reason, decision and elapsed time; command, arguments and reviewer context are excluded. `outcome: executed` means the pre-execution decision permitted the call, **not** that the tool actually ran or succeeded. Compatibility paths for unmarked internal tools and legacy `mcp_`/`sys_` fallback are not comprehensively audited. Explicit legacy middleware/API use may still write the old record containing raw commands. Opening or writing the audit log can fail; a warning is logged and the tool decision remains unchanged, so audit availability is not guaranteed. Restrict access and manage retention externally.
+
+## Configuration contract notes
 
 - Session `approval_mode` is independent of `sandbox.mode`; a new or legacy session with no valid security record starts as `manual`.
 - Existing `sandbox.mode`, old global `allow_rules` and `tool_allow_rules` remain intact for compatibility. They are not silently copied into new session grants.
 - Auto requires an explicitly configured independent provider/model; it does not use the executing agent as fallback. Missing reviewer configuration is a fail-closed result for calls requiring review.
-- Reviewer calls have bounded input/output, timeout and concurrency. The eventual configuration key names and defaults must be defined in T024; they are not invented by this runbook.
+- Reviewer calls have bounded input/output, timeout and concurrency, configured with the keys above.
 - Review data leaves the host for the separately selected provider/model. Disclose provider, model, data categories and cost implications before enabling it.
 
 ## Expected operation matrix (contract still to be finalized in T003)
@@ -104,6 +128,15 @@ Use a fake reviewer and fake ACP/Host; do not call a real model for the determin
 - On Android fake ACP, switch sessions, import/revoke, exercise old capability downgrade, and verify the UI displays exact grant scope, reviewer outbound-data disclosure, and no `Allow always` for force-human tools. Device execution remains separate opt-in.
 
 ## Results ledger
+
+### Go repository checks on 2026-12-02
+
+- `go test -race ./...` passed in all five affected Go modules. The runtime and ACP packages were rerun after their later changes; some unchanged packages used cached results.
+- Coverage was also measured before the subsequent audit review fixes with `go test -coverpkg=./... -coverprofile=... ./...` per module, comparing tracked Go changes since `629e3a0^` with deduplicated Go coverage blocks that intersect added/modified lines. Approximate statement coverage for those blocks: sandbox 616/706 (87.3%), runtime 985/1161 (84.8%), ACP 20/24 (83.3%), daemon 527/620 (85.0%); ai-session has no intersecting changed blocks in that diff. A block can contain unchanged statements, so this is not exact changed-line coverage and is not proof that every newly added non-UI path meets the target. Cross-module coverage is not aggregated. T059 remains open pending an exact changed-code assessment.
+- `daemon/internal/core/model/TestACPFeedbackAbortsToolAndReachesModel` uses an in-memory ACP connection, real session middleware and fake provider/tool. The `reject_once` + `content` response aborted the call, executed the tool zero times, and appeared in the next model request as a tool result. It does not exercise an Android UI.
+- `ai-runtime/agent/TestManagedAutoReviewerDenialReachesModelWithoutHuman` uses a managed Run and fake reviewer: the denial reached the next model request and the human decision callback was never invoked. This does not evaluate a real model or cover the entire ACP control plane.
+- ACP legacy-rule preview/import/revoke and reconnect tests, runtime session isolation, and control-lease tests pass in their respective module suites. These are separate tests, not one combined two-session acceptance. The requested Accept edits end-to-end scenario remains unavailable because the shared control plane rejects that mode.
+- Session security audit now covers the documented policy paths and emits a warning if a write fails; see the scope and legacy exceptions above. No device/emulator or live reviewer evaluation was performed.
 
 ### Interim checks on 2026-12-02
 

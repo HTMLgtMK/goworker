@@ -2,7 +2,7 @@
 
 **输入**：已批准方案 [`ai-sandbox-structured-finch.md`](/Users/tinguo/.claude/plans/ai-sandbox-structured-finch.md)；现有基线 `specs/001-command-decision-engine/plan.md`、`specs/005-unified-tool-risk-policy/plan.md`。
 
-**状态**：此任务清单由已批准方案拆解；已完成的独立任务按已提交代码和测试核对勾选。实际测试文件可因实现拆分不同于最初规划路径。审计记录 API 已完成，但决策链审计接线仍待完成；仅部分完成的端到端能力保持未勾选。以下 US 编号是按交付切片整理，与规格的用户故事对应关系见下文。编号 009 仅为本清单目录名，不改变当前分支。
+**状态**：此任务清单由已批准方案拆解；已完成的独立任务按已提交代码和测试核对勾选。实际测试文件可因实现拆分不同于最初规划路径。Session bash 和声明权限的外部工具已接入脱敏审计；legacy fallback 和未标记内部工具并非完整审计覆盖。仅部分完成的端到端能力保持未勾选。以下 US 编号是按交付切片整理，与规格的用户故事对应关系见下文。编号 009 仅为本清单目录名，不改变当前分支。
 
 **范围**：Go 主仓库与独立 Android 仓库 `/Users/tinguo/AndroidStudioProjects/goworkerclient`；不包含 OS 级沙箱实现。任务默认在主仓库执行，Android 路径显式标识。`[P]` 仅表示前置条件完成后可与同一批不同文件的任务并行；涉及同一文件的任务须串行或先协调接口。所有有行为的任务先写测试并确认 RED，再实现 GREEN。
 

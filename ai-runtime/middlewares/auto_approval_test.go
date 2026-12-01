@@ -801,7 +801,6 @@ func TestSessionPolicyAuditsEngineDecisions(t *testing.T) {
 			legacyMode:       sandbox.ModeNormal,
 			command:          "python -c 'print(1)'",
 			reviewer:         &fakeAutoReviewer{verdict: reviewer.VerdictAllow},
-			wantUser:         "allow",
 			wantEngine:       "review",
 			wantOutcome:      "executed",
 			wantReviewerCall: 1,
@@ -833,15 +832,22 @@ func TestSessionPolicyAuditsEngineDecisions(t *testing.T) {
 			if _, ok := interruptFor(t, emitter.tokens, "bash"); ok && tc.mode == sandbox.ApprovalModeAuto {
 				t.Fatal("Auto emitted a HITL interrupt")
 			}
-			entry := readAuditEntry(t, auditDir)
-			if entry.EngineDecision != tc.wantEngine || entry.UserDecision != tc.wantUser || entry.Outcome != tc.wantOutcome {
-				t.Fatalf("audit decision = (%q, %q, %q), want (%q, %q, %q)", entry.EngineDecision, entry.UserDecision, entry.Outcome, tc.wantEngine, tc.wantUser, tc.wantOutcome)
+			data, err := os.ReadFile(filepath.Join(auditDir, "audit.jsonl"))
+			if err != nil {
+				t.Fatal(err)
 			}
-			if entry.Command != tc.command {
-				t.Fatalf("audit command = %q, want original command", entry.Command)
+			var entry sandbox.SecurityAuditEntry
+			if err := json.Unmarshal(data, &entry); err != nil {
+				t.Fatal(err)
 			}
-			if entry.Cwd != "" {
-				t.Fatalf("audit unexpectedly added cwd %q", entry.Cwd)
+			if entry.Decision != tc.wantEngine || entry.UserDecision != tc.wantUser || entry.Outcome != tc.wantOutcome {
+				t.Fatalf("audit decision = (%q, %q, %q), want (%q, %q, %q)", entry.Decision, entry.UserDecision, entry.Outcome, tc.wantEngine, tc.wantUser, tc.wantOutcome)
+			}
+			if entry.SessionID != "session-1" || entry.RunID != "run-1" || entry.ToolCallID != "t1" || entry.ToolName != "bash" || entry.ApprovalMode != string(tc.mode) || entry.ReasonCode == "" {
+				t.Fatalf("missing audit correlation or reason: %+v", entry)
+			}
+			if strings.Contains(string(data), tc.command) {
+				t.Fatalf("audit leaked command: %s", data)
 			}
 		})
 	}

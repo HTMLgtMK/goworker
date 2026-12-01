@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -177,6 +178,8 @@ func (mw *HITLMiddleware) OnBeforeTool(ev *core.BeforeToolEvent) *core.Middlewar
 	}
 	if ev.Tool == nil {
 		if mw.policyEnabled && mw.autoPolicy.ApprovalMode() != sandbox.ApprovalModeManual {
+			result := sandbox.EngineOutcome{Assessment: sandbox.RiskAssessment{Level: sandbox.RiskUnclassified, Source: sandbox.SourceUnclassified}, ReasonCode: "missing_tool_identity"}
+			mw.recordSessionAudit(ev, time.Now(), result, "deny", "", "blocked")
 			return mw.block(ev, "⛔ session approval requires a tool identity")
 		}
 		return &core.MiddlewareResponse{}
@@ -205,24 +208,30 @@ func (mw *HITLMiddleware) OnBeforeTool(ev *core.BeforeToolEvent) *core.Middlewar
 
 // resolveToolPolicy returns only explicit permission-gated tool declarations.
 func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.MiddlewareResponse {
+	started := time.Now()
+	deny := func(reasonCode, message string) *core.MiddlewareResponse {
+		result := sandbox.EngineOutcome{Assessment: sandbox.RiskAssessment{Level: sandbox.RiskUnclassified, Source: sandbox.SourceUnclassified}, ReasonCode: reasonCode}
+		mw.recordSessionAudit(ev, started, result, "deny", "", "blocked")
+		return mw.block(ev, message)
+	}
 	if mw.autoIdentity == nil {
-		return mw.block(ev, "⛔ session approval policy is unavailable")
+		return deny("missing_policy_identity", "⛔ session approval policy is unavailable")
 	}
 	if ev.Ctx == nil {
-		return mw.block(ev, "⛔ session approval requires a run context")
+		return deny("missing_run_context", "⛔ session approval requires a run context")
 	}
 	sessionID, runID, ok := mw.autoIdentity(ev.Ctx)
 	if !ok || strings.TrimSpace(ev.Tool.ID) == "" {
-		return mw.block(ev, "⛔ session approval requires a trusted run and tool identity")
+		return deny("missing_run_identity", "⛔ session approval requires a trusted run and tool identity")
 	}
 
 	toolName := ev.Tool.Function.Name
 	if strings.TrimSpace(toolName) == "" || ev.ToolDef == nil || ev.ToolDef.Name != toolName {
-		return mw.block(ev, "⛔ session approval requires a host-bound tool definition")
+		return deny("missing_tool_definition", "⛔ session approval requires a host-bound tool definition")
 	}
 	if toolName != "bash" {
 		if mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAuto {
-			return mw.block(ev, "⛔ automatic approval denied this operation: external tool lacks host-bound capability")
+			return deny("unbound_external_tool", "⛔ automatic approval denied this operation: external tool lacks host-bound capability")
 		}
 		metadata := sandbox.NormalizeToolMetadata(ev.ToolDef.Metadata)
 		args, _ := json.Marshal(ev.Args)
@@ -236,17 +245,20 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 			ForceHITL:  metadata.ForceHITL,
 			CreatedAt:  now,
 			ExpiresAt:  now.Add(hitl.DefaultTimeout),
-		}, nil)
+		}, func(d hitl.Decision, result string) {
+			assessment := sandbox.RiskAssessment{Level: sandbox.RiskUnclassified, Source: sandbox.SourceUnclassified}
+			mw.recordSessionAudit(ev, started, sandbox.EngineOutcome{Assessment: assessment, ReasonCode: "unbound_external_tool"}, "hitl", string(d.Type), result)
+		})
 	}
 	if mw.autoHostTools == nil || !mw.autoHostTools.IsBound(ev.ToolDef) {
 		if mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAuto {
-			return mw.block(ev, "⛔ automatic approval requires a host-bound bash executor")
+			return deny("unbound_bash", "⛔ automatic approval requires a host-bound bash executor")
 		}
-		return mw.block(ev, "⛔ session approval requires a host-bound bash executor")
+		return deny("unbound_bash", "⛔ session approval requires a host-bound bash executor")
 	}
 	command, valid := ev.Args["command"].(string)
 	if !valid {
-		return mw.block(ev, "⛔ session approval could not verify the command")
+		return deny("invalid_command", "⛔ session approval could not verify the command")
 	}
 
 	request := sandbox.Request{
@@ -260,47 +272,55 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 	if metadata.ForceHITL {
 		scope, err := sandbox.NewToolScope()
 		if err != nil {
-			return mw.block(ev, "⛔ session approval could not verify the tool policy")
+			return deny("invalid_tool_policy", "⛔ session approval could not verify the tool policy")
 		}
 		capability, err := sandbox.NewTrustedToolCapability(toolName, scope, sandbox.RiskUnclassified, 0, true)
 		if err != nil {
-			return mw.block(ev, "⛔ session approval could not verify the tool policy")
+			return deny("invalid_tool_policy", "⛔ session approval could not verify the tool policy")
 		}
 		request.TrustedCapability = capability
 	}
 
 	policy, err := mw.runPolicy(sessionID, runID)
 	if err != nil {
-		return mw.block(ev, "⛔ session approval could not build the run policy")
+		return deny("invalid_run_policy", "⛔ session approval could not build the run policy")
 	}
 	engine := sandbox.NewEngine()
 	outcome, err := engine.Decide(request, policy)
 	if err != nil {
-		return mw.block(ev, "⛔ session approval denied this operation because policy evaluation failed")
+		return deny("policy_evaluation_failed", "⛔ session approval denied this operation because policy evaluation failed")
 	}
 	switch outcome.Decision {
 	case sandbox.EngineAllow:
-		mw.recordSessionAudit(outcome.Assessment, command, "allow", "", "executed")
+		mw.recordSessionAudit(ev, started, outcome, "allow", "", "executed")
 		return &core.MiddlewareResponse{}
 	case sandbox.EngineReview:
 		if mw.autoPolicy.ApprovalMode() != sandbox.ApprovalModeAuto || mw.autoReviewer == nil {
-			mw.recordSessionAudit(outcome.Assessment, command, "review", "", "blocked")
+			outcome.ReasonCode = "reviewer_unavailable"
+			mw.recordSessionAudit(ev, started, outcome, "review", "", "blocked")
 			return mw.block(ev, "⛔ automatic approval denied this operation: reviewer is not configured")
 		}
 		verdict, reviewErr := mw.autoReviewer.Review(ev.Ctx, autoReviewOperation(request))
 		if reviewErr != nil {
-			verdict = reviewer.VerdictUncertain
-		}
-		resolved, resolveErr := engine.ResolveReview(request, policy, sandbox.ReviewVerdict(verdict))
-		if resolveErr != nil || resolved.Decision != sandbox.EngineAllow {
-			mw.recordSessionAudit(outcome.Assessment, command, "review", "", "blocked")
+			outcome.ReasonCode = "reviewer_error"
+			mw.recordSessionAudit(ev, started, outcome, "review", "", "blocked")
 			return mw.block(ev, "⛔ automatic reviewer denied or could not verify this operation")
 		}
-		mw.recordSessionAudit(resolved.Assessment, command, "review", string(verdict), "executed")
+		resolved, resolveErr := engine.ResolveReview(request, policy, sandbox.ReviewVerdict(verdict))
+		if resolveErr != nil {
+			outcome.ReasonCode = "reviewer_resolution_failed"
+			mw.recordSessionAudit(ev, started, outcome, "review", "", "blocked")
+			return mw.block(ev, "⛔ automatic reviewer denied or could not verify this operation")
+		}
+		if resolved.Decision != sandbox.EngineAllow {
+			mw.recordSessionAudit(ev, started, resolved, "review", "", "blocked")
+			return mw.block(ev, "⛔ automatic reviewer denied or could not verify this operation")
+		}
+		mw.recordSessionAudit(ev, started, resolved, "review", "", "executed")
 		return &core.MiddlewareResponse{}
 	case sandbox.EngineAsk:
 		if mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAuto {
-			mw.recordSessionAudit(outcome.Assessment, command, "deny", "", "blocked")
+			mw.recordSessionAudit(ev, started, outcome, "deny", "", "blocked")
 			return mw.block(ev, "⛔ automatic approval cannot request human approval")
 		}
 		assessment := outcome.Assessment
@@ -328,10 +348,10 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 			if d.Type == hitl.DecisionEdit && strings.TrimSpace(d.Command) != "" {
 				return
 			}
-			mw.recordSessionAudit(assessment, command, "hitl", string(d.Type), auditOutcome)
+			mw.recordSessionAudit(ev, started, outcome, "hitl", string(d.Type), auditOutcome)
 		})
 	case sandbox.EngineDeny:
-		mw.recordSessionAudit(outcome.Assessment, command, "deny", "", "blocked")
+		mw.recordSessionAudit(ev, started, outcome, "deny", "", "blocked")
 		if outcome.ReasonCode == "force_human_auto_denied" {
 			return mw.block(ev, "⛔ this tool requires human approval")
 		}
@@ -340,7 +360,7 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 		}
 		return mw.block(ev, fmt.Sprintf("⛔ session approval denied this operation (%s)", outcome.ReasonCode))
 	default:
-		return mw.block(ev, "⛔ session approval returned an unsupported decision")
+		return deny("unsupported_policy_decision", "⛔ session approval returned an unsupported decision")
 	}
 }
 
@@ -370,6 +390,13 @@ func resolveToolPolicy(ev *core.BeforeToolEvent) (sandbox.ToolPolicyMetadata, bo
 }
 
 func (mw *HITLMiddleware) checkPolicyTool(ev *core.BeforeToolEvent, policy sandbox.ToolPolicyMetadata) *core.MiddlewareResponse {
+	started := time.Now()
+	auditResult := sandbox.EngineOutcome{Assessment: sandbox.RiskAssessment{Level: policy.RiskLevel, Source: sandbox.SourceUnclassified}, ReasonCode: "declared_tool_policy"}
+	audit := func(decision, user, outcome string) {
+		if mw.policyEnabled {
+			mw.recordSessionAudit(ev, started, auditResult, decision, user, outcome)
+		}
+	}
 	decision := mw.toolDecision(policy)
 	if mw.policyEnabled && mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeManual && mw.sandboxCfg.Mode == sandbox.ModeOff {
 		decision = "hitl"
@@ -391,11 +418,13 @@ func (mw *HITLMiddleware) checkPolicyTool(ev *core.BeforeToolEvent, policy sandb
 	}
 	switch decision {
 	case "allow":
+		audit("allow", "", "executed")
 		return &core.MiddlewareResponse{}
 	case "deny":
+		audit("deny", "", "blocked")
 		return mw.block(ev, fmt.Sprintf("⛔ tool %s denied in %s mode (risk_level=%s)", ev.Tool.Function.Name, mw.sandboxCfg.Mode, policy.RiskLevel))
 	default:
-		return mw.confirm(ev, req, nil)
+		return mw.confirm(ev, req, func(d hitl.Decision, result string) { audit("hitl", string(d.Type), result) })
 	}
 }
 
@@ -545,7 +574,7 @@ func (mw *HITLMiddleware) recordAudit(out sandbox.Outcome, userDec, outcome stri
 	if mw.audit == nil {
 		return
 	}
-	mw.audit.Record(sandbox.AuditEntry{
+	if err := mw.audit.Record(sandbox.AuditEntry{
 		Timestamp:      time.Now(),
 		Command:        out.Command,
 		RiskLevel:      out.Level.String(),
@@ -555,24 +584,35 @@ func (mw *HITLMiddleware) recordAudit(out sandbox.Outcome, userDec, outcome stri
 		EngineDecision: out.Decision.String(),
 		UserDecision:   userDec,
 		Outcome:        outcome,
-	})
+	}); err != nil {
+		slog.Warn("sandbox: legacy audit write failed", "err", err)
+	}
 }
 
-func (mw *HITLMiddleware) recordSessionAudit(assessment sandbox.RiskAssessment, command, engineDecision, userDecision, outcome string) {
+func (mw *HITLMiddleware) recordSessionAudit(ev *core.BeforeToolEvent, started time.Time, result sandbox.EngineOutcome, engineDecision, userDecision, outcome string) {
 	if mw.audit == nil {
 		return
 	}
-	mw.audit.Record(sandbox.AuditEntry{
-		Timestamp:      time.Now(),
-		Command:        command,
-		RiskLevel:      assessment.Level.String(),
-		Effects:        assessment.Effects.Names(),
-		Reasons:        assessment.Reasons,
-		Source:         assessment.Source.String(),
-		EngineDecision: engineDecision,
-		UserDecision:   userDecision,
-		Outcome:        outcome,
-	})
+	entry := sandbox.SecurityAuditEntry{
+		Timestamp: time.Now(), ApprovalMode: string(mw.autoPolicy.ApprovalMode()),
+		RiskLevel: result.Assessment.Level.String(), Effects: result.Assessment.Effects.Names(),
+		Source: result.Assessment.Source.String(), ReasonCode: result.ReasonCode,
+		Decision: engineDecision, UserDecision: userDecision, Outcome: outcome,
+		DurationMS: time.Since(started).Milliseconds(),
+	}
+	if ev != nil {
+		if ev.Tool != nil {
+			entry.ToolCallID, entry.ToolName = ev.Tool.ID, ev.Tool.Function.Name
+		}
+		if ev.Ctx != nil && mw.autoIdentity != nil {
+			if sessionID, runID, ok := mw.autoIdentity(ev.Ctx); ok {
+				entry.SessionID, entry.RunID = sessionID, runID
+			}
+		}
+	}
+	if err := mw.audit.RecordSecurity(entry); err != nil {
+		slog.Warn("sandbox: security audit write failed", "err", err)
+	}
 }
 
 // riskReason 组装 HITL 展示用的风险原因：中文描述 + 风险等级 + 副作用。
@@ -636,6 +676,9 @@ func appendToolAllowRule(rules []sandbox.ToolAllowRule, next sandbox.ToolAllowRu
 func (mw *HITLMiddleware) confirm(ev *core.BeforeToolEvent, req *hitl.InterruptRequest, onDecide func(d hitl.Decision, outcome string)) *core.MiddlewareResponse {
 	payload, err := json.Marshal(req)
 	if err != nil {
+		if onDecide != nil {
+			onDecide(hitl.Decision{}, "blocked")
+		}
 		return mw.reject(ev, "⛔ failed to encode interrupt request")
 	}
 	if ev.Emit != nil {
@@ -650,6 +693,9 @@ func (mw *HITLMiddleware) confirm(ev *core.BeforeToolEvent, req *hitl.InterruptR
 	}
 
 	if mw.decisionProvider == nil {
+		if onDecide != nil {
+			onDecide(hitl.Decision{}, "blocked")
+		}
 		return mw.reject(ev, "⛔ no decision provider available")
 	}
 	d := mw.decisionProvider.GetDecision(ev.Ctx, req)
@@ -738,8 +784,8 @@ func (mw *HITLMiddleware) confirm(ev *core.BeforeToolEvent, req *hitl.InterruptR
 					}
 				}
 			}
-			audit("executed")
 		}
+		audit("executed")
 	case hitl.DecisionReject:
 		audit("blocked")
 		return mw.reject(ev, "⛔ rejected by user")
@@ -761,14 +807,20 @@ func (mw *HITLMiddleware) confirm(ev *core.BeforeToolEvent, req *hitl.InterruptR
 }
 
 func (mw *HITLMiddleware) recheckEditedSessionCommand(ev *core.BeforeToolEvent, command string) *core.MiddlewareResponse {
+	started := time.Now()
+	deny := func(reason, message string) *core.MiddlewareResponse {
+		result := sandbox.EngineOutcome{Assessment: sandbox.RiskAssessment{Level: sandbox.RiskUnclassified, Source: sandbox.SourceUnclassified}, ReasonCode: reason}
+		mw.recordSessionAudit(ev, started, result, "deny", string(hitl.DecisionEdit), "blocked")
+		return mw.block(ev, message)
+	}
 	if mw.autoIdentity == nil || ev.Ctx == nil || ev.Tool == nil || ev.ToolDef == nil ||
 		ev.ToolDef.Name != "bash" || strings.TrimSpace(ev.Tool.ID) == "" ||
 		mw.autoHostTools == nil || !mw.autoHostTools.IsBound(ev.ToolDef) {
-		return mw.block(ev, "⛔ edited command could not be verified against session policy")
+		return deny("edited_tool_unverified", "⛔ edited command could not be verified against session policy")
 	}
 	sessionID, runID, ok := mw.autoIdentity(ev.Ctx)
 	if !ok {
-		return mw.block(ev, "⛔ edited command requires a trusted run identity")
+		return deny("edited_missing_identity", "⛔ edited command requires a trusted run identity")
 	}
 	request := sandbox.Request{
 		SessionID:  sessionID,
@@ -780,26 +832,27 @@ func (mw *HITLMiddleware) recheckEditedSessionCommand(ev *core.BeforeToolEvent, 
 	if sandbox.NormalizeToolMetadata(ev.ToolDef.Metadata).ForceHITL {
 		scope, err := sandbox.NewToolScope()
 		if err != nil {
-			return mw.block(ev, "⛔ edited command policy could not be verified")
+			return deny("edited_invalid_policy", "⛔ edited command policy could not be verified")
 		}
 		capability, err := sandbox.NewTrustedToolCapability("bash", scope, sandbox.RiskUnclassified, 0, true)
 		if err != nil {
-			return mw.block(ev, "⛔ edited command policy could not be verified")
+			return deny("edited_invalid_policy", "⛔ edited command policy could not be verified")
 		}
 		request.TrustedCapability = capability
 	}
 	policy, err := mw.runPolicy(sessionID, runID)
 	if err != nil {
-		return mw.block(ev, "⛔ edited command policy could not be verified")
+		return deny("edited_invalid_policy", "⛔ edited command policy could not be verified")
 	}
 	outcome, err := sandbox.NewEngine().Decide(request, policy)
-	if err != nil || outcome.Decision != sandbox.EngineAllow {
-		if err == nil {
-			mw.recordSessionAudit(outcome.Assessment, command, "deny", string(hitl.DecisionEdit), "blocked")
-		}
+	if err != nil {
+		return deny("edited_policy_evaluation_failed", "⛔ edited command could not be evaluated against session policy")
+	}
+	if outcome.Decision != sandbox.EngineAllow {
+		mw.recordSessionAudit(ev, started, outcome, "deny", string(hitl.DecisionEdit), "blocked")
 		return mw.block(ev, "⛔ edited command is not allowed by the captured session policy; submit it as a new tool call for approval")
 	}
-	mw.recordSessionAudit(outcome.Assessment, command, "allow", string(hitl.DecisionEdit), "executed")
+	mw.recordSessionAudit(ev, started, outcome, "allow", string(hitl.DecisionEdit), "executed")
 	return nil
 }
 

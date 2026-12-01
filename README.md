@@ -70,15 +70,16 @@ Command safety (`sandbox`): legacy `bash` policy uses a structured decision
 chain — `Assess` (risk level benign-reserved + side-effect dimensions) → `Policy`
 matrix → `allow / hitl / deny`. Unknown commands default to HITL confirmation
 (Unknown ≠ Safe); regex rules stay deterministic. Injection vectors (subshell,
-interpreter `-c`, eval) and newline-joined commands are flagged. Set
-`sandbox.audit_log: true` to append legacy decisions (including the human verdict)
-to `audit/audit.jsonl`.
+interpreter `-c`, eval) and newline-joined commands are flagged. With
+`sandbox.audit_log: true`, session-policy decisions append redacted records to
+`audit/audit.jsonl`; see the security quickstart for coverage and limitations.
 
 Session security stores an approval mode per session: `manual` (default),
 `accept_edits`, or `auto`; the value is independent of `sandbox.mode`. The policy
 engine defines all three, but the current ACP control plane supports setting
-`manual` and `auto` only; it rejects `accept_edits`. `manual` continues through the
-legacy permission path rather than the new session policy engine. The new Auto
+`manual` and `auto` only; it rejects `accept_edits`. Manual bash calls use the
+session policy engine; permission-gated external tools use their declared legacy
+risk policy. The new Auto
 review path is currently wired only for host-bound `bash`; unsupported or
 untrusted tools are denied, not sent to the reviewer. Do not rely on
 `accept_edits` to auto-approve edits. In Auto's new-engine path, hard denies, host
@@ -98,10 +99,10 @@ size cap. Provider calls also have a configured timeout and concurrency limit.
 
 Legacy `sandbox.mode` values (`normal`, `auto`, `strict`, `readonly`, `off`) are
 not session approval modes. `sandbox.mode: off` bypasses the legacy `Evaluate`
-policy used by the current Manual permission path, so Manual is not protected by
-the new session engine's hard-deny/host-boundary checks in that configuration.
-The new Auto bash path uses the session engine and does not inherit this legacy
-off bypass. Old `sandbox.allow_rules` and `sandbox.tool_allow_rules` are not
+policy, but session-policy bash decisions in Manual and Auto do not inherit this
+bypass: hard-deny and applicable host restrictions remain in force. Manual
+permission-gated external tools with `off` require human approval. Old
+`sandbox.allow_rules` and `sandbox.tool_allow_rules` are not
 automatically applied to sessions. The daemon's capability-gated ACP control
 currently accepts `manual` and `auto` mode changes, exposes session state and rule
 listing/revocation, plus legacy-rule preview and explicit selection for import into

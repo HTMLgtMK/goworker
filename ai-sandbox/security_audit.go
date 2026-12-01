@@ -16,6 +16,7 @@ type SecurityAuditEntry struct {
 	Source       string    `json:"source,omitempty"`
 	ReasonCode   string    `json:"reason_code,omitempty"`
 	Decision     string    `json:"decision,omitempty"`
+	UserDecision string    `json:"user_decision,omitempty"`
 	Outcome      string    `json:"outcome,omitempty"`
 	DurationMS   int64     `json:"duration_ms,omitempty"`
 }

@@ -74,8 +74,10 @@ daemon ──→ ai-runtime ──→ ai-core ──→ (zero goworker deps)
 
 Session approval mode is separate from the legacy `sandbox.mode`. The shared
 control plane currently permits `manual` and `auto` changes; `accept_edits` is
-rejected even though the policy engine defines it. Manual uses the legacy
-permission path, including the legacy `off` bypass. Auto's new review path is
+rejected even though the policy engine defines it. Manual bash uses the session
+engine, including hard-deny checks even when legacy `sandbox.mode` is `off`;
+permission-gated external tools retain their declared risk-policy path, with
+human confirmation in Manual + `off`. Auto's review path is
 currently limited to host-bound `bash`; unsupported tools and force-human calls
 are denied rather than falling back to human approval. This policy is not OS or
 process isolation: the tool host must enforce filesystem, network and device
