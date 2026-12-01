@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -374,6 +375,32 @@ func TestLegacySessionCommandRuleIsIgnoredAfterStoreReopen(t *testing.T) {
 	}
 }
 
+func TestSessionPolicyDependenciesEnableAcceptEditsWithoutReviewer(t *testing.T) {
+	calls := 0
+	s := NewSession(SessionDeps{
+		NewReviewer: func(*config.Config) (middlewares.AutoReviewer, error) {
+			calls++
+			return &runtimeReviewerStub{verdict: reviewer.VerdictAllow}, nil
+		},
+	})
+	cfg := config.Default()
+	ctx := withRunIdentity(context.Background(), "session-accept-edits", "run-1")
+
+	policy, review, enabled := s.autoApprovalDependencies(
+		ctx,
+		session.SecurityState{ApprovalMode: session.ApprovalModeAcceptEdits},
+		sandbox.NewFromConfig(&cfg.Sandbox),
+		cfg,
+	)
+
+	if !enabled || policy.ApprovalMode() != sandbox.ApprovalModeAcceptEdits {
+		t.Fatalf("Accept edits policy: enabled=%t mode=%q", enabled, policy.ApprovalMode())
+	}
+	if review != nil || calls != 0 {
+		t.Fatalf("Accept edits constructed reviewer %T %d times; want none", review, calls)
+	}
+}
+
 func TestAutoApprovalDependenciesUseRunScopedSecurityAndIndependentReviewer(t *testing.T) {
 	fake := &runtimeReviewerStub{verdict: reviewer.VerdictAllow}
 	calls := 0
@@ -417,6 +444,44 @@ type runtimeReviewerStub struct {
 
 func (r *runtimeReviewerStub) Review(context.Context, string) (reviewer.Verdict, error) {
 	return r.verdict, nil
+}
+
+func TestUnmanagedManualSessionRunExecutesTrustedLowRiskBash(t *testing.T) {
+	cfg := config.Default()
+	cfg.Sandbox.AllowedWorkDir = t.TempDir()
+	provider := &scriptedChatProvider{msgs: []core.Message{
+		{
+			Role: "assistant",
+			ToolCalls: []core.ToolCall{{
+				ID:   "unmanaged-manual-call",
+				Type: "function",
+				Function: core.ToolCallFunction{
+					Name:      "bash",
+					Arguments: `{"command":"printf unmanaged-manual-ok"}`,
+				},
+			}},
+		},
+		{Role: "assistant", Content: "done"},
+	}}
+	s := NewSession(SessionDeps{
+		Config:        cfg,
+		SecurityStore: newMemorySecurityStore(),
+		CollectTools: func(sandboxCfg *sandbox.Config, options ToolCollectionOptions) []core.Tool {
+			return DefaultTools(sandboxCfg, options.HostToolRegistry)
+		},
+		NewProvider: func(*config.Config) (core.Provider, error) { return provider, nil },
+	})
+
+	var output strings.Builder
+	result, err := s.Run(context.Background(), RunRequest{Input: "run the safe command"}, RunCallbacks{
+		WriteToken: func(_ RenderKind, content string, _ bool) { output.WriteString(content) },
+	})
+	if err != nil || result.State != RunCompleted {
+		t.Fatalf("Session.Run = %+v, %v; want completed", result, err)
+	}
+	if !strings.Contains(output.String(), "unmanaged-manual-ok") {
+		t.Fatalf("unmanaged Manual run output = %q, want bash result", output.String())
+	}
 }
 
 func TestSessionSecuritySnapshotsAreDefensiveCopies(t *testing.T) {
