@@ -10,6 +10,8 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/config"
+	"github.com/tinguo/goworker/ai-runtime/middlewares"
+	"github.com/tinguo/goworker/ai-runtime/reviewer"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
@@ -335,6 +337,51 @@ func TestSessionSecuritySnapshotIsRunScoped(t *testing.T) {
 	if got := s.SecurityState().ApprovalMode; got != session.ApprovalModeAuto {
 		t.Fatalf("current mode = %q, want auto for next run", got)
 	}
+}
+
+func TestAutoApprovalDependenciesUseRunScopedSecurityAndIndependentReviewer(t *testing.T) {
+	fake := &runtimeReviewerStub{verdict: reviewer.VerdictAllow}
+	calls := 0
+	s := NewSession(SessionDeps{
+		NewReviewer: func(cfg *config.Config) (middlewares.AutoReviewer, error) {
+			calls++
+			if cfg.Reviewer.Model != "security-model" {
+				t.Fatalf("reviewer config model = %q", cfg.Reviewer.Model)
+			}
+			return fake, nil
+		},
+	})
+	cfg := config.Default()
+	cfg.Reviewer.Model = "security-model"
+	sandboxCfg := sandbox.NewFromConfig(&cfg.Sandbox)
+	ctx := withRunIdentity(context.Background(), "session-42", "run-7")
+
+	policy, review, enabled := s.autoApprovalDependencies(ctx, session.SecurityState{ApprovalMode: session.ApprovalModeAuto}, sandboxCfg, cfg)
+	if !enabled {
+		t.Fatal("Auto approval was not enabled for the captured session mode")
+	}
+	if policy.SessionID() != "session-42" || policy.ApprovalMode() != sandbox.ApprovalModeAuto {
+		t.Fatalf("policy snapshot = session %q, mode %q", policy.SessionID(), policy.ApprovalMode())
+	}
+	if review != fake || calls != 1 {
+		t.Fatalf("reviewer = %T, factory calls = %d; want independent configured reviewer", review, calls)
+	}
+
+	policy, review, enabled = s.autoApprovalDependencies(ctx, session.SecurityState{ApprovalMode: session.ApprovalModeAuto}, sandboxCfg, config.Default())
+	if !enabled || review != nil || calls != 1 {
+		t.Fatalf("unconfigured reviewer: enabled=%t reviewer=%T calls=%d; want enabled, nil reviewer, no fallback", enabled, review, calls)
+	}
+	if policy.SessionID() != "session-42" {
+		t.Fatalf("unconfigured reviewer changed policy session ID to %q", policy.SessionID())
+	}
+}
+
+type runtimeReviewerStub struct {
+	verdict reviewer.Verdict
+}
+
+func (r *runtimeReviewerStub) Review(context.Context, string) (reviewer.Verdict, error) {
+	return r.verdict, nil
 }
 
 func TestSessionSecuritySnapshotsAreDefensiveCopies(t *testing.T) {

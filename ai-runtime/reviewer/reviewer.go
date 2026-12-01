@@ -31,14 +31,26 @@ type Config struct {
 }
 
 type Reviewer struct {
-	provider  core.Provider
-	config    Config
-	semaphore chan struct{}
+	provider      core.Provider
+	config        Config
+	limiter       *Limiter
+	configLimiter *Limiter
 }
 
 func New(config Config, provider core.Provider) (*Reviewer, error) {
+	limiter := NewLimiter(config.MaxConcurrent)
+	return NewWithLimiter(config, provider, limiter)
+}
+
+// NewWithLimiter creates a reviewer using a limiter shared by other reviewer
+// instances. This keeps independent config snapshots while enforcing one host-wide
+// concurrency budget across sessions and runs.
+func NewWithLimiter(config Config, provider core.Provider, limiter *Limiter) (*Reviewer, error) {
 	if provider == nil {
 		return nil, errors.New("reviewer: provider is required")
+	}
+	if limiter == nil {
+		return nil, errors.New("reviewer: concurrency limiter is required")
 	}
 	if config.MaxInputBytes <= 0 {
 		return nil, errors.New("reviewer: max input bytes must be positive")
@@ -53,9 +65,10 @@ func New(config Config, provider core.Provider) (*Reviewer, error) {
 		return nil, errors.New("reviewer: max concurrent must be positive")
 	}
 	return &Reviewer{
-		provider:  provider,
-		config:    config,
-		semaphore: make(chan struct{}, config.MaxConcurrent),
+		provider:      provider,
+		config:        config,
+		limiter:       limiter,
+		configLimiter: NewLimiter(config.MaxConcurrent),
 	}, nil
 }
 
@@ -83,10 +96,22 @@ func (r *Reviewer) Review(ctx context.Context, operation string) (Verdict, error
 
 	callCtx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()
-	select {
-	case r.semaphore <- struct{}{}:
-	case <-callCtx.Done():
-		return "", fmt.Errorf("reviewer: concurrency wait ended: %w", callCtx.Err())
+	configRelease, err := r.configLimiter.acquire(callCtx)
+	if err != nil {
+		return "", fmt.Errorf("reviewer: config concurrency wait ended: %w", err)
+	}
+	sharedRelease, err := r.limiter.acquire(callCtx)
+	if err != nil {
+		configRelease()
+		return "", fmt.Errorf("reviewer: shared concurrency wait ended: %w", err)
+	}
+	release := func() {
+		sharedRelease()
+		configRelease()
+	}
+	if err := callCtx.Err(); err != nil {
+		release()
+		return "", fmt.Errorf("reviewer: request expired before provider call: %w", err)
 	}
 
 	request := &core.ChatRequest{
@@ -101,7 +126,7 @@ func (r *Reviewer) Review(ctx context.Context, operation string) (Verdict, error
 	go func() {
 		result := providerResult{}
 		defer func() {
-			<-r.semaphore
+			release()
 			if recovered := recover(); recovered != nil {
 				result = providerResult{err: errors.New("provider panic")}
 			}

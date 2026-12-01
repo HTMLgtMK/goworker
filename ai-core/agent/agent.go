@@ -146,7 +146,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 						} else {
 							toolCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 							var execErr error
-							result, execErr = tool.Execute(toolCtx, args)
+							result, execErr = tool.ExecuteBound(toolCtx, args)
 							cancel()
 							if execErr != nil {
 								result = fmt.Sprintf("error: %v", execErr)

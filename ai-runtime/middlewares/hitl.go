@@ -1,6 +1,7 @@
 package middlewares
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
+	"github.com/tinguo/goworker/ai-runtime/reviewer"
 	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
 
@@ -21,9 +23,32 @@ type HITLMiddleware struct {
 	audit            *sandbox.AuditLogger // nil = 不审计
 	allowAlways      AllowAlwaysHandler
 	toolAllowAlways  ToolAllowAlwaysHandler
+	autoEnabled      bool
+	autoPolicy       sandbox.PolicySnapshot
+	autoIdentity     func(context.Context) (string, string, bool)
+	autoReviewer     AutoReviewer
+	autoHostTools    *core.HostToolRegistry
 }
 
 type HITLOption func(*HITLMiddleware)
+
+type AutoReviewer interface {
+	Review(context.Context, string) (reviewer.Verdict, error)
+}
+
+type AutoIdentity func(context.Context) (sessionID, runID string, ok bool)
+
+// WithAutoApproval enables run-snapshot-based automatic review. The identity resolver
+// must read manager-issued session/run identity from context; tool metadata is not authority.
+func WithAutoApproval(snapshot sandbox.PolicySnapshot, identity AutoIdentity, review AutoReviewer, hostTools *core.HostToolRegistry) HITLOption {
+	return func(mw *HITLMiddleware) {
+		mw.autoEnabled = true
+		mw.autoPolicy = snapshot
+		mw.autoIdentity = identity
+		mw.autoReviewer = review
+		mw.autoHostTools = hostTools
+	}
+}
 
 type AllowAlwaysHandler func(sandbox.AllowRule) error
 
@@ -87,8 +112,17 @@ func (mw *HITLMiddleware) OnBeforeModel(ev *core.BeforeModelEvent) *core.Middlew
 }
 
 func (mw *HITLMiddleware) OnBeforeTool(ev *core.BeforeToolEvent) *core.MiddlewareResponse {
+	if ev == nil {
+		return &core.MiddlewareResponse{Err: fmt.Errorf("middleware: before-tool event is required")}
+	}
 	if ev.Tool == nil {
+		if mw.autoEnabled {
+			return mw.block(ev, "⛔ automatic approval requires a tool identity")
+		}
 		return &core.MiddlewareResponse{}
+	}
+	if mw.autoEnabled {
+		return mw.checkAutoApproval(ev)
 	}
 	name := ev.Tool.Function.Name
 	if name == "bash" {
@@ -110,6 +144,74 @@ func (mw *HITLMiddleware) OnBeforeTool(ev *core.BeforeToolEvent) *core.Middlewar
 }
 
 // resolveToolPolicy returns only explicit permission-gated tool declarations.
+func (mw *HITLMiddleware) checkAutoApproval(ev *core.BeforeToolEvent) *core.MiddlewareResponse {
+	if mw.autoPolicy.ApprovalMode() != sandbox.ApprovalModeAuto || mw.autoIdentity == nil {
+		return mw.block(ev, "⛔ automatic approval policy is unavailable")
+	}
+	if ev.Ctx == nil {
+		return mw.block(ev, "⛔ automatic approval requires a run context")
+	}
+	sessionID, runID, ok := mw.autoIdentity(ev.Ctx)
+	if !ok || strings.TrimSpace(ev.Tool.ID) == "" {
+		return mw.block(ev, "⛔ automatic approval requires a trusted run and tool identity")
+	}
+
+	toolName := ev.Tool.Function.Name
+	if strings.TrimSpace(toolName) == "" || ev.ToolDef == nil || ev.ToolDef.Name != toolName {
+		return mw.block(ev, "⛔ automatic approval requires a host-bound tool definition")
+	}
+	request := sandbox.Request{
+		SessionID:  sessionID,
+		RunID:      runID,
+		ToolCallID: ev.Tool.ID,
+		ToolName:   toolName,
+	}
+	if toolName == "bash" {
+		if mw.autoHostTools == nil || !mw.autoHostTools.IsBound(ev.ToolDef) {
+			return mw.block(ev, "⛔ automatic approval requires a host-bound bash executor")
+		}
+		if sandbox.NormalizeToolMetadata(ev.ToolDef.Metadata).ForceHITL {
+			return mw.block(ev, "⛔ this tool requires human approval")
+		}
+		command, valid := ev.Args["command"].(string)
+		if !valid {
+			return mw.block(ev, "⛔ automatic approval could not verify the command")
+		}
+		request.Command = command
+	} else if ev.ToolDef != nil {
+		// Declarations are passed only as untrusted risk hints. No capability is
+		// synthesized from metadata; missing host binding makes Engine.Validate deny.
+		request.DeclaredMetadata = ev.ToolDef.Metadata
+	}
+
+	outcome, err := sandbox.NewEngine().Decide(request, mw.autoPolicy)
+	if err != nil {
+		return mw.block(ev, "⛔ automatic approval denied this operation because policy evaluation failed")
+	}
+	switch outcome.Decision {
+	case sandbox.EngineAllow:
+		return &core.MiddlewareResponse{}
+	case sandbox.EngineReview:
+		if mw.autoReviewer == nil {
+			return mw.block(ev, "⛔ automatic approval denied this operation: reviewer is not configured")
+		}
+		verdict, err := mw.autoReviewer.Review(ev.Ctx, autoReviewOperation(request))
+		if err != nil || verdict != reviewer.VerdictAllow {
+			return mw.block(ev, "⛔ automatic reviewer denied or could not verify this operation")
+		}
+		return &core.MiddlewareResponse{}
+	default:
+		return mw.block(ev, fmt.Sprintf("⛔ automatic approval denied this operation (%s)", outcome.ReasonCode))
+	}
+}
+
+func autoReviewOperation(request sandbox.Request) string {
+	if request.ToolName == "bash" {
+		return request.Command
+	}
+	return request.ParameterSummary
+}
+
 func resolveToolPolicy(ev *core.BeforeToolEvent) (sandbox.ToolPolicyMetadata, bool) {
 	if ev == nil || ev.ToolDef == nil {
 		return sandbox.ToolPolicyMetadata{}, false
@@ -468,8 +570,15 @@ func (mw *HITLMiddleware) confirm(ev *core.BeforeToolEvent, req *hitl.InterruptR
 
 // block 直接拒绝工具执行并回填会话历史。
 func (mw *HITLMiddleware) block(ev *core.BeforeToolEvent, toolMsg string) *core.MiddlewareResponse {
+	if ev == nil {
+		return &core.MiddlewareResponse{Err: fmt.Errorf("middleware: cannot block a missing before-tool event")}
+	}
+	toolCallID := ""
+	if ev.Tool != nil {
+		toolCallID = ev.Tool.ID
+	}
 	ev.Abort = &core.ToolAbort{Messages: []core.Message{
-		{Role: "tool", Content: toolMsg, ToolCallID: ev.Tool.ID},
+		{Role: "tool", Content: toolMsg, ToolCallID: toolCallID},
 	}}
 	return &core.MiddlewareResponse{}
 }

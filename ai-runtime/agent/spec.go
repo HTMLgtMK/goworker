@@ -35,6 +35,9 @@ type RunRequest struct {
 // The zero value preserves the normal tool set; request-scoped tools are independent.
 type ToolCollectionOptions struct {
 	DisableDefaultTools bool
+	// HostToolRegistry is supplied by Session.Run and binds only the host-owned
+	// definitions assembled for that run. Request tool sources are never registered.
+	HostToolRegistry *core.HostToolRegistry
 }
 
 type RenderKind string
@@ -111,14 +114,15 @@ type SessionDeps struct {
 	Memory         *memory.Client                                    // nil = 禁用
 	// CollectTools assembles built-in, plugin, and session resources for each run.
 	CollectTools         func(cfg *sandbox.Config, options ToolCollectionOptions) []core.Tool
-	NewProvider          func(cfg *runtimeconfig.Config) (core.Provider, error) // 按当前 default_provider 构造协议适配器
-	Instruction          *memory.InstructionSet                                 // 会话边界刷新（Init / /new 经 startSession 重载）
-	Store                ConversationStore                                      // nil = 持久化禁用（接口字段必须真 nil，typed-nil 会让禁用判断失效）
-	SecurityStore        SecurityStateStore                                     // nil = session 安全状态不可持久化
-	RunJournal           RunStateJournal                                        // nil = Run 状态不持久化（接口字段必须真 nil，typed-nil 陷阱同 Store）
-	RunEvents            EventJournal                                           // nil = 不启用事件流（P2+P3 的 daemon 不接线，openQuestion ④；P5 随 x-goworker 协议接入；接口字段必须真 nil，typed-nil 陷阱同 Store/RunJournal）
-	PersistAllowRule     func(sandbox.AllowRule) error                          // 持久化 bash allow_always 规则
-	PersistToolAllowRule func(sandbox.ToolAllowRule) error                      // 持久化外部工具 allow_always 规则
+	NewProvider          func(cfg *runtimeconfig.Config) (core.Provider, error)            // 按当前 default_provider 构造协议适配器
+	NewReviewer          func(cfg *runtimeconfig.Config) (middlewares.AutoReviewer, error) // 构造独立 reviewer；不得回退主 provider
+	Instruction          *memory.InstructionSet                                            // 会话边界刷新（Init / /new 经 startSession 重载）
+	Store                ConversationStore                                                 // nil = 持久化禁用（接口字段必须真 nil，typed-nil 会让禁用判断失效）
+	SecurityStore        SecurityStateStore                                                // nil = session 安全状态不可持久化
+	RunJournal           RunStateJournal                                                   // nil = Run 状态不持久化（接口字段必须真 nil，typed-nil 陷阱同 Store）
+	RunEvents            EventJournal                                                      // nil = 不启用事件流（P2+P3 的 daemon 不接线，openQuestion ④；P5 随 x-goworker 协议接入；接口字段必须真 nil，typed-nil 陷阱同 Store/RunJournal）
+	PersistAllowRule     func(sandbox.AllowRule) error                                     // 持久化 bash allow_always 规则
+	PersistToolAllowRule func(sandbox.ToolAllowRule) error                                 // 持久化外部工具 allow_always 规则
 	// TitleStore 是标题中间件的持久化面（nil = 自动标题禁用）。中间件在 AfterAgent
 	// 点位提议一次，判断与写回都在中间件内完成；接口字段必须真 nil，typed-nil 会让
 	// 禁用判断失效。*session.Store 实现它。

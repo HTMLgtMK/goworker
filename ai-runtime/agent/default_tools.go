@@ -4,13 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/hosttools"
 	"github.com/tinguo/goworker/ai-sandbox"
 )
 
@@ -28,56 +26,13 @@ func resolveToolPath(cfg *sandbox.Config, path string) string {
 // cfg 为沙箱配置，nil 表示不启用沙箱。cfg.AllowedWorkDir 是工具执行目录基准
 // （bash 的 cmd.Dir 与 read/write 相对路径锚点）；会话级 cwd 由 Session.Run
 // 注入本配置副本实现优先。
-func DefaultTools(cfg *sandbox.Config) []core.Tool {
+func DefaultTools(cfg *sandbox.Config, hostRegistry ...*core.HostToolRegistry) []core.Tool {
+	bash := hosttools.DefaultBashTool(cfg)
+	if len(hostRegistry) > 0 && hostRegistry[0] != nil {
+		bash = hostRegistry[0].Bind(bash)
+	}
 	return []core.Tool{
-		{
-			Name:        "bash",
-			Description: "Execute a shell command. Returns stdout + stderr.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"command": map[string]any{"type": "string", "description": "shell command"},
-					"timeout": map[string]any{"type": "number", "description": "timeout in seconds"},
-				},
-				"required": []string{"command"},
-			},
-			// NOTE: sandbox 检查不在 tool.Execute 里做，而是在 agent.Run 的 tool call 循环中统一处理。
-			// 这样 sandbox 可以通过 interrupt token + decisions channel 与前端交互。
-			Execute: func(ctx context.Context, args map[string]any) (string, error) {
-				cmdStr, _ := args["command"].(string)
-				if cmdStr == "" {
-					return "", fmt.Errorf("bash: empty command")
-				}
-				timeout := 30
-				if t, ok := args["timeout"].(float64); ok {
-					timeout = int(t)
-				}
-				ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
-				defer cancel()
-				cmd := exec.CommandContext(ctx, "bash", "-c", cmdStr)
-				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-				// context 取消时 kill 整个进程组（含管道子进程），
-				// exec.CommandContext 只 kill bash 本身，子进程变孤儿可能阻塞 CombinedOutput
-				go func() {
-					<-ctx.Done()
-					if cmd.Process != nil {
-						syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-					}
-				}()
-				if cfg != nil && cfg.AllowedWorkDir != "" {
-					cmd.Dir = cfg.AllowedWorkDir
-				}
-				out, err := cmd.CombinedOutput()
-				output := string(out)
-				if err != nil {
-					if ctx.Err() == context.DeadlineExceeded {
-						return output + "\n[timed out]", nil
-					}
-					return output + "\n" + err.Error(), nil
-				}
-				return output, nil
-			},
-		},
+		bash,
 		{
 			Name:        "read_file",
 			Description: "Read a file, with optional offset/limit for large files.",

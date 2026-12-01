@@ -13,7 +13,8 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
-	"github.com/tinguo/goworker/ai-sandbox"
+	"github.com/tinguo/goworker/ai-runtime/hosttools"
+	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
 
 type captureEmitter struct {
@@ -57,11 +58,16 @@ func pushDecisionFor(decisions chan hitl.Decision, em *captureEmitter, d hitl.De
 
 func newToolEvent(name string, args map[string]any) (*core.BeforeToolEvent, *captureEmitter) {
 	em := &captureEmitter{ids: make(chan string, 8)}
+	toolDef := core.Tool{Name: name}
+	if name == "bash" {
+		toolDef = hosttools.DefaultBashTool(nil)
+	}
 	return &core.BeforeToolEvent{
-		Ctx:  context.Background(),
-		Tool: &core.ToolCall{ID: "t1", Type: "function", Function: core.ToolCallFunction{Name: name}},
-		Emit: em,
-		Args: args,
+		Ctx:     context.Background(),
+		Tool:    &core.ToolCall{ID: "t1", Type: "function", Function: core.ToolCallFunction{Name: name}},
+		ToolDef: &toolDef,
+		Emit:    em,
+		Args:    args,
 	}, em
 }
 

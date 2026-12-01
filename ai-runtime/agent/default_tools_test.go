@@ -10,7 +10,12 @@ import (
 )
 
 func TestDefaultToolsReadWriteStillWork(t *testing.T) {
-	tools := DefaultTools(nil)
+	registry := core.NewHostToolRegistry()
+	tools := DefaultTools(nil, registry)
+	registry.Seal(tools)
+	if !registry.IsBound(&tools[0]) {
+		t.Fatal("DefaultTools bash is not bound to its host registry")
+	}
 	tm := make(map[string]core.Tool, len(tools))
 	for _, tl := range tools {
 		tm[tl.Name] = tl

@@ -174,12 +174,15 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 		}
 		sandboxCfg.AllowedWorkDir = cwd
 	}
+	hostTools := core.NewHostToolRegistry()
+	req.ToolOptions.HostToolRegistry = hostTools
 	tools := s.deps.CollectTools(&sandboxCfg, req.ToolOptions)
 	// 连接级工具源惰性合并：probe 只在本轮确实收集工具时发生一次，probe 失败
 	// 返回空切片，不影响 bash/mcp 工具。
 	if req.ToolSource != nil {
 		tools = append(tools, req.ToolSource(ctx)...)
 	}
+	hostTools.Seal(tools)
 
 	// 命令决策审计：配置开启时首次 Run 惰性打开，复用文件句柄（不每轮重开）。
 	if s.audit == nil && cfg.Sandbox.AuditLog {
@@ -202,7 +205,8 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	// 每 Run 一实例的错误捕获(AC-1):捕获 AfterAgentEvent.Err 供最终记账,
 	// 见 errcapture.go 的 happens-before 论证。
 	errCap := &runErrorCapture{}
-	mws := s.buildMiddlewareChain(cb, provider, &sandboxCfg, cfg, decisions, errCap)
+	autoPolicy, autoReviewer, autoEnabled := s.autoApprovalDependencies(ctx, securitySnapshot, &sandboxCfg, cfg)
+	mws := s.buildMiddlewareChain(cb, provider, &sandboxCfg, cfg, decisions, errCap, autoPolicy, autoReviewer, autoEnabled, hostTools)
 	systemPrompt := s.buildSystemPrompt(cfg, tools)
 
 	opts := []coreagent.Option{coreagent.WithMaxIterations(cfg.LLM.MaxIterations)}
@@ -328,9 +332,32 @@ func (s *Session) streamTokens(cfg *runtimeconfig.Config, cb RunCallbacks, agent
 	}
 }
 
+func (s *Session) autoApprovalDependencies(ctx context.Context, state session.SecurityState, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config) (sandbox.PolicySnapshot, middlewares.AutoReviewer, bool) {
+	autoEnabled := state.ApprovalMode == session.ApprovalModeAuto
+	identity, ok := RunIdentityFromContext(ctx)
+	sessionID := "unmanaged-run"
+	if ok {
+		sessionID = identity.SessionID
+	}
+	policy, err := sandbox.NewPolicySnapshot(sessionID, sandbox.ApprovalMode(state.ApprovalMode), sandboxCfg, nil)
+	if err != nil {
+		slog.Warn("sandbox: build run policy snapshot failed; auto approval will deny", "err", err)
+		return sandbox.PolicySnapshot{}, nil, autoEnabled
+	}
+	if !autoEnabled || s.deps.NewReviewer == nil || cfg == nil || !cfg.Reviewer.Configured() {
+		return policy, nil, autoEnabled
+	}
+	review, err := s.deps.NewReviewer(cfg)
+	if err != nil {
+		slog.Warn("reviewer: construct independent reviewer failed; auto approval will deny", "err", err)
+		return policy, nil, autoEnabled
+	}
+	return policy, review, autoEnabled
+}
+
 // buildMiddlewareChain 组装中间件：HITL、usage、iteration、可选 memory、compression，最后捕获错误。
 // memory 在 compression 前以便按注入后的历史计量；错误捕获读取 AfterAgentEvent.Err。
-func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture) []core.Middleware {
+func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture, autoPolicy sandbox.PolicySnapshot, autoReviewer middlewares.AutoReviewer, autoEnabled bool, hostTools *core.HostToolRegistry) []core.Middleware {
 	publish := func(event string, data any) {
 		if cb.Publish != nil {
 			cb.Publish(event, data)
@@ -338,6 +365,15 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 	}
 
 	hitlOptions := []middlewares.HITLOption{middlewares.WithAudit(s.audit)}
+	if autoEnabled {
+		hitlOptions = append(hitlOptions, middlewares.WithAutoApproval(autoPolicy, func(ctx context.Context) (string, string, bool) {
+			identity, ok := RunIdentityFromContext(ctx)
+			if !ok {
+				return "", "", false
+			}
+			return identity.SessionID, identity.RunID, true
+		}, autoReviewer, hostTools))
+	}
 	if s.deps.PersistAllowRule != nil {
 		hitlOptions = append(hitlOptions, middlewares.WithAllowAlways(s.deps.PersistAllowRule))
 	}

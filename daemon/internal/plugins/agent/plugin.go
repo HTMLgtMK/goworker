@@ -24,6 +24,8 @@ import (
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/mcp"
+	"github.com/tinguo/goworker/ai-runtime/middlewares"
+	runtimereviewer "github.com/tinguo/goworker/ai-runtime/reviewer"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-runtime/skills"
 	"github.com/tinguo/goworker/ai-sandbox"
@@ -65,7 +67,9 @@ type AgentPlugin struct {
 	resourceBySession map[string]*sessionResources
 	currentResource   *sessionResources
 	// providerFactory is initialized once and shared across session rebuilds.
-	providerFactory func(*runtimeconfig.Config) (core.Provider, error)
+	providerFactory         func(*runtimeconfig.Config) (core.Provider, error)
+	reviewerProviderFactory func(*runtimeconfig.Config) (core.Provider, error)
+	reviewerLimiter         *runtimereviewer.Limiter
 	// repo caches one store instance per session across boundaries. It is initialized during
 	// Init before concurrent readers exist; nil means persistence is disabled.
 	repo        *session.Repository
@@ -127,7 +131,10 @@ func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *AgentPlugi
 	// run contexts, and register the terminal-run hook. The reentry marker lets a run invoke
 	// same-session commands without requeuing on its own gate.
 	p := &AgentPlugin{cfg: cfg, paths: paths}
-	p.providerFactory = acpworker.ProviderFactory(p.createhHttpClient())
+	p.reviewerLimiter = runtimereviewer.NewLimiter(cfg.Reviewer.MaxConcurrent)
+	client := p.createhHttpClient()
+	p.providerFactory = acpworker.ProviderFactory(client)
+	p.reviewerProviderFactory = acpworker.ReviewerProviderFactory(client)
 	p.manager = runtimeagent.NewSessionManager(
 		runtimeagent.WithRunLimits(cfg.Session.MaxConcurrentRuns, cfg.Session.MaxPendingRuns),
 		runtimeagent.WithRunContext(runtimeagent.RunContextValue{Key: sessionGateKey{}, Value: p}),
@@ -713,7 +720,31 @@ func (p *AgentPlugin) startSession() {
 		CollectTools: func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
 			return p.collectToolsWithResources(cfg, resources, options)
 		},
-		NewProvider:          p.providerFactory,
+		NewProvider: p.providerFactory,
+		NewReviewer: func(cfg *runtimeconfig.Config) (middlewares.AutoReviewer, error) {
+			if p.reviewerProviderFactory == nil || p.reviewerLimiter == nil || cfg == nil {
+				return nil, fmt.Errorf("reviewer provider factory or concurrency limiter is unavailable")
+			}
+			limitConfig := cfg
+			if p.hub != nil && p.hub.ConfigSnapshot != nil {
+				if current := p.hub.ConfigSnapshot(); current != nil {
+					limitConfig = current
+				}
+			}
+			if err := p.reviewerLimiter.SetLimit(limitConfig.Reviewer.MaxConcurrent); err != nil {
+				return nil, err
+			}
+			provider, err := p.reviewerProviderFactory(cfg)
+			if err != nil {
+				return nil, err
+			}
+			return runtimereviewer.NewWithLimiter(runtimereviewer.Config{
+				MaxInputBytes:  cfg.Reviewer.MaxInputBytes,
+				MaxOutputBytes: cfg.Reviewer.MaxOutputBytes,
+				Timeout:        time.Duration(cfg.Reviewer.TimeoutSeconds) * time.Second,
+				MaxConcurrent:  cfg.Reviewer.MaxConcurrent,
+			}, provider, p.reviewerLimiter)
+		},
 		PersistAllowRule:     p.persistAllowRule,
 		PersistToolAllowRule: p.persistToolAllowRule,
 	}

@@ -21,6 +21,8 @@ type Tool struct {
 	// 中间件按需读取，provider 序列化时不输出。
 	Metadata map[string]string
 	Execute  func(ctx context.Context, args map[string]any) (string, error)
+
+	hostBinding *hostToolBinding
 }
 
 // ---- 消息 ----

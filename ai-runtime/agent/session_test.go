@@ -240,7 +240,7 @@ func TestSessionToolAllowRulesSnapshotRejectsUntrustedScope(t *testing.T) {
 	provider := &captureProvider{}
 	sandboxCfg := sandbox.NewFromConfig(&cfg.Sandbox)
 	decisions := make(chan hitl.Decision, 1)
-	mws := s.buildMiddlewareChain(RunCallbacks{}, provider, sandboxCfg, cfg, decisions, &runErrorCapture{})
+	mws := s.buildMiddlewareChain(RunCallbacks{}, provider, sandboxCfg, cfg, decisions, &runErrorCapture{}, sandbox.PolicySnapshot{}, nil, false, core.NewHostToolRegistry())
 	mw := mws[0].(*middlewares.HITLMiddleware)
 	em := &interruptIDEmitter{ids: make(chan string, 1)}
 	ev := &core.BeforeToolEvent{

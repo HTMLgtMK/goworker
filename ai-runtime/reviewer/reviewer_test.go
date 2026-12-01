@@ -167,6 +167,145 @@ func TestReviewHonorsCancellationAndTimeout(t *testing.T) {
 	}
 }
 
+func TestReviewSharesConcurrencyLimitAcrossSessions(t *testing.T) {
+	limiter := NewLimiter(1)
+
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var active atomic.Int32
+	var maximum atomic.Int32
+	chat := func(ctx context.Context, _ *core.ChatRequest) (*core.ChatResponse, error) {
+		current := active.Add(1)
+		for previous := maximum.Load(); current > previous; previous = maximum.Load() {
+			if maximum.CompareAndSwap(previous, current) {
+				break
+			}
+		}
+		entered <- struct{}{}
+		defer active.Add(-1)
+		select {
+		case <-release:
+			return response(`{"verdict":"allow"}`), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	first, err := NewWithLimiter(Config{MaxInputBytes: 1024, MaxOutputBytes: 128, Timeout: time.Second, MaxConcurrent: 1}, &stubProvider{chat: chat}, limiter)
+	if err != nil {
+		t.Fatalf("NewWithLimiter(first session): %v", err)
+	}
+	second, err := NewWithLimiter(Config{MaxInputBytes: 1024, MaxOutputBytes: 128, Timeout: time.Second, MaxConcurrent: 1}, &stubProvider{chat: chat}, limiter)
+	if err != nil {
+		t.Fatalf("NewWithLimiter(second session): %v", err)
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := first.Review(context.Background(), "session one")
+		firstDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("first session provider call did not start")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := second.Review(context.Background(), "session two")
+		secondDone <- err
+	}()
+	select {
+	case <-entered:
+		t.Fatal("second session bypassed the shared concurrency limit")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(release)
+	for _, done := range []<-chan error{firstDone, secondDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Review: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("review did not finish after releasing providers")
+		}
+	}
+	if got := maximum.Load(); got != 1 {
+		t.Fatalf("maximum concurrent provider calls = %d, want 1 across sessions", got)
+	}
+}
+
+func TestSharedLimiterAppliesUpdatedConfigLimit(t *testing.T) {
+	limiter := NewLimiter(1)
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	chat := func(ctx context.Context, _ *core.ChatRequest) (*core.ChatResponse, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return response(`{"verdict":"allow"}`), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	config := Config{MaxInputBytes: 1024, MaxOutputBytes: 128, Timeout: time.Second, MaxConcurrent: 1}
+	first, err := NewWithLimiter(config, &stubProvider{chat: chat}, limiter)
+	if err != nil {
+		t.Fatalf("NewWithLimiter(first snapshot): %v", err)
+	}
+	updatedConfig := config
+	updatedConfig.MaxConcurrent = 2
+	second, err := NewWithLimiter(updatedConfig, &stubProvider{chat: chat}, limiter)
+	if err != nil {
+		t.Fatalf("NewWithLimiter(updated snapshot): %v", err)
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := first.Review(context.Background(), "first")
+		firstDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("first provider call did not start")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := second.Review(context.Background(), "second")
+		secondDone <- err
+	}()
+	select {
+	case <-entered:
+		t.Fatal("second provider call started before config limit changed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	if err := limiter.SetLimit(2); err != nil {
+		t.Fatalf("SetLimit: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("new config limit did not release the waiting provider call")
+	}
+
+	close(release)
+	for _, done := range []<-chan error{firstDone, secondDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Review: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("review did not finish after releasing providers")
+		}
+	}
+}
+
 func TestReviewBoundsConcurrentProviderCalls(t *testing.T) {
 	entered := make(chan struct{}, 2)
 	release := make(chan struct{})
