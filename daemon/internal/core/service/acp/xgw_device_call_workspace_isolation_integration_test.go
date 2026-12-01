@@ -103,6 +103,12 @@ func (p *workspaceToolProvider) Chat(context.Context, *core.ChatRequest) (*core.
 	return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: message}}}, nil
 }
 
+func (p *workspaceToolProvider) responseCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.responses
+}
+
 func (*workspaceToolProvider) ChatStream(context.Context, *core.ChatRequest) (<-chan core.Token, error) {
 	return nil, errors.New("streaming is not used by this test")
 }
@@ -206,15 +212,17 @@ func TestXGWDeviceToolsKeepRuntimeWorkspaceIsolation(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"x-device":{"tools":true}}`), &caps); err != nil {
 		t.Fatalf("decode client capabilities: %v", err)
 	}
+	// Register reverse-call handlers before initialize: InitializeReady probes device tools
+	// immediately after the initialize response, so registering afterwards races the probe.
+	client.Handle(acpworker.MethodDeviceTools, func(context.Context, json.RawMessage) (any, error) {
+		return json.RawMessage(workspaceDeviceToolsPayload), nil
+	})
 	if _, err := client.InitializeWithRequest(context.Background(), protocol.InitializeRequest{
 		ProtocolVersion:    protocol.Version,
 		ClientCapabilities: caps,
 	}); err != nil {
 		t.Fatalf("initialize: %v", err)
 	}
-	client.Handle(acpworker.MethodDeviceTools, func(context.Context, json.RawMessage) (any, error) {
-		return json.RawMessage(workspaceDeviceToolsPayload), nil
-	})
 
 	var workspaceMu sync.Mutex
 	workspaceByRuntime := make(map[string]string)
@@ -320,7 +328,11 @@ func TestXGWDeviceToolsKeepRuntimeWorkspaceIsolation(t *testing.T) {
 		t.Helper()
 		contents, err := os.ReadFile(filepath.Join(workspace, "same.txt"))
 		if err != nil {
-			t.Fatalf("read %s/same.txt: %v", workspace, err)
+			observationMu.Lock()
+			observed := append([]workspaceObservation(nil), observations...)
+			observationMu.Unlock()
+			t.Fatalf("read %s/same.txt: %v; device observations: %+v; provider responses: A=%d B=%d",
+				workspace, err, observed, providers["runtime-a"].responseCount(), providers["runtime-b"].responseCount())
 		}
 		if got := string(contents); got != want {
 			t.Fatalf("%s/same.txt = %q, want %q", workspace, got, want)
