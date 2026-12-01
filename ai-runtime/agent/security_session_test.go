@@ -17,6 +17,49 @@ import (
 	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
 
+func TestSessionPolicyRulesRestoreExactCommandGrant(t *testing.T) {
+	rules := sessionPolicyRules("session-1", []session.ScopedRule{{
+		ID: "grant-1", ToolID: "bash", Scope: json.RawMessage(`{"kind":"command_tokens","tokens":["touch","notes.txt"]}`),
+		Risk: "medium", Effects: []string{"file_write"},
+	}})
+	if len(rules) != 1 {
+		t.Fatalf("converted rules = %d, want 1", len(rules))
+	}
+	snapshot, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeManual, nil, rules)
+	if err != nil {
+		t.Fatalf("NewPolicySnapshot: %v", err)
+	}
+	for _, tc := range []struct {
+		command string
+		want    sandbox.EngineDecision
+	}{
+		{command: "touch notes.txt", want: sandbox.EngineAllow},
+		{command: "touch notes.txt other.txt", want: sandbox.EngineAsk},
+	} {
+		outcome, err := sandbox.NewEngine().Decide(sandbox.Request{
+			SessionID: "session-1", RunID: "run-1", ToolCallID: "call-1",
+			ToolName: "bash", Command: tc.command,
+		}, snapshot)
+		if err != nil {
+			t.Fatalf("Decide(%q): %v", tc.command, err)
+		}
+		if outcome.Decision != tc.want {
+			t.Errorf("Decide(%q) = %s, want %s", tc.command, outcome.Decision, tc.want)
+		}
+	}
+}
+
+func TestSessionPolicyRulesIgnoreUnboundedOrUnscopedGrants(t *testing.T) {
+	rules := sessionPolicyRules("session-1", []session.ScopedRule{
+		{ID: "legacy", ToolID: "bash", Scope: json.RawMessage(`{"tokens":["touch","notes.txt"]}`), Risk: "medium", Effects: []string{"file_write"}},
+		{ID: "empty-effects", ToolID: "bash", Scope: json.RawMessage(`{"kind":"command_tokens","tokens":["touch","notes.txt"]}`), Risk: "medium"},
+		{ID: "unknown-effect", ToolID: "bash", Scope: json.RawMessage(`{"kind":"command_tokens","tokens":["touch","notes.txt"]}`), Risk: "medium", Effects: []string{"unknown"}},
+	})
+	if len(rules) != 0 {
+		t.Fatalf("converted rules = %+v, want no grants", rules)
+	}
+}
+
 func TestSessionSecurityStateRestoresAndIsolates(t *testing.T) {
 	storeA := newMemorySecurityStore()
 	storeB := newMemorySecurityStore()

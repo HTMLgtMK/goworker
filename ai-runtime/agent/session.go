@@ -316,7 +316,8 @@ func (s *Session) autoApprovalDependencies(ctx context.Context, state session.Se
 	if ok {
 		sessionID = identity.SessionID
 	}
-	policy, err := sandbox.NewPolicySnapshot(sessionID, sandbox.ApprovalMode(state.ApprovalMode), sandboxCfg, nil)
+	policyRules := sessionPolicyRules(sessionID, state.Rules)
+	policy, err := sandbox.NewPolicySnapshot(sessionID, sandbox.ApprovalMode(state.ApprovalMode), sandboxCfg, policyRules)
 	if err != nil {
 		slog.Warn("sandbox: build run policy snapshot failed; session approval will deny", "err", err)
 		return sandbox.PolicySnapshot{}, nil, policyEnabled
@@ -332,6 +333,63 @@ func (s *Session) autoApprovalDependencies(ctx context.Context, state session.Se
 	return policy, review, policyEnabled
 }
 
+func sessionPolicyRules(sessionID string, rules []session.ScopedRule) []sandbox.SessionAllowRule {
+	converted := make([]sandbox.SessionAllowRule, 0, len(rules))
+	for _, rule := range rules {
+		if rule.ToolID != "bash" {
+			continue
+		}
+		var scope struct {
+			Kind   string   `json:"kind"`
+			Tokens []string `json:"tokens"`
+		}
+		if err := json.Unmarshal(rule.Scope, &scope); err != nil || scope.Kind != "command_tokens" || len(scope.Tokens) == 0 {
+			continue
+		}
+		maxRisk, err := sandbox.ParseRiskLevel(rule.Risk)
+		if err != nil {
+			continue
+		}
+		effects, ok := sessionRuleEffects(rule.Effects)
+		if !ok || effects == 0 {
+			continue
+		}
+		converted = append(converted, sandbox.SessionAllowRule{
+			ID: rule.ID, SessionID: sessionID, ToolIdentity: "bash",
+			CommandTokens: append([]string(nil), scope.Tokens...), MaxRisk: maxRisk,
+			Effects: effects, Scope: "command_tokens",
+		})
+	}
+	return converted
+}
+
+func sessionRuleEffects(names []string) (sandbox.Effects, bool) {
+	var effects sandbox.Effects
+	for _, name := range names {
+		switch name {
+		case "file_read":
+			effects = effects.Add(sandbox.EffectFileRead)
+		case "file_write":
+			effects = effects.Add(sandbox.EffectFileWrite)
+		case "network":
+			effects = effects.Add(sandbox.EffectNetwork)
+		case "privileged":
+			effects = effects.Add(sandbox.EffectPrivileged)
+		case "destructive":
+			effects = effects.Add(sandbox.EffectDestructive)
+		case "secret_access":
+			effects = effects.Add(sandbox.EffectSecretAccess)
+		case "process_spawn":
+			effects = effects.Add(sandbox.EffectProcessSpawn)
+		case "code_execution":
+			effects = effects.Add(sandbox.EffectCodeExecution)
+		default:
+			return 0, false
+		}
+	}
+	return effects, true
+}
+
 // buildMiddlewareChain 组装中间件：HITL、usage、iteration、可选 memory、compression，最后捕获错误。
 // memory 在 compression 前以便按注入后的历史计量；错误捕获读取 AfterAgentEvent.Err。
 func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture, policy sandbox.PolicySnapshot, autoReviewer middlewares.AutoReviewer, policyEnabled bool, hostTools *core.HostToolRegistry) []core.Middleware {
@@ -342,6 +400,9 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 	}
 
 	hitlOptions := []middlewares.HITLOption{middlewares.WithAudit(s.audit)}
+	if s.deps.SecurityStore != nil {
+		hitlOptions = append(hitlOptions, middlewares.WithSessionAllowAlways(s.AddScopedRule))
+	}
 	if policyEnabled {
 		identity := func(ctx context.Context) (string, string, bool) {
 			runIdentity, ok := RunIdentityFromContext(ctx)

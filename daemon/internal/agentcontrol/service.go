@@ -242,6 +242,25 @@ func (s *Service) SetApprovalModeAtRevision(sessionID, clientID string, expected
 	return state, nil
 }
 
+// AddScopedRuleAtRevision adds one session grant with revision compare-and-write.
+func (s *Service) AddScopedRuleAtRevision(sessionID, clientID string, rule session.ScopedRule, expectedRevision uint64) (session.SecurityState, bool, error) {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return session.SecurityState{}, false, err
+	}
+	var state session.SecurityState
+	var added bool
+	err = s.WithControl(sessionID, clientID, func() error {
+		var writeErr error
+		state, added, writeErr = rt.AddScopedRuleAtRevision(rule, expectedRevision)
+		return writeErr
+	})
+	if err != nil {
+		return session.SecurityState{}, false, err
+	}
+	return state, added, nil
+}
+
 // RevokeScopedRuleAtRevision removes one session grant with revision compare-and-write.
 func (s *Service) RevokeScopedRuleAtRevision(sessionID, clientID, ruleID string, expectedRevision uint64) (session.SecurityState, error) {
 	rt, err := s.securityRuntime(sessionID)

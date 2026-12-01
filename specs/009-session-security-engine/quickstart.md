@@ -1,11 +1,36 @@
 # Quickstart: Session Security Engine
 
 **Date**: 2026-11-30<br>
-**Status**: Design-stage runbook. 009 behavior is not implemented in this checkout; no command below has been run as acceptance for 009.
+**Status**: Implementation is in progress; the full acceptance suite has not been completed. The design-stage gate and ledger below are historical, not a statement that implementation has not started.
 
 This feature does not provide OS/process isolation. The engine decides whether a tool call may proceed; the executing host/tool remains responsible for actual filesystem, network, and device boundaries. A reviewer verdict is not a security guarantee.
 
-## Gate before implementation
+## CLI session security
+
+Start a conversation to create a session, then run `/security help`. An empty draft has no session security state. All operations use the currently selected session; acquiring control explicitly can take the lease from another client. Viewing or changing state never silently takes control.
+
+```text
+/security take-control
+/security status
+/security mode auto <revision>
+/security rules
+/security legacy
+/security import <revision> <legacy-id> [legacy-id ...]
+/security revoke <rule-id> <revision>
+/security release
+```
+
+Use the revision displayed by `status` or the previous result; a stale revision is rejected. Inspect each legacy candidate's scope, effects, risk and importability before selecting its ID. Imported rules belong only to the selected session. A failed multi-rule import can be partial: inspect the returned results and query state before retrying. Mode changes apply to subsequent runs, not one already admitted. `accept_edits` is currently rejected by the shared control plane and the CLI reports that error. Auto can send review data to the configured reviewer provider and may incur cost; missing or failed review is denied, not silently approved. CLI disconnect or `/new` releases the connection's control leases.
+
+## ACP and mobile verification
+
+Use the JSON-RPC examples and capability negotiation in [`daemon/mobile/PROTOCOL.md`](../../daemon/mobile/PROTOCOL.md). With a fake ACP client, initialize and check both `x-goworker.session-security` version 1 and the advertised method list. Create sessions A and B, then explicitly attach as controller to A before querying `x-goworker/session/security/get`. Set A to `auto` using the returned revision; query again and verify a stale revision is rejected. Attach as controller to B and verify B is still `manual`. Check that `accept_edits` is rejected rather than reported as active.
+
+On A, preview legacy rules, inspect their scopes, and import only selected IDs using the current revision. List A's rules and verify B is unchanged; revoke the imported rule with A's latest revision. After an error during a multi-rule import, query A again before retrying because an earlier item may already have been persisted. Do not assume that revision confers control: each connection must hold the session's control lease.
+
+The Android mode/rule-management UI is not complete. A fake client can exercise the wire protocol, but that does not demonstrate the mobile UI. Device/emulator testing remains separately authorized work.
+
+## Gate before implementation (historical)
 
 1. The amendment was explicitly approved on 2026-11-30 and applied locally as Constitution v2.0.0. Its adopted wording and migration impact are recorded in [`constitution-amendment-proposal.md`](constitution-amendment-proposal.md). The constitution file is Git-ignored and untracked; confirm that the versioned 009 record is accepted and distributed as the portable authority.
 2. `spec.md` and both T003 contract files now exist, but their task-list entries remain unchecked. Review and approve those contracts, including the risk/mode matrix, legacy `sandbox.mode=off` interaction, trusted capability mapping, reviewer request bounds, protocol fencing, and migration contracts.
@@ -67,7 +92,8 @@ Do not run a device/emulator E2E check unless separately authorized. Fake ACP/Ho
 Use a fake reviewer and fake ACP/Host; do not call a real model for the deterministic acceptance suite.
 
 - Create sessions A and B. Query both; confirm both default to Manual. Set A to Accept edits and B to Auto. Restart/reopen and confirm the states are restored independently.
-- Start a run in A, then switch A's mode while that run is active. Confirm the active run retains its admission snapshot and the next run sees the new revision.
+- Start a run in A, then switch A's mode while that run is active. Confirm the active run retains its admission snapshot and the next run sees the new revision. External rule imports and revocations likewise take effect on the next run; a scoped command grant approved and successfully persisted by this run is the exception and may apply to its subsequent calls.
+- Confirm command `Allow always` is offered only for known effects and an unambiguous bounded token scope. Commands containing quotes, escapes, or unsupported whitespace remain eligible for one-time approval but do not create or match a persistent command grant.
 - Submit representative trusted workspace create/modify, delete, out-of-workspace/sensitive path, safe read, normal network GET/HEAD, unknown destination, simple shell, compound shell, redirect/substitution, unknown tool, force-human, and hard-deny requests. Assert exact outcome and reason against the finalized T003 matrix.
 - In Auto, fake reviewer `allow` may execute only for an eligible review request. Fake `deny`, `uncertain`, malformed/oversized output, missing config, timeout, cancellation, network error and concurrency rejection must return a bounded tool result; assert the ACP permission-request count remains zero in every Auto case.
 - Assert hard deny, strict/readonly restrictions and force-human never call the reviewer. Confirm reviewer cannot create grants or alter policy state.
@@ -79,7 +105,17 @@ Use a fake reviewer and fake ACP/Host; do not call a real model for the determin
 
 ## Results ledger
 
-At this documentation stage, no 009 acceptance has been executed. Record results here after implementation, including exact module/repository, command, exit status, test counts, and exceptions. Do not mark skipped checks as passing.
+### Interim checks on 2026-12-02
+
+- `go test -race -cover ./...` passed in `ai-sandbox` (84.9% package coverage), `ai-runtime` (reviewer 84.4%, session 80.0%, agent 79.5%, middlewares 77.0%), `ai-acp` (76.7% and protocol 86.7%), and `ai-session` (88.2%). These are package-level figures, not coverage of changed lines.
+- The daemon command initially failed because the reconnect integration test fixture omitted the host tool registry and timed out waiting for `run.state_changed`. After fixing the fixture, the focused race test and the full `go test -race -cover ./...` rerun passed (unchanged packages used cached results). ACP package coverage was 82.4%, agent plugin 81.2%, and stdin 68.9%. The changed-code coverage requirement remains unverified.
+- Focused CLI/control package race tests passed. Shell scope, metadata, session-scope and reviewer injection fuzz targets ran for 5–10 seconds each without finding a failure; these short fuzz runs do not establish complete coverage.
+- Android `gradlew test assembleDebug` failed at `:client:checkDebugAarMetadata`: `client-base` and `storage-kit` require compile SDK 37 but `client` compiles against 35. The combined command did not complete all tests or the build. The Android worktree contains other ongoing changes and was not modified to address this.
+- No device/emulator E2E or real reviewer model evaluation has been run. Mobile feature work is not complete.
+
+### Historical design-stage ledger
+
+At the documentation stage, no 009 acceptance had been executed. The following table records that historical state, not current implementation progress.
 
 | Check | Status at 2026-11-30 | Notes |
 |---|---|---|

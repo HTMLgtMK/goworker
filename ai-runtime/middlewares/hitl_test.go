@@ -14,6 +14,7 @@ import (
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/hosttools"
+	"github.com/tinguo/goworker/ai-runtime/session"
 	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
 
@@ -636,31 +637,63 @@ func TestHITL_ExternalAllowAlwaysCannotBypassStrictMode(t *testing.T) {
 	}
 }
 
-func TestHITL_BashApproveAlwaysFailsClosed(t *testing.T) {
+func TestHITL_BashApproveAlwaysPersistsSessionRuleBeforeExecution(t *testing.T) {
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
 	decisions := make(chan hitl.Decision, 1)
-	persisted := false
-	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithAllowAlways(func(sandbox.AllowRule) error {
-		persisted = true
+	var persisted session.ScopedRule
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionAllowAlways(func(rule session.ScopedRule) error {
+		persisted = rule
 		return nil
 	}))
+	mw, _, toolDef := withTestSessionPolicy(t, mw)
 	ev, em := newToolEvent("bash", map[string]any{"command": "git push origin main"})
+	ev.ToolDef = toolDef
 	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
 	mw.OnBeforeTool(ev)
 
-	if ev.Abort == nil {
-		t.Fatal("bash Allow always must fail closed")
+	if ev.Abort != nil {
+		t.Fatalf("persisted session rule should allow the approved command: %+v", ev.Abort)
 	}
-	if persisted {
-		t.Fatal("fail-closed bash Allow always reached persistence")
+	if persisted.ID == "" || persisted.ToolID != "bash" || persisted.Risk == "" || len(persisted.Effects) == 0 {
+		t.Fatalf("persisted scoped rule is incomplete: %+v", persisted)
 	}
 	req, ok := interruptFor(t, em.tokens, "bash")
 	if !ok {
 		t.Fatal("risky command should emit an interrupt")
 	}
-	if req.AllowAlways || req.AllowAlwaysPersistable || req.AllowAlwaysScopeTrusted || req.AllowAlwaysKey != "" {
-		t.Fatalf("bash advertised Allow always: %+v", req)
+	if !req.AllowAlways || !req.AllowAlwaysPersistable || !req.AllowAlwaysScopeTrusted {
+		t.Fatalf("persistent session capability was not advertised: %+v", req)
 	}
+}
+
+func TestHITL_BashApproveAlwaysRejectsWhenSessionPersistenceFails(t *testing.T) {
+	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
+	decisions := make(chan hitl.Decision, 1)
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionAllowAlways(func(session.ScopedRule) error {
+		return errors.New("disk full")
+	}))
+	mw, _, toolDef := withTestSessionPolicy(t, mw)
+	ev, em := newToolEvent("bash", map[string]any{"command": "git push origin main"})
+	ev.ToolDef = toolDef
+	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
+	mw.OnBeforeTool(ev)
+
+	if ev.Abort == nil {
+		t.Fatal("failed session persistence must block the current tool")
+	}
+}
+
+func withTestSessionPolicy(t *testing.T, mw *HITLMiddleware) (*HITLMiddleware, *core.HostToolRegistry, *core.Tool) {
+	t.Helper()
+	snapshot, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeManual, nil, nil)
+	if err != nil {
+		t.Fatalf("NewPolicySnapshot: %v", err)
+	}
+	hostTools := core.NewHostToolRegistry()
+	tool := hostTools.Bind(hosttools.DefaultBashTool(nil))
+	hostTools.Seal([]core.Tool{tool})
+	WithSessionPolicy(snapshot, func(context.Context) (string, string, bool) { return "session-1", "run-1", true }, nil, hostTools)(mw)
+	return mw, hostTools, &tool
 }
 
 func TestHITL_ToolAllowRuleMatchesStableKeyAndRisk(t *testing.T) {

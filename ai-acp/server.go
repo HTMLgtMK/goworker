@@ -496,19 +496,28 @@ func (s *Server) MessageChunk(sessionID, text string) {
 // RequestPermission asks the client for a decision and returns its selected
 // option ID. A cancelled or unknown outcome is treated as a denial.
 func (s *Server) RequestPermission(ctx context.Context, sessionID string, req protocol.PermissionRequest) (string, error) {
+	response, err := s.RequestPermissionResponse(ctx, sessionID, req)
+	if err != nil {
+		return "", err
+	}
+	if response.Outcome.Outcome != "selected" || response.Outcome.Content != nil {
+		return "", nil
+	}
+	return response.Outcome.OptionID, nil
+}
+
+// RequestPermissionResponse preserves the structured response, including feedback.
+func (s *Server) RequestPermissionResponse(ctx context.Context, sessionID string, req protocol.PermissionRequest) (protocol.PermissionResponse, error) {
 	req.SessionID = sessionID
 	var response protocol.PermissionResponse
 	if err := s.Call(ctx, protocol.MethodSessionRequestPermission, req, &response); err != nil {
 		var rpcErr *protocol.RPCError
 		if errors.As(err, &rpcErr) && rpcErr.Code == protocol.CodeMethodNotFound {
-			return "", ErrPermissionUnsupported
+			return protocol.PermissionResponse{}, ErrPermissionUnsupported
 		}
-		return "", fmt.Errorf("acp: request permission: %w", err)
+		return protocol.PermissionResponse{}, fmt.Errorf("acp: request permission: %w", err)
 	}
-	if response.Outcome.Outcome != "selected" {
-		return "", nil
-	}
-	return response.Outcome.OptionID, nil
+	return response, nil
 }
 
 // Call issues an application-defined reverse request over the same ACP peer.

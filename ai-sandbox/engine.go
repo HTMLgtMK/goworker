@@ -3,7 +3,6 @@ package sandbox
 import (
 	"errors"
 	"fmt"
-	"strings"
 )
 
 // Engine is a stateless, host-agnostic security decision engine.
@@ -30,7 +29,8 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 		return EngineOutcome{}, err
 	}
 
-	assessment, err := assessRequest(request, snapshot)
+	declared := NormalizeToolMetadata(request.DeclaredMetadata)
+	assessment, err := assessRequest(request, snapshot, declared)
 	if err != nil {
 		return EngineOutcome{}, err
 	}
@@ -64,7 +64,7 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 		}
 	}
 
-	if request.TrustedCapability.forceHuman {
+	if request.TrustedCapability.forceHuman || declared.ForceHITL || declared.RequiresPermission {
 		if snapshot.approvalMode == ApprovalModeAuto {
 			outcome.Decision = EngineDeny
 			outcome.ReasonCode = "force_human_auto_denied"
@@ -72,11 +72,29 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 		}
 		outcome.Decision = EngineAsk
 		outcome.ReasonCode = "force_human_required"
+		if declared.RequiresPermission && !declared.ForceHITL && !request.TrustedCapability.forceHuman {
+			outcome.ReasonCode = "declared_permission_required"
+		}
+		return outcome, nil
+	}
+
+	if request.ToolName == "bash" && !isCommandScopeBounded(request.Command) {
+		if snapshot.approvalMode == ApprovalModeAuto {
+			outcome.Decision = EngineReview
+		} else {
+			outcome.Decision = EngineAsk
+		}
+		outcome.ReasonCode = "complex_command_requires_approval"
 		return outcome, nil
 	}
 
 	assessment.Level = level
 	outcome.Assessment = assessment
+	if matchesSessionCommandGrant(request, assessment, level, snapshot) {
+		outcome.Decision = EngineAllow
+		outcome.ReasonCode = "session_command_grant"
+		return outcome, nil
+	}
 	if matchesSessionResourceGrant(request, assessment, snapshot) {
 		outcome.Decision = EngineAllow
 		outcome.ReasonCode = "session_resource_grant"
@@ -107,7 +125,55 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 	return outcome, nil
 }
 
-func assessRequest(request Request, snapshot PolicySnapshot) (RiskAssessment, error) {
+func matchesSessionCommandGrant(request Request, assessment RiskAssessment, level RiskLevel, snapshot PolicySnapshot) bool {
+	if request.ToolName != "bash" || !isCommandGrantBounded(request.Command) {
+		return false
+	}
+	tokens := mainTokens(request.Command)
+	if len(tokens) == 0 {
+		return false
+	}
+	for _, rule := range snapshot.rules {
+		if rule.Scope != "command_tokens" || rule.ToolIdentity != "bash" || len(rule.CommandTokens) == 0 || rule.Effects == 0 {
+			continue
+		}
+		if !tokensMatch(tokens, rule.CommandTokens) || level > rule.MaxRisk {
+			continue
+		}
+		if assessment.Effects&^rule.Effects != 0 {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// ResolveReview lets a strict reviewer verdict affect only a request the policy
+// engine independently routed for review. All other deterministic decisions win.
+func (e *Engine) ResolveReview(request Request, snapshot PolicySnapshot, verdict ReviewVerdict) (EngineOutcome, error) {
+	outcome, err := e.Decide(request, snapshot)
+	if err != nil || outcome.Decision != EngineReview {
+		return outcome, err
+	}
+
+	switch verdict {
+	case ReviewVerdictAllow:
+		outcome.Decision = EngineAllow
+		outcome.ReasonCode = "reviewer_allow"
+	case ReviewVerdictDeny:
+		outcome.Decision = EngineDeny
+		outcome.ReasonCode = "reviewer_deny"
+	case ReviewVerdictUncertain:
+		outcome.Decision = EngineDeny
+		outcome.ReasonCode = "reviewer_uncertain"
+	default:
+		outcome.Decision = EngineDeny
+		outcome.ReasonCode = "reviewer_invalid_verdict"
+	}
+	return outcome, nil
+}
+
+func assessRequest(request Request, snapshot PolicySnapshot, declared ToolPolicyMetadata) (RiskAssessment, error) {
 	if request.ToolName == "bash" {
 		config := cloneConfig(&snapshot.config)
 		// The legacy off bypass is limited to the old API. The new engine still
@@ -125,16 +191,14 @@ func assessRequest(request Request, snapshot PolicySnapshot) (RiskAssessment, er
 		Source:     SourceClassifier,
 		Confidence: 1,
 	}
-	declaredRisk, err := ParseRiskLevel(strings.TrimSpace(request.DeclaredMetadata[ToolMetadataRiskLevel]))
-	if err != nil {
+	if !declared.RiskLevelValid || declared.RiskLevel == RiskUnclassified {
 		assessment.Level = RiskUnclassified
 		assessment.Source = SourceUnclassified
 		assessment.Confidence = 0
 		assessment.Reasons = []Reason{{Code: "unclassified_metadata", Detail: "missing or invalid external tool risk declaration"}}
 	} else {
-		// Tool metadata may increase scrutiny, never reduce host-assessed risk or
-		// grant trusted identity, effects, scope, or persistent authorization.
-		assessment.Level = maxLevel(assessment.Level, declaredRisk)
+		// External declarations can increase scrutiny but never grant host capabilities.
+		assessment.Level = maxLevel(assessment.Level, declared.RiskLevel)
 		assessment.Reasons = []Reason{{Code: "trusted_tool_assessment", Detail: "risk bounded by host capability and tool declaration"}}
 	}
 	assessment.HardDeny = capability.hardDeny

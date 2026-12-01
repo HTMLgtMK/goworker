@@ -2,15 +2,19 @@ package middlewares
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/reviewer"
+	"github.com/tinguo/goworker/ai-runtime/session"
 	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
 
@@ -18,16 +22,24 @@ import (
 // bash 使用命令决策引擎；带 requires_permission=true 的外部工具使用统一的
 // metadata 风险策略。未标记的内部工具保持原有直通行为。
 type HITLMiddleware struct {
-	sandboxCfg       sandbox.Config
-	decisionProvider hitl.DecisionProvider
-	audit            *sandbox.AuditLogger // nil = 不审计
-	allowAlways      AllowAlwaysHandler
-	toolAllowAlways  ToolAllowAlwaysHandler
-	policyEnabled    bool
-	autoPolicy       sandbox.PolicySnapshot
-	autoIdentity     func(context.Context) (string, string, bool)
-	autoReviewer     AutoReviewer
-	autoHostTools    *core.HostToolRegistry
+	sandboxCfg         sandbox.Config
+	decisionProvider   hitl.DecisionProvider
+	audit              *sandbox.AuditLogger // nil = 不审计
+	allowAlways        AllowAlwaysHandler
+	sessionAllowAlways SessionAllowAlwaysHandler
+	toolAllowAlways    ToolAllowAlwaysHandler
+	policyEnabled      bool
+	autoPolicy         sandbox.PolicySnapshot
+	autoIdentity       func(context.Context) (string, string, bool)
+	autoReviewer       AutoReviewer
+	autoHostTools      *core.HostToolRegistry
+	runGrantsMu        sync.RWMutex
+	runGrants          map[runGrantKey][]sandbox.SessionAllowRule
+}
+
+type runGrantKey struct {
+	sessionID string
+	runID     string
 }
 
 type HITLOption func(*HITLMiddleware)
@@ -60,7 +72,43 @@ func WithAutoApproval(snapshot sandbox.PolicySnapshot, identity AutoIdentity, re
 
 type AllowAlwaysHandler func(sandbox.AllowRule) error
 
+type SessionAllowAlwaysHandler func(session.ScopedRule) error
+
 type ToolAllowAlwaysHandler func(sandbox.ToolAllowRule) error
+
+func sessionCommandRuleForRequest(req *hitl.InterruptRequest) (session.ScopedRule, error) {
+	allowRule, err := allowRuleForRequest(req)
+	if err != nil {
+		return session.ScopedRule{}, err
+	}
+	if allowRule.Effects == 0 {
+		return session.ScopedRule{}, fmt.Errorf("allow_always requires known effects")
+	}
+	scope, err := json.Marshal(struct {
+		Kind   string   `json:"kind"`
+		Tokens []string `json:"tokens"`
+	}{Kind: "command_tokens", Tokens: allowRule.MatchTokens})
+	if err != nil {
+		return session.ScopedRule{}, fmt.Errorf("encode command scope: %w", err)
+	}
+	effects := allowRule.Effects.Names()
+	identity, err := json.Marshal(struct {
+		Scope   json.RawMessage `json:"scope"`
+		Risk    string          `json:"risk"`
+		Effects []string        `json:"effects"`
+	}{Scope: scope, Risk: allowRule.MaxRisk.String(), Effects: effects})
+	if err != nil {
+		return session.ScopedRule{}, fmt.Errorf("encode command rule identity: %w", err)
+	}
+	digest := sha256.Sum256(identity)
+	return session.ScopedRule{
+		ID:      "bash-" + hex.EncodeToString(digest[:]),
+		ToolID:  "bash",
+		Scope:   scope,
+		Risk:    allowRule.MaxRisk.String(),
+		Effects: effects,
+	}, nil
+}
 
 func allowRuleForRequest(req *hitl.InterruptRequest) (sandbox.AllowRule, error) {
 	if req == nil || req.ToolName != "bash" {
@@ -91,6 +139,10 @@ func toolAllowRuleForRequest(req *hitl.InterruptRequest) (sandbox.ToolAllowRule,
 // WithAllowAlways injects the persistence boundary for command allow rules.
 func WithAllowAlways(handler AllowAlwaysHandler) HITLOption {
 	return func(mw *HITLMiddleware) { mw.allowAlways = handler }
+}
+
+func WithSessionAllowAlways(handler SessionAllowAlwaysHandler) HITLOption {
+	return func(mw *HITLMiddleware) { mw.sessionAllowAlways = handler }
 }
 
 // WithToolAllowAlways injects the persistence boundary for external tool rules.
@@ -172,7 +224,19 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 		if mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAuto {
 			return mw.block(ev, "⛔ automatic approval denied this operation: external tool lacks host-bound capability")
 		}
-		return mw.block(ev, "⛔ session approval cannot verify this tool's host binding and scope")
+		metadata := sandbox.NormalizeToolMetadata(ev.ToolDef.Metadata)
+		args, _ := json.Marshal(ev.Args)
+		now := time.Now()
+		return mw.confirm(ev, &hitl.InterruptRequest{
+			ID:         fmt.Sprintf("req-%d", reqID.Add(1)),
+			ToolName:   toolName,
+			Command:    string(args),
+			RiskReason: "external tool lacks a host-bound capability and scope",
+			RiskLevel:  sandbox.RiskUnclassified.String(),
+			ForceHITL:  metadata.ForceHITL,
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(hitl.DefaultTimeout),
+		}, nil)
 	}
 	if mw.autoHostTools == nil || !mw.autoHostTools.IsBound(ev.ToolDef) {
 		if mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAuto {
@@ -205,7 +269,12 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 		request.TrustedCapability = capability
 	}
 
-	outcome, err := sandbox.NewEngine().Decide(request, mw.autoPolicy)
+	policy, err := mw.runPolicy(sessionID, runID)
+	if err != nil {
+		return mw.block(ev, "⛔ session approval could not build the run policy")
+	}
+	engine := sandbox.NewEngine()
+	outcome, err := engine.Decide(request, policy)
 	if err != nil {
 		return mw.block(ev, "⛔ session approval denied this operation because policy evaluation failed")
 	}
@@ -218,12 +287,16 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 			mw.recordSessionAudit(outcome.Assessment, command, "review", "", "blocked")
 			return mw.block(ev, "⛔ automatic approval denied this operation: reviewer is not configured")
 		}
-		verdict, err := mw.autoReviewer.Review(ev.Ctx, autoReviewOperation(request))
-		if err != nil || verdict != reviewer.VerdictAllow {
+		verdict, reviewErr := mw.autoReviewer.Review(ev.Ctx, autoReviewOperation(request))
+		if reviewErr != nil {
+			verdict = reviewer.VerdictUncertain
+		}
+		resolved, resolveErr := engine.ResolveReview(request, policy, sandbox.ReviewVerdict(verdict))
+		if resolveErr != nil || resolved.Decision != sandbox.EngineAllow {
 			mw.recordSessionAudit(outcome.Assessment, command, "review", "", "blocked")
 			return mw.block(ev, "⛔ automatic reviewer denied or could not verify this operation")
 		}
-		mw.recordSessionAudit(outcome.Assessment, command, "review", "", "executed")
+		mw.recordSessionAudit(resolved.Assessment, command, "review", string(verdict), "executed")
 		return &core.MiddlewareResponse{}
 	case sandbox.EngineAsk:
 		if mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAuto {
@@ -233,18 +306,25 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 		assessment := outcome.Assessment
 		now := time.Now()
 		req := &hitl.InterruptRequest{
-			ID:          fmt.Sprintf("req-%d", reqID.Add(1)),
-			ToolName:    toolName,
-			Command:     command,
-			RiskReason:  engineRiskReason(assessment),
-			RiskLevel:   assessment.Level.String(),
-			ForceHITL:   metadata.ForceHITL,
-			Effects:     assessment.Effects.Names(),
-			AllowAlways: false,
-			CreatedAt:   now,
-			ExpiresAt:   now.Add(hitl.DefaultTimeout),
+			ID:         fmt.Sprintf("req-%d", reqID.Add(1)),
+			ToolName:   toolName,
+			Command:    command,
+			RiskReason: engineRiskReason(assessment),
+			RiskLevel:  assessment.Level.String(),
+			ForceHITL:  metadata.ForceHITL,
+			Effects:    assessment.Effects.Names(),
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(hitl.DefaultTimeout),
+		}
+		if mw.sessionAllowAlways != nil && !req.ForceHITL {
+			if _, err := sessionCommandRuleForRequest(req); err == nil {
+				req.AllowAlways = true
+				req.AllowAlwaysPersistable = true
+				req.AllowAlwaysScopeTrusted = true
+			}
 		}
 		return mw.confirm(ev, req, func(d hitl.Decision, auditOutcome string) {
+
 			if d.Type == hitl.DecisionEdit && strings.TrimSpace(d.Command) != "" {
 				return
 			}
@@ -442,15 +522,14 @@ func (mw *HITLMiddleware) checkBash(ev *core.BeforeToolEvent) *core.MiddlewareRe
 	default: // DecisionHitl
 		now := time.Now()
 		req := &hitl.InterruptRequest{
-			ID:          fmt.Sprintf("req-%d", reqID.Add(1)),
-			ToolName:    "bash",
-			Command:     cmdStr,
-			AllowAlways: false,
-			RiskReason:  riskReason(out),
-			RiskLevel:   out.Level.String(),
-			Effects:     out.Effects.Names(),
-			CreatedAt:   now,
-			ExpiresAt:   now.Add(hitl.DefaultTimeout),
+			ID:         fmt.Sprintf("req-%d", reqID.Add(1)),
+			ToolName:   "bash",
+			Command:    cmdStr,
+			RiskReason: riskReason(out),
+			RiskLevel:  out.Level.String(),
+			Effects:    out.Effects.Names(),
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(hitl.DefaultTimeout),
 		}
 		// Bash Allow always stays disabled until rule scope and persistence are session-bound.
 		// The legacy handler writes a global rule.
@@ -584,7 +663,28 @@ func (mw *HITLMiddleware) confirm(ev *core.BeforeToolEvent, req *hitl.InterruptR
 	case hitl.DecisionApprove:
 		audit("executed")
 	case hitl.DecisionApproveAlways:
-		if req.ToolName == "bash" || req.ForceHITL || !req.AllowAlwaysPersistable || !req.AllowAlwaysScopeTrusted {
+		if req.ToolName == "bash" {
+			if req.ForceHITL || !req.AllowAlwaysPersistable || !req.AllowAlwaysScopeTrusted || mw.sessionAllowAlways == nil {
+				audit("blocked")
+				return mw.reject(ev, "⛔ allow_always is unavailable")
+			}
+			rule, err := sessionCommandRuleForRequest(req)
+			if err != nil {
+				audit("blocked")
+				return mw.reject(ev, "⛔ "+err.Error())
+			}
+			if err := mw.sessionAllowAlways(rule); err != nil {
+				audit("blocked")
+				return mw.reject(ev, "⛔ failed to persist allow_always for this session")
+			}
+			if err := mw.addRunGrant(ev.Ctx, req, rule); err != nil {
+				audit("blocked")
+				return mw.reject(ev, "⛔ allow_always was persisted but could not be applied to this run")
+			}
+			audit("executed")
+			break
+		}
+		if req.ForceHITL || !req.AllowAlwaysPersistable || !req.AllowAlwaysScopeTrusted {
 			audit("blocked")
 			return mw.reject(ev, "⛔ allow_always is unavailable")
 		}
@@ -688,7 +788,11 @@ func (mw *HITLMiddleware) recheckEditedSessionCommand(ev *core.BeforeToolEvent, 
 		}
 		request.TrustedCapability = capability
 	}
-	outcome, err := sandbox.NewEngine().Decide(request, mw.autoPolicy)
+	policy, err := mw.runPolicy(sessionID, runID)
+	if err != nil {
+		return mw.block(ev, "⛔ edited command policy could not be verified")
+	}
+	outcome, err := sandbox.NewEngine().Decide(request, policy)
 	if err != nil || outcome.Decision != sandbox.EngineAllow {
 		if err == nil {
 			mw.recordSessionAudit(outcome.Assessment, command, "deny", string(hitl.DecisionEdit), "blocked")

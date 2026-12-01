@@ -172,6 +172,9 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 	if fh.legacyRules != nil {
 		fh.registerXGWMethod(server, XMethodLegacyRulesPreview, fh.xgwLegacyRulesPreview)
 	}
+	if fh.legacyRuleImporter != nil && fh.security != nil {
+		fh.registerXGWMethod(server, XMethodLegacyRulesImport, fh.xgwLegacyRulesImport)
+	}
 	if fh.security != nil {
 		fh.registerXGWMethod(server, XMethodSessionSecurityGet, fh.xgwSessionSecurityGet)
 		fh.registerXGWMethod(server, XMethodSessionSecuritySet, fh.xgwSessionSecuritySet)
@@ -308,6 +311,34 @@ func (h *FrontendHandler) xgwLegacyRulesPreview(_ context.Context, params json.R
 	}, nil
 }
 
+func (h *FrontendHandler) xgwLegacyRulesImport(_ context.Context, params json.RawMessage) (any, error) {
+	var req xgwprotocol.XLegacyRulesImportParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodLegacyRulesImport, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodLegacyRulesImport, err)
+	}
+	if h.legacyRuleImporter == nil || h.security == nil {
+		return nil, xgwError("x-goworker: %s not supported: backend has no legacy rules import capability", XMethodLegacyRulesImport)
+	}
+	state, imported, err := h.legacyRuleImporter.ImportLegacyRules(req.SessionID, h.connectionID, *req.ExpectedRevision, req.RuleIDs)
+	if err != nil {
+		if len(imported) > 0 {
+			processed := make([]string, 0, len(imported))
+			for _, result := range imported {
+				processed = append(processed, result.SourceRuleID)
+			}
+			return nil, xgwError("%s: %v; processed source rule IDs %s before failure, refresh session security rules", XMethodLegacyRulesImport, err, strings.Join(processed, ", "))
+		}
+		return nil, xgwError("%s: %v", XMethodLegacyRulesImport, err)
+	}
+	return xgwprotocol.XLegacyRulesImportResult{
+		Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID,
+		Revision: state.Revision, Imported: imported,
+	}, nil
+}
+
 func (h *FrontendHandler) xgwSessionSecurityGet(_ context.Context, params json.RawMessage) (any, error) {
 	var req XSessionSecurityGetParams
 	if err := json.Unmarshal(params, &req); err != nil {
@@ -378,8 +409,12 @@ func (h *FrontendHandler) xgwSessionSecurityRuleRevoke(_ context.Context, params
 func xgwSecurityRules(rules []session.ScopedRule) []XSessionSecurityRule {
 	result := make([]XSessionSecurityRule, 0, len(rules))
 	for _, rule := range rules {
+		origin := xgwprotocol.SessionSecurityRuleOriginManual
+		if rule.Origin == session.ScopedRuleOriginLegacyImport {
+			origin = xgwprotocol.SessionSecurityRuleOriginLegacyImport
+		}
 		result = append(result, XSessionSecurityRule{
-			ID: rule.ID, Origin: xgwprotocol.SessionSecurityRuleOriginManual,
+			ID: rule.ID, Origin: origin, SourceRuleID: rule.SourceRuleID,
 			ToolID: rule.ToolID, Scope: append(json.RawMessage(nil), rule.Scope...),
 			Risk: rule.Risk, Effects: append([]string(nil), rule.Effects...), CreatedAt: rule.CreatedAt,
 		})

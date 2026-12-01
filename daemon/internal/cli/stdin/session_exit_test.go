@@ -24,6 +24,29 @@ func (s *exitSessionStub) BindConnectionSessionReference(connectionID, sessionID
 	s.calls = append(s.calls, "release:"+connectionID+":"+sessionID)
 }
 
+type connectionExitStub struct{ exitSessionStub }
+
+func (s *connectionExitStub) ReleaseConnection(connectionID string) {
+	s.calls = append(s.calls, "disconnect:"+connectionID)
+}
+
+func TestFinishSessionReleasesConnectionLease(t *testing.T) {
+	stub := &connectionExitStub{}
+	e := engine.NewEngine(nil, nil, nil)
+	if err := e.RegisterCapability(model.SessionSourceCapability, stub); err != nil {
+		t.Fatal(err)
+	}
+	binding := &agentcontrol.SessionBinding{}
+	binding.Set("s1")
+	f := &StdinFrontend{engine: e, binding: binding, connectionID: "cli"}
+	if err := f.finishSession(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"consolidate:s1", "disconnect:cli"}; !reflect.DeepEqual(stub.calls, want) {
+		t.Fatalf("calls = %v, want %v", stub.calls, want)
+	}
+}
+
 func TestFinishSessionConsolidatesBeforeRelease(t *testing.T) {
 	for _, tc := range []struct {
 		name, id string

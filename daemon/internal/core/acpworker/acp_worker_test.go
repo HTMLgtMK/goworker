@@ -3,6 +3,7 @@ package acpworker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -13,7 +14,7 @@ import (
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
-	sandbox "github.com/tinguo/goworker/ai-sandbox"
+	runtimesession "github.com/tinguo/goworker/ai-runtime/session"
 )
 
 // cannedProvider 返回固定回复的 LLM provider，用于无 LLM 端点的 worker 测试。
@@ -174,86 +175,58 @@ func TestTokenToUpdate_PreservesToolCallCorrelation(t *testing.T) {
 	}
 }
 
-func TestACPWorker_PersistAllowRuleUpdatesRuntimeConfig(t *testing.T) {
-	runtimeCfg := &runtimeconfig.Config{}
+func TestACPWorker_SessionSecurityStoreFactoryPersistsScopedRules(t *testing.T) {
+	store, err := runtimesession.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("session.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var gotSessionID string
 	worker := &acpWorker{
-		deps:     ACPWorkerDeps{Config: runtimeCfg},
+		deps: ACPWorkerDeps{SecurityStoreForSession: func(sessionID string) runtimeagent.SecurityStateStore {
+			gotSessionID = sessionID
+			return store
+		}},
 		sessions: make(map[string]*runtimeagent.Session),
 	}
-	rule := sandbox.AllowRule{
-		MatchTokens: []string{"git", "push"},
-		MaxRisk:     sandbox.RiskHigh,
-	}
+	worker.SetSession("acp-session-1", t.TempDir())
 
-	if err := worker.persistAllowRule(rule); err != nil {
-		t.Fatalf("persistAllowRule: %v", err)
+	rule := runtimesession.ScopedRule{
+		ID: "rule-1", ToolID: "bash",
+		Scope: json.RawMessage(`{"kind":"command_tokens","tokens":["echo","ok"]}`),
+		Risk:  "low", Effects: []string{"file_read"},
 	}
-
-	if len(runtimeCfg.Sandbox.AllowRules) != 1 {
-		t.Fatalf("allow rules = %d, want 1", len(runtimeCfg.Sandbox.AllowRules))
+	if err := worker.sessions["acp-session-1"].AddScopedRule(rule); err != nil {
+		t.Fatalf("AddScopedRule: %v", err)
 	}
-	got := runtimeCfg.Sandbox.AllowRules[0]
-	if got.Match != "git push" {
-		t.Fatalf("match = %q, want %q", got.Match, "git push")
+	state := store.SecurityState()
+	if gotSessionID != "acp-session-1" {
+		t.Fatalf("security store requested for session %q, want acp-session-1", gotSessionID)
 	}
-	if got.MaxRisk != "high" {
-		t.Fatalf("max risk = %q, want high", got.MaxRisk)
+	if len(state.Rules) != 1 || state.Rules[0].ID != rule.ID {
+		t.Fatalf("persisted security state = %+v, want scoped rule %q", state, rule.ID)
 	}
 }
 
-func TestACPWorker_PersistToolAllowRuleUpdatesRuntimeConfig(t *testing.T) {
+func TestACPWorker_WithoutSecurityStoreDoesNotPersistAllowAlways(t *testing.T) {
 	runtimeCfg := &runtimeconfig.Config{}
 	worker := &acpWorker{
 		deps:     ACPWorkerDeps{Config: runtimeCfg},
 		sessions: make(map[string]*runtimeagent.Session),
 	}
-	rule := sandbox.ToolAllowRule{Key: "sys_send_notification", MaxRisk: sandbox.RiskMedium, Desc: "trusted notification"}
+	worker.SetSession("acp-session-1", t.TempDir())
 
-	if err := worker.persistToolAllowRule(rule); err != nil {
-		t.Fatalf("persistToolAllowRule: %v", err)
+	err := worker.sessions["acp-session-1"].AddScopedRule(runtimesession.ScopedRule{
+		ID: "rule-1", ToolID: "bash",
+		Scope: json.RawMessage(`{"kind":"command_tokens","tokens":["echo","ok"]}`),
+		Risk:  "low", Effects: []string{"file_read"},
+	})
+	if !errors.Is(err, runtimeagent.ErrSecurityPersistenceUnavailable) {
+		t.Fatalf("AddScopedRule error = %v, want persistence unavailable", err)
 	}
-	if len(runtimeCfg.Sandbox.ToolAllowRules) != 1 {
-		t.Fatalf("tool allow rules = %d, want 1", len(runtimeCfg.Sandbox.ToolAllowRules))
-	}
-	got := runtimeCfg.Sandbox.ToolAllowRules[0]
-	if got.Key != rule.Key || got.MaxRisk != "medium" || got.Desc != rule.Desc {
-		t.Errorf("persisted rule = %+v", got)
-	}
-	if err := worker.persistToolAllowRule(rule); err != nil {
-		t.Fatalf("duplicate persistToolAllowRule: %v", err)
-	}
-	if len(runtimeCfg.Sandbox.ToolAllowRules) != 1 {
-		t.Errorf("duplicate rule was persisted: %+v", runtimeCfg.Sandbox.ToolAllowRules)
-	}
-}
-
-func TestACPWorker_PersistToolAllowRuleConcurrentDeduplicates(t *testing.T) {
-	runtimeCfg := &runtimeconfig.Config{}
-	worker := &acpWorker{
-		deps:     ACPWorkerDeps{Config: runtimeCfg},
-		sessions: make(map[string]*runtimeagent.Session),
-	}
-	rule := sandbox.ToolAllowRule{Key: "sys_send_notification", MaxRisk: sandbox.RiskMedium}
-
-	const calls = 16
-	var wg sync.WaitGroup
-	errs := make(chan error, calls)
-	for i := 0; i < calls; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs <- worker.persistToolAllowRule(rule)
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("persistToolAllowRule: %v", err)
-		}
-	}
-	if len(runtimeCfg.Sandbox.ToolAllowRules) != 1 {
-		t.Fatalf("concurrent tool allow rules = %d, want 1", len(runtimeCfg.Sandbox.ToolAllowRules))
+	if len(runtimeCfg.Sandbox.AllowRules) != 0 || len(runtimeCfg.Sandbox.ToolAllowRules) != 0 {
+		t.Fatalf("worker wrote process-local config instead of session storage: %+v", runtimeCfg.Sandbox)
 	}
 }
 

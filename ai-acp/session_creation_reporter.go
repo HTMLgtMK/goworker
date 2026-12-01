@@ -129,6 +129,31 @@ func (r *sessionCreationReporter) RequestPermission(ctx context.Context, session
 	return target.RequestPermission(ctx, sessionID, req)
 }
 
+// RequestPermissionResponse forwards structured responses after session publication.
+func (r *sessionCreationReporter) RequestPermissionResponse(ctx context.Context, sessionID string, req protocol.PermissionRequest) (protocol.PermissionResponse, error) {
+	r.mu.Lock()
+	if r.state == sessionCreationPending {
+		r.mu.Unlock()
+		return protocol.PermissionResponse{}, ErrSessionNotPublished
+	}
+	if r.state == sessionCreationDiscarded {
+		r.mu.Unlock()
+		return protocol.PermissionResponse{}, protocol.ErrClosed
+	}
+	target := r.target
+	r.mu.Unlock()
+	if structured, ok := target.(interface {
+		RequestPermissionResponse(context.Context, string, protocol.PermissionRequest) (protocol.PermissionResponse, error)
+	}); ok {
+		return structured.RequestPermissionResponse(ctx, sessionID, req)
+	}
+	option, err := target.RequestPermission(ctx, sessionID, req)
+	if err != nil {
+		return protocol.PermissionResponse{}, err
+	}
+	return protocol.SelectedPermissionOutcome(option), nil
+}
+
 func (r *sessionCreationReporter) SetSessionCreationAbort(abort func() error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

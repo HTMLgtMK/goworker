@@ -521,6 +521,34 @@ func TestSecurityStateCompareAndSetRejectsStaleRevisionWithoutWriting(t *testing
 	}
 }
 
+func TestAddScopedRuleAtRevisionComparesAndDeduplicates(t *testing.T) {
+	store := openSecurityStore(t, t.TempDir())
+	defer store.Close()
+
+	rule := securityTestRule()
+	rule.Origin = ScopedRuleOriginLegacyImport
+	rule.SourceRuleID = "legacy_source_1"
+	if added, err := store.AddScopedRuleAtRevision(rule, 0); err != nil || !added {
+		t.Fatalf("AddScopedRuleAtRevision(initial) = %v, %v; want added", added, err)
+	}
+	if added, err := store.AddScopedRuleAtRevision(rule, 1); err != nil || added {
+		t.Fatalf("AddScopedRuleAtRevision(duplicate) = %v, %v; want deduplicated", added, err)
+	}
+	if _, err := store.AddScopedRuleAtRevision(rule, 0); !errors.Is(err, ErrSecurityRevisionConflict) {
+		t.Fatalf("AddScopedRuleAtRevision(stale) error = %v, want revision conflict", err)
+	}
+
+	conflicting := rule
+	conflicting.Risk = "high"
+	if _, err := store.AddScopedRuleAtRevision(conflicting, 1); !errors.Is(err, ErrScopedRuleExists) {
+		t.Fatalf("AddScopedRuleAtRevision(ID conflict) error = %v, want duplicate ID", err)
+	}
+	if got := store.SecurityState(); got.Revision != 1 || len(got.Rules) != 1 || got.Rules[0].Risk != rule.Risk ||
+		got.Rules[0].Origin != ScopedRuleOriginLegacyImport || got.Rules[0].SourceRuleID != rule.SourceRuleID {
+		t.Fatalf("duplicate attempts changed state or lost import metadata: %+v", got)
+	}
+}
+
 func TestSecurityStateRejectsInvalidMutations(t *testing.T) {
 	store := openSecurityStore(t, t.TempDir())
 	defer store.Close()

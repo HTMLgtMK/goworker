@@ -12,6 +12,7 @@ import (
 	aiacp "github.com/tinguo/goworker/ai-acp"
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/session"
 	aisession "github.com/tinguo/goworker/ai-session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
@@ -34,6 +35,10 @@ type sessionSecurityNotificationSource interface {
 
 type legacyRulesPreviewSource interface {
 	PreviewLegacyRules(sessionID, clientID string) ([]xgwprotocol.XLegacyRuleCandidate, error)
+}
+
+type legacyRulesImportSource interface {
+	ImportLegacyRules(sessionID, clientID string, expectedRevision uint64, ruleIDs []string) (session.SecurityState, []xgwprotocol.XLegacyRuleImportResult, error)
 }
 
 // FrontendHandler 实现 daemon 的 ACP 会话操作。每个连接使用独立 handler，
@@ -84,6 +89,7 @@ type FrontendHandler struct {
 	securityNotifications       bool
 	clientSecurityNotifications bool
 	legacyRules                 legacyRulesPreviewSource
+	legacyRuleImporter          legacyRulesImportSource
 	// events 是 x-goworker 订阅泵的下行通知面:registerXGWMethods 注入本
 	// 连接的 *aiacp.Server。nil = 无 RunControlSource，订阅方法不会注册。
 	events xgwEventSink
@@ -175,6 +181,9 @@ func NewFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Comma
 		if sessions != nil {
 			if legacyRules, ok := sessions.(legacyRulesPreviewSource); ok {
 				handler.legacyRules = legacyRules
+			}
+			if importer, ok := sessions.(legacyRulesImportSource); ok {
+				handler.legacyRuleImporter = importer
 			}
 			// RunControlSource deliberately excludes host-only synchronous methods, so ACP
 			// run/start and run/cancel cannot bypass the connection-lease fencing path.

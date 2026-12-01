@@ -40,6 +40,14 @@ const (
 	EngineReview EngineDecision = "review"
 )
 
+type ReviewVerdict string
+
+const (
+	ReviewVerdictAllow     ReviewVerdict = "allow"
+	ReviewVerdictDeny      ReviewVerdict = "deny"
+	ReviewVerdictUncertain ReviewVerdict = "uncertain"
+)
+
 // Request is one invocation presented to the session security engine.
 // DeclaredMetadata is untrusted tool metadata; it never creates host authorization.
 type Request struct {

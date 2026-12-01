@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // 只读安全命令判定。三态分类：
@@ -49,6 +50,61 @@ func classifyCmd(cmd string, extra map[string]bool) (safeVerdict, string) {
 		}
 	}
 	return verdictSafe, ""
+}
+
+// isCommandScopeBounded reports whether a command has a finite, shell-free scope.
+func isCommandScopeBounded(cmd string) bool {
+	var quote byte
+	var escaped bool
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && quote != '\'' {
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			if quote == '"' && (c == '`' || c == '$') {
+				return false
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case ';', '|', '&', '<', '>', '`', '$', '(', ')', '\n', '\r', '*', '?', '[', ']', '{', '}':
+			return false
+		}
+	}
+	if quote != 0 || escaped {
+		return false
+	}
+	fields := strings.Fields(cmd)
+	if len(fields) == 0 || strings.Contains(fields[0], "=") || fields[0] == "env" {
+		return false
+	}
+	return filepath.Base(fields[0]) == fields[0]
+}
+
+// isCommandGrantBounded limits persistent grants to tokens that strings.Fields
+// represents without losing shell argument boundaries or literal whitespace.
+func isCommandGrantBounded(cmd string) bool {
+	if !isCommandScopeBounded(cmd) {
+		return false
+	}
+	for _, c := range cmd {
+		if c == '\'' || c == '"' || c == '\\' || (unicode.IsSpace(c) && c != ' ' && c != '\t') || unicode.IsControl(c) && c != '\t' {
+			return false
+		}
+	}
+	return true
 }
 
 // classifySegment 判定单个命令段。

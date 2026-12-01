@@ -50,12 +50,12 @@ func TestApprovalModeDecisionMatrix(t *testing.T) {
 		{
 			name: "manual asks on compound shell with unknown segment", mode: ApprovalModeManual,
 			request: Request{SessionID: "session-1", RunID: "run-1", ToolCallID: "call-1", ToolName: "bash", Command: "pwd && mystery-thing"},
-			want:    EngineAsk, wantReason: "approval_required",
+			want:    EngineAsk, wantReason: "complex_command_requires_approval",
 		},
 		{
 			name: "accept edits asks on compound shell with unknown segment", mode: ApprovalModeAcceptEdits,
 			request: Request{SessionID: "session-1", RunID: "run-1", ToolCallID: "call-1", ToolName: "bash", Command: "pwd && mystery-thing"},
-			want:    EngineAsk, wantReason: "approval_required",
+			want:    EngineAsk, wantReason: "complex_command_requires_approval",
 		},
 		{
 			name: "manual allows verified public GET", mode: ApprovalModeManual,

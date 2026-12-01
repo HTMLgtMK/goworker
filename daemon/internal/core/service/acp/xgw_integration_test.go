@@ -906,8 +906,8 @@ func TestXGWIntegrationApprovalAfterReconnect(t *testing.T) {
 		}}},
 		{Role: "assistant", Content: "approved run done"},
 	}}
-	src := newXGWLiveControl(t, "xgw-proto-hitl", pv, func(cfg *sandbox.Config, _ runtimeagent.ToolCollectionOptions) []core.Tool {
-		return runtimeagent.DefaultTools(cfg)
+	src := newXGWLiveControl(t, "xgw-proto-hitl", pv, func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
+		return runtimeagent.DefaultTools(cfg, options.HostToolRegistry)
 	})
 
 	stackA := newXGWLiveStack(t, nil, src)

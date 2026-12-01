@@ -728,6 +728,53 @@ func (s *Store) AddScopedRule(rule ScopedRule) error {
 	return nil
 }
 
+// AddScopedRuleAtRevision appends a grant only if expectedRevision is current.
+// An equivalent existing ID is an idempotent retry and does not advance revision.
+func (s *Store) AddScopedRuleAtRevision(rule ScopedRule, expectedRevision uint64) (bool, error) {
+	if err := validateScopedRule(rule); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if archivedFromRecords(s.recs) {
+		return false, ErrSessionArchived
+	}
+	if s.file == nil {
+		return false, ErrStoreClosed
+	}
+	if s.appendPoisoned {
+		return false, ErrStorePoisoned
+	}
+	state, valid := replaySecurityState(s.recs)
+	if !valid {
+		return false, ErrSecurityStateInvalid
+	}
+	if state.Revision != expectedRevision {
+		return false, ErrSecurityRevisionConflict
+	}
+	for _, existing := range state.Rules {
+		if existing.ID != rule.ID {
+			continue
+		}
+		if existing.ToolID == rule.ToolID && existing.Risk == rule.Risk && existing.Origin == rule.Origin &&
+			existing.SourceRuleID == rule.SourceRuleID && slices.Equal(existing.Effects, rule.Effects) && bytes.Equal(existing.Scope, rule.Scope) {
+			return false, nil
+		}
+		return false, ErrScopedRuleExists
+	}
+	if state.Revision == ^uint64(0) {
+		return false, fmt.Errorf("session: security revision exhausted")
+	}
+	rule = cloneScopedRule(rule)
+	rule.CreatedAt = time.Now()
+	rec := newSecurityRuleRecord(state.Revision+1, "grant", rule, rule.CreatedAt)
+	if err := s.appendRecord(rec); err != nil {
+		return false, fmt.Errorf("session: persist scoped rule %s: %w", rule.ID, err)
+	}
+	s.recs = append(s.recs, rec)
+	return true, nil
+}
+
 // RevokeScopedRule appends a tombstone for an active session-only authorization.
 func (s *Store) RevokeScopedRule(id string) error {
 	if strings.TrimSpace(id) == "" {
@@ -854,6 +901,18 @@ func validateScopedRule(rule ScopedRule) error {
 			return fmt.Errorf("session: scoped rule effect must be non-empty and at most 128 bytes")
 		}
 	}
+	switch rule.Origin {
+	case "", ScopedRuleOriginManual:
+		if rule.SourceRuleID != "" {
+			return fmt.Errorf("session: manual scoped rule cannot reference a source rule")
+		}
+	case ScopedRuleOriginLegacyImport:
+		if strings.TrimSpace(rule.SourceRuleID) == "" || rule.SourceRuleID != strings.TrimSpace(rule.SourceRuleID) || len(rule.SourceRuleID) > 256 {
+			return fmt.Errorf("session: imported scoped rule requires a valid source rule id")
+		}
+	default:
+		return fmt.Errorf("session: invalid scoped rule origin %q", rule.Origin)
+	}
 	return nil
 }
 
@@ -885,7 +944,8 @@ func replaySecurityState(recs []Record) (SecurityState, bool) {
 				rule := ScopedRule{
 					ID: rec.Rule.RuleID, ToolID: rec.Rule.ToolID,
 					Scope: append(json.RawMessage(nil), rec.Rule.Scope...),
-					Risk:  rec.Rule.Risk, Effects: append([]string(nil), rec.Rule.Effects...),
+					Risk: rec.Rule.Risk, Effects: append([]string(nil), rec.Rule.Effects...),
+						Origin: rec.Rule.Origin, SourceRuleID: rec.Rule.SourceRuleID,
 					CreatedAt: rec.Rule.CreatedAt,
 				}
 				if validateScopedRule(rule) != nil {

@@ -14,6 +14,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/tinguo/goworker/ai-acp/protocol"
@@ -25,6 +26,7 @@ const (
 	hitlOptionAllow       = "allow_once"
 	hitlOptionAllowAlways = "allow_always"
 	hitlOptionReject      = "reject_once"
+	maxFeedbackBytes      = 64 * 1024
 )
 
 // PermissionAsker 是发起 ACP 授权请求所需的最小能力。dispatch.Reporter 天然
@@ -92,11 +94,8 @@ func permissionMeta(req *hitl.InterruptRequest) map[string]any {
 
 // DecisionFromOption 把用户选中的 optionId 译回 hitl.Decision。
 //
-// 拒绝走 DecisionReject 而非 DecisionRespond：中间件据此回填一条
-// "⛔ rejected by user" 的 tool 结果，模型看得到并可以自己改路子（换个命令、
-// 换种做法）—— 拒绝是可重试事件，不是终止信号。DecisionRespond 的
-// "停下听我说"语义需要 Message 承载用户的话，而当前 PermissionDialog 只有按钮
-// 没有输入口，选它只会得到一句无信息的 "user declined to answer"。
+// 普通拒绝映射到 DecisionReject；带反馈的拒绝由 DecideViaACP 映射到
+// DecisionRespond，让中间件中止工具调用并将反馈返回给模型。
 //
 // 未知 optionId 一律落到 reject：白名单式判断，新增选项忘了在这里登记时失败
 // 方向是"拒绝"，不是"放行"。
@@ -137,7 +136,24 @@ func DecideViaACP(ctx context.Context, asker PermissionAsker, sessionID string) 
 		askCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 
-		optionID, err := asker.RequestPermission(askCtx, sessionID, PermissionFromInterrupt(req))
+		permission := PermissionFromInterrupt(req)
+		if structured, ok := asker.(interface {
+			RequestPermissionResponse(context.Context, string, protocol.PermissionRequest) (protocol.PermissionResponse, error)
+		}); ok {
+			response, err := structured.RequestPermissionResponse(askCtx, sessionID, permission)
+			if err != nil || response.Outcome.Outcome != "selected" {
+				return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionReject}
+			}
+			if response.Outcome.Content != nil {
+				content := *response.Outcome.Content
+				if response.Outcome.OptionID != hitlOptionReject || len(content) > maxFeedbackBytes || strings.TrimSpace(content) == "" {
+					return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionReject}
+				}
+				return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionRespond, Message: content}
+			}
+			return DecisionFromOption(req.ID, response.Outcome.OptionID)
+		}
+		optionID, err := asker.RequestPermission(askCtx, sessionID, permission)
 		if err != nil {
 			return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionReject}
 		}

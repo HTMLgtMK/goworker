@@ -125,6 +125,20 @@ func FuzzSessionAllowRuleWithoutResourceScopeDoesNotAuthorize(f *testing.F) {
 	})
 }
 
+func FuzzCommandRuleDoesNotCoverShellComposition(f *testing.F) {
+	for _, suffix := range []string{"rm file", "$(id)", "echo ok", "", "'quoted'"} {
+		f.Add(suffix)
+	}
+	f.Fuzz(func(t *testing.T, suffix string) {
+		for _, separator := range []string{";", " && ", " | ", " > ", "\n"} {
+			command := "git status" + separator + suffix
+			if rule, ok := AllowRuleForCommand(command, RiskCritical, nil); ok {
+				t.Fatalf("compound command %q generated rule %+v", command, rule)
+			}
+		}
+	})
+}
+
 func FuzzNormalizeToolMetadata(f *testing.F) {
 	for _, seed := range [][4]string{
 		{"low", "true", "read", ""},

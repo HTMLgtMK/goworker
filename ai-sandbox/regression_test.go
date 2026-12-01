@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"path/filepath"
 	"testing"
 )
 
@@ -105,5 +106,55 @@ func TestRegression_SafeCommandsSubcommand(t *testing.T) {
 	// 非声明子命令仍应确认（kubectl delete 不在白名单）
 	if err := Check(`kubectl delete pod x`, cfg); !isNeedsConf(err) {
 		t.Errorf("kubectl delete = %v, want NeedsConfirmationError", err)
+	}
+}
+
+func TestRegression_PriorSessionGrantCannotBypassHardDenyOrRepeatedForceHuman(t *testing.T) {
+	workspace := t.TempDir()
+	target := filepath.Join(workspace, "notes.txt")
+	targetScope, err := NewFilesystemPathTargetScope(target)
+	if err != nil {
+		t.Fatalf("NewFilesystemPathTargetScope: %v", err)
+	}
+	grantScope, err := NewSessionResourceScope(targetScope, []FileOperation{FileOperationModify}, nil)
+	if err != nil {
+		t.Fatalf("NewSessionResourceScope: %v", err)
+	}
+	grant := SessionAllowRule{
+		ID: "prior-approval", SessionID: "session-1", ToolIdentity: "filesystem.edit",
+		MaxRisk: RiskMedium, Effects: Effects(EffectFileWrite), ResourceScopes: []SessionResourceScope{grantScope},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		options    []TrustedCapabilityOption
+		forceHuman bool
+		mode       ApprovalMode
+		want       EngineDecision
+		wantReason string
+	}{
+		{name: "hard deny remains final", options: []TrustedCapabilityOption{WithTrustedHardDeny()}, mode: ApprovalModeManual, want: EngineDeny},
+		{name: "force human repeats approval", forceHuman: true, mode: ApprovalModeManual, want: EngineAsk, wantReason: "force_human_required"},
+		{name: "force human cannot be delegated in auto", forceHuman: true, mode: ApprovalModeAuto, want: EngineDeny, wantReason: "force_human_auto_denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capability := newFileOperationCapabilityWithForceHuman(t, workspace, Effects(EffectFileWrite), RiskMedium, tc.forceHuman,
+				append([]TrustedCapabilityOption{WithTrustedFileOperations(FileOperationModify)}, tc.options...)...)
+			request := fileOperationRequest(capability, target, FileOperationModify)
+			snapshot, err := NewPolicySnapshot("session-1", tc.mode, nil, []SessionAllowRule{grant})
+			if err != nil {
+				t.Fatalf("NewPolicySnapshot: %v", err)
+			}
+
+			for attempt := 0; attempt < 2; attempt++ {
+				outcome, err := NewEngine().Decide(request, snapshot)
+				if err != nil {
+					t.Fatalf("Engine.Decide: %v", err)
+				}
+				if outcome.Decision != tc.want || (tc.wantReason != "" && outcome.ReasonCode != tc.wantReason) {
+					t.Fatalf("attempt %d decision = %+v, want %s (%s)", attempt+1, outcome, tc.want, tc.wantReason)
+				}
+			}
+		})
 	}
 }

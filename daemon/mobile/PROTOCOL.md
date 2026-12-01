@@ -103,6 +103,12 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 | `x-goworker/session/title/generate` | 请求 | `{sessionId}` | `{title, source}` | control lease（声明的 `sessionId` 的 lease）；按需用会话首个 user/assistant 轮生成并追加标题，标题为纯 last-wins，手动与自动生成不设优先级 |
 | `x-goworker/approval/respond` | 请求 | `{sessionId, requestId, decision}` | `{accepted}` | control lease（声明的 `sessionId` 的 lease） |
 | `x-goworker/session/modes` | 请求 | `{}` | `{currentModeId, availableModes}` | 不需要（只读展示面） |
+| `x-goworker/session/security/get` | 请求 | `{version, sessionId}` | `{version, sessionId, approvalMode, revision, persistenceAvailable, rules}` | session control lease；只读查询当前 session 安全状态 |
+| `x-goworker/session/security/set` | 请求 | `{version, sessionId, expectedRevision, approvalMode}` | `{version, sessionId, approvalMode, revision}` | session control lease；revision CAS；模式更新对下一轮生效 |
+| `x-goworker/session/security/rules/list` | 请求 | `{version, sessionId}` | `{version, sessionId, revision, rules}` | session control lease；只读查询当前 session 规则 |
+| `x-goworker/session/security/rules/revoke` | 请求 | `{version, sessionId, ruleId, expectedRevision}` | `{version, sessionId, ruleId, revision}` | session control lease；revision CAS |
+| `x-goworker/session/security/legacy/preview` | 请求 | `{version, sessionId}` | `{version, sessionId, candidates}` | session control lease；只读预览，不授予权限 |
+| `x-goworker/session/security/legacy/import` | 请求 | `{version, sessionId, expectedRevision, ruleIds}` | `{version, sessionId, revision, imported}` | session control lease；只导入所选规则到该 session，revision CAS |
 | `x-goworker/commands/list` | 请求 | `{}` | `{commands: [{name, description, source}]}` | 不需要（全局只读清单；无需 session） |
 | `x-goworker/providers` | 请求 | `{}` | `{revision, current, providers}` | 不需要（只读） |
 | `x-goworker/provider/detail` | 请求 | `{name}` | `{revision, current, provider}` | 不需要（只读） |
@@ -114,7 +120,25 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 | `x-goworker/session/security/updated` | **服务端通知** | `{version, sessionId, revision}` | — | client 在 initialize 声明匹配版本的通知能力，且已 attach 订阅该 session 时下行 |
 
 - `x-goworker/session/security/updated` 是 security 状态的**失效提示**，不是状态快照或授权凭证。payload 为 `{"version":1,"sessionId":"session-A","revision":9}`；收到后按 `sessionId` 重新读取安全状态，不要把通知当作当前状态。通知只在服务端后端声明支持、客户端在 initialize 明确协商支持且该连接已通过 `x-goworker/session/attach` 订阅对应 session 时发送；attach 的 observe/control 模式均可订阅。当前可依赖的通知触发操作仅包括成功持久化的 revision-fenced approval-mode 更新和 scoped-rule 撤销。正向命令授权目前处于关闭处理中，不作为可用能力；不得依赖其授权或通知行为。其他 security mutation 尚不保证发布。
-- 旧客户端未在 initialize 声明该能力时不会收到此通知，且 `x-goworker/capabilities.notifications` 不会列出它。客户端不要仅凭本地协议目录推断当前连接支持；必须查动态能力清单。
+- session-security API 版本独立于通用 `x-goworker` 发现协议版本，当前为 `version: 1`。服务端仅在该连接具备安全状态后端时，在 initialize 的 `agentCapabilities` 中声明 `x-goworker.session-security: {"version":1}`，并把可用请求方法加入 `x-goworker/capabilities.methods`。客户端必须同时检查 initialize capability 和动态方法清单；后端缺少 legacy preview/import 等可选能力时，对应方法不会注册或列出。所有这些请求的 `sessionId` 都是 canonical session ID，服务端以请求中的 ID 路由，并要求调用连接持有该 session 的 control lease；revision 只用于并发冲突检测，不能代替 lease。归档 session 只读，变更会被拒绝。写请求携带 `expectedRevision`，成功响应返回新 revision；revision 冲突时客户端应重新读取状态再决定是否重试。当前 ACP `session/security/set` 支持 `manual` 和 `auto`；`accept_edits` 虽是协议枚举值，目前服务端拒绝设置。
+- 旧客户端忽略未知 initialize capability 即可继续使用标准 ACP；不支持或未声明 security API 的客户端不得调用这些扩展方法。服务端缺少安全后端时不会广告 capability 或方法，调用未注册方法得到 method-not-found。通知是另一项独立的客户端 opt-in：旧客户端未在 initialize 声明通知能力时不会收到通知，且 `x-goworker/capabilities.notifications` 不会列出它。客户端不要仅凭本地协议目录推断当前连接支持；必须查动态能力清单。
+
+调用顺序示例（省略 initialize 报文；只有动态方法清单包含目标方法时才调用）：
+
+```json
+→ {"jsonrpc":"2.0","id":2,"method":"x-goworker/capabilities","params":{}}
+← {"jsonrpc":"2.0","id":2,"result":{"methods":["x-goworker/session/attach","x-goworker/session/security/get","x-goworker/session/security/set"],"notifications":["x-goworker/session/events","x-goworker/session/security/updated"]}}
+→ {"jsonrpc":"2.0","id":3,"method":"x-goworker/session/attach","params":{"sessionId":"session-A","afterSeq":0,"mode":"control"}}
+← {"jsonrpc":"2.0","id":3,"result":{"latestSeq":12,"replayIntegrity":"complete"}}
+→ {"jsonrpc":"2.0","id":4,"method":"x-goworker/session/security/get","params":{"version":1,"sessionId":"session-A"}}
+← {"jsonrpc":"2.0","id":4,"result":{"version":1,"sessionId":"session-A","approvalMode":"manual","revision":7,"persistenceAvailable":true,"rules":[]}}
+→ {"jsonrpc":"2.0","id":5,"method":"x-goworker/session/security/set","params":{"version":1,"sessionId":"session-A","expectedRevision":7,"approvalMode":"auto"}}
+← {"jsonrpc":"2.0","id":5,"result":{"version":1,"sessionId":"session-A","approvalMode":"auto","revision":8}}
+← {"jsonrpc":"2.0","method":"x-goworker/session/security/updated","params":{"version":1,"sessionId":"session-A","revision":8}}
+```
+
+设置模式成功后，当前已接纳的 Run 继续使用 admission 时捕获的安全状态；新模式从下一轮 Run 生效。遇到 stale revision 时先重新读取状态，不要用旧值盲目重试。legacy preview 只展示候选项；客户端明确选择候选 ID 后，才可用当前 revision 调用 legacy/import，导入结果仅归属请求中的 session，原全局配置不变。
+
 - **`x-goworker/commands/list`** 返回 daemon 全局 slash command 清单，不依赖 session，也不需要先调用 `session/new`。`name` 不含前导 `/`；别名展开为独立条目，描述为 `(alias of /主命令)`；`source` 为 `daemon`。其条目与会话收到的 `available_commands_update.availableCommands` 完全一致，可用于新建会话前的草稿输入框补全。
 - 客户端先检查 initialize 的 `agentCapabilities.x-goworker.version`，再读
   `x-goworker/capabilities.methods`；只有方法清单包含 `x-goworker/commands/list` 时才调用。
@@ -331,9 +355,11 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
    }}
 ← {"jsonrpc":"2.0","id":1,"result":{
      "protocolVersion":1,
-     "agentCapabilities":{"loadSession":true,"x-goworker":{"version":1}}
+     "agentCapabilities":{"loadSession":true,"x-goworker":{"version":1},"x-goworker.session-security":{"version":1}}
    }}
 ```
+
+`x-goworker.session-security` 只会在当前连接的安全状态后端可用时出现。initialize 响应后仍须调用 `x-goworker/capabilities` 并检查实际注册的方法；此 capability 不授予 session 控制权，写操作仍需该 session 的 control lease。
 
 **clientCapabilities（client 声明）**
 
@@ -387,6 +413,18 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
 |---|---|
 | `session/update`（通知） | 流式增量：`agent_message_chunk` / `agent_thought_chunk`（thinking）/ `tool_call` / `tool_call_update`（状态 pending→completed） |
 | `session/request_permission`（请求） | params 含 `sessionId` / `toolCall` / `options[{optionId,...}]`；客户端弹对话框，返回选中的 optionId；超时/取消一律按拒绝语义 |
+
+`session/request_permission` 支持 goworker 扩展反馈：在现有 `reject_once` 选项的
+selected outcome 中附带字符串 `content`，例如：
+
+```json
+{"outcome":{"outcome":"selected","optionId":"reject_once","content":"请先解释这一步的影响"}}
+```
+
+这是扩展字段，不是标准 ACP 字段。后端不执行本次工具调用，将反馈作为 tool result
+返回模型；不创建授权，也不切换会话模式。反馈必须非空且不超过 64 KiB；无效反馈、
+取消、或者把 `content` 与其他选项组合均按拒绝处理。旧客户端仍可发送原有不带
+`content` 的应答；Android UI 尚未接入反馈输入。
 
 `toolCall` 的 `toolCallId` 是本次审批 ID；`title` 和 `name` 均为工具的 function name，不拼接参数或风险原因。其他字段均可选：
 
@@ -493,9 +531,9 @@ Clients use the canonical `sessionId` for ACP prompts and x-goworker calls. For 
 
 **调用结果不确定时禁止自动重试**：能力代理在 Invoke 前找不到绑定时，可以按现有等待策略等待同一 runtime session 的兼容绑定；但一旦 `x-device/call` 已发出，返回错误/超时无法证明设备端没有执行。托管 capability proxy 会使当前失败绑定失效并将错误交回工具调用；raw relay 也只返回调用错误。两条路径都不会把同一请求重发到替换连接。客户端和宿主不得因结果不确定而自动重放副作用调用；由上层决定是否以新的用户/模型操作重试。
 
-- **工具名强制 `sys_` 前缀**（worker 添加）：与 bash/mcp 命名空间隔离。
+- **工具名强制 `sys_` 前缀**（worker 添加）：与 bash/mcp 命名空间隔离。单次探测最多接收前 256 条工具声明；无效或重名条目会被跳过。
 - **能力门控（app-service 路径）**：客户端在 initialize 的 `clientCapabilities` 中声明 `x-device` 才会探测；value 当前不解析。设备工具清单只在连接 initialize 后探测，按 runtime session 绑定；`session/new`、`session/load`、`x-goworker/session/attach` 和 `x-goworker/run/start` 在会话确定后使用该清单。探测失败时会话仍可用，只是没有已绑定能力；连接关闭时清理该连接绑定。
-- **metadata 声明**：客户端应发送 `risk_level: benign..reserved`；需要统一门控的工具还应发送 `requires_permission: true`。worker 为 gated 工具补充稳定的 `allow_always_key: sys_<name>`。
+- **metadata 声明**：客户端发送 `risk_level: benign..reserved`；relay 对非 legacy `never` 的工具启用权限门控。普通 gated 工具的内部 metadata 可包含稳定的 `allow_always_key: sys_<name>`，但这本身不是授权，也不保证客户端会看到 Allow always；强制人工工具不包含该 key，且不能提供永久授权选项。
 - **兼容旧描述符值**：`never → low`（直通）、`mode → unclassified`、`always → critical + permission_policy=always_hitl`；旧值只在 relay 边界转换，runtime 内部统一使用 benign-reserved。
 
   | mode | benign/low | medium-reserved |

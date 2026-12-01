@@ -430,6 +430,12 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	})
 
 	h.RegisterCommand(model.Command{
+		Name:        "/security",
+		Description: "Manage the current CLI session's approval mode and grants; see /security help",
+		Handler:     p.handleSecurity,
+	})
+
+	h.RegisterCommand(model.Command{
 		Name:        "/rules",
 		Description: "Show the effective declarative instructions (AGENTS.md + USER.md injection snapshot)",
 		Handler:     p.handleRules,

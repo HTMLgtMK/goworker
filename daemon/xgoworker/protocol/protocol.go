@@ -48,7 +48,8 @@ const (
 const Version = 1
 
 // SessionSecurityVersion versions the session-scoped security API independently
-// from x-goworker's general extension protocol.
+// from x-goworker's general extension protocol. ACP agents advertise it as
+// x-goworker.session-security; requests also carry this version in their payload.
 const SessionSecurityVersion = 1
 
 // SessionSecurityCapabilityKey is the ACP capability key used to negotiate this API.
@@ -268,6 +269,8 @@ type XSessionSecurityRule struct {
 	CreatedAt    time.Time                 `json:"createdAt,omitempty"`
 }
 
+// XSessionSecurityGetParams reads one session's security state. The caller must
+// hold that session's control lease; the session ID is always explicit.
 type XSessionSecurityGetParams struct {
 	Version   int    `json:"version"`
 	SessionID string `json:"sessionId"`
@@ -286,6 +289,8 @@ type XSessionSecurityGetResult struct {
 	Rules                []XSessionSecurityRule `json:"rules"`
 }
 
+// XSessionSecuritySetParams updates the session approval mode if the supplied
+// revision is current. The control lease authorizes the operation; revision does not.
 type XSessionSecuritySetParams struct {
 	Version          int                 `json:"version"`
 	SessionID        string              `json:"sessionId"`
@@ -329,6 +334,8 @@ type XSessionSecurityRulesListResult struct {
 	Rules     []XSessionSecurityRule `json:"rules"`
 }
 
+// XSessionSecurityRuleRevokeParams removes one grant from the addressed session
+// using optimistic revision fencing. The connection must hold its control lease.
 type XSessionSecurityRuleRevokeParams struct {
 	Version          int     `json:"version"`
 	SessionID        string  `json:"sessionId"`
@@ -356,6 +363,8 @@ type XSessionSecurityRuleRevokeResult struct {
 	Revision  uint64 `json:"revision"`
 }
 
+// XLegacyRulesPreviewParams reads legacy rule candidates without importing them.
+// Preview does not grant permission; the server revalidates on import.
 type XLegacyRulesPreviewParams struct {
 	Version   int    `json:"version"`
 	SessionID string `json:"sessionId"`
@@ -385,6 +394,8 @@ type XLegacyRuleCandidate struct {
 	Reason        string           `json:"reason,omitempty"`
 }
 
+// XLegacyRulesImportParams imports only the selected legacy candidates into the
+// addressed session. The caller must hold its control lease and supply current revision.
 type XLegacyRulesImportParams struct {
 	Version          int      `json:"version"`
 	SessionID        string   `json:"sessionId"`

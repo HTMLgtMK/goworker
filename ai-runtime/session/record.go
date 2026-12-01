@@ -106,15 +106,22 @@ const (
 	ApprovalModeAuto        ApprovalMode = "auto"
 )
 
+const (
+	ScopedRuleOriginManual       = "manual"
+	ScopedRuleOriginLegacyImport = "legacy_import"
+)
+
 // ScopedRule is an opaque, session-local authorization scope. The security engine
 // owns its interpretation; the session store only validates and persists its shape.
 type ScopedRule struct {
-	ID        string          `json:"id"`
-	ToolID    string          `json:"tool_id"`
-	Scope     json.RawMessage `json:"scope"`
-	Risk      string          `json:"risk"`
-	Effects   []string        `json:"effects,omitempty"`
-	CreatedAt time.Time       `json:"created_at,omitempty"`
+	ID           string          `json:"id"`
+	ToolID       string          `json:"tool_id"`
+	Scope        json.RawMessage `json:"scope"`
+	Risk         string          `json:"risk"`
+	Effects      []string        `json:"effects,omitempty"`
+	Origin       string          `json:"origin,omitempty"`
+	SourceRuleID string          `json:"source_rule_id,omitempty"`
+	CreatedAt    time.Time       `json:"created_at,omitempty"`
 }
 
 // SecurityState is the latest replayed session approval mode and active scoped rules.
@@ -132,15 +139,17 @@ type securityStateFields struct {
 }
 
 type securityRuleFields struct {
-	Version   uint16          `json:"version"`
-	Revision  uint64          `json:"revision"`
-	Action    string          `json:"action"`
-	RuleID    string          `json:"rule_id,omitempty"`
-	ToolID    string          `json:"tool_id,omitempty"`
-	Scope     json.RawMessage `json:"scope,omitempty"`
-	Risk      string          `json:"risk,omitempty"`
-	Effects   []string        `json:"effects,omitempty"`
-	CreatedAt time.Time       `json:"created_at"`
+	Version      uint16          `json:"version"`
+	Revision     uint64          `json:"revision"`
+	Action       string          `json:"action"`
+	RuleID       string          `json:"rule_id,omitempty"`
+	ToolID       string          `json:"tool_id,omitempty"`
+	Scope        json.RawMessage `json:"scope,omitempty"`
+	Risk         string          `json:"risk,omitempty"`
+	Effects      []string        `json:"effects,omitempty"`
+	Origin       string          `json:"origin,omitempty"`
+	SourceRuleID string          `json:"source_rule_id,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
 }
 
 type TitleUpdated struct {
@@ -290,6 +299,8 @@ func (r Record) MarshalJSON() ([]byte, error) {
 		Scope        json.RawMessage            `json:"scope,omitempty"`
 		Risk         string                     `json:"risk,omitempty"`
 		Effects      []string                   `json:"effects,omitempty"`
+		Origin       string                     `json:"origin,omitempty"`
+		SourceRuleID string                     `json:"source_rule_id,omitempty"`
 		CreatedAt    time.Time                  `json:"created_at"`
 	}
 
@@ -350,6 +361,8 @@ func (r Record) MarshalJSON() ([]byte, error) {
 			f.Scope = r.Rule.Scope
 			f.Risk = r.Rule.Risk
 			f.Effects = r.Rule.Effects
+			f.Origin = r.Rule.Origin
+			f.SourceRuleID = r.Rule.SourceRuleID
 		}
 	}
 	return json.Marshal(f)
@@ -522,7 +535,8 @@ func newSecurityRuleRecord(revision uint64, action string, rule ScopedRule, crea
 	return Record{Kind: kindSecurityRule, Rule: &securityRuleFields{
 		Version: 1, Revision: revision, Action: action, RuleID: rule.ID,
 		ToolID: rule.ToolID, Scope: append(json.RawMessage(nil), rule.Scope...),
-		Risk: rule.Risk, Effects: append([]string(nil), rule.Effects...), CreatedAt: created,
+		Risk: rule.Risk, Effects: append([]string(nil), rule.Effects...),
+		Origin: rule.Origin, SourceRuleID: rule.SourceRuleID, CreatedAt: created,
 	}}
 }
 

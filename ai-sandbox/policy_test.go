@@ -159,7 +159,7 @@ func TestPolicy_AllowRuleOverride(t *testing.T) {
 		return NewFromConfig(&SandboxConfig{
 			Mode: mode,
 			AllowRules: []AllowRuleConfig{
-				{Match: "git push", MaxRisk: "high", Effects: []string{"network", "file_write"}, Desc: "trusted push"},
+				{Match: "git push origin main", MaxRisk: "high", Effects: []string{"network", "file_write"}, Desc: "trusted push"},
 			},
 		})
 	}
@@ -218,22 +218,9 @@ func TestPolicy_AllowRuleOverride(t *testing.T) {
 	})
 }
 
-func TestAllowRuleForCommand_NormalizesMainTokens(t *testing.T) {
-	rule, ok := AllowRuleForCommand("env FOO=bar git push origin main", RiskHigh, []string{"network"})
-	if !ok {
-		t.Fatal("AllowRuleForCommand returned ok=false")
-	}
-	want := []string{"git", "push", "origin", "main"}
-	if len(rule.MatchTokens) != len(want) {
-		t.Fatalf("MatchTokens = %v, want %v", rule.MatchTokens, want)
-	}
-	for i := range want {
-		if rule.MatchTokens[i] != want[i] {
-			t.Errorf("MatchTokens[%d] = %q, want %q", i, rule.MatchTokens[i], want[i])
-		}
-	}
-	if rule.MaxRisk != RiskHigh || !rule.Effects.Has(EffectNetwork) {
-		t.Errorf("rule = %+v, want high with network effect", rule)
+func TestAllowRuleForCommandRejectsEnvironmentWrappers(t *testing.T) {
+	if _, ok := AllowRuleForCommand("env FOO=bar git push origin main", RiskHigh, []string{"network"}); ok {
+		t.Fatal("AllowRuleForCommand accepted an environment wrapper with out-of-scope execution context")
 	}
 }
 

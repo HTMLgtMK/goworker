@@ -30,7 +30,7 @@ func TestRecord_MarshalFlatFormat(t *testing.T) {
 		newSecurityStateRecord(1, ApprovalModeAuto, now),
 		newSecurityRuleRecord(2, "grant", ScopedRule{
 			ID: "rule-1", ToolID: "goworker_fs_write", Scope: json.RawMessage(`{"path":"workspace/**"}`),
-			Risk: "low", Effects: []string{"write"},
+			Risk: "low", Effects: []string{"write"}, Origin: ScopedRuleOriginLegacyImport, SourceRuleID: "legacy-1",
 		}, now),
 	}
 	want := []string{
@@ -42,7 +42,7 @@ func TestRecord_MarshalFlatFormat(t *testing.T) {
 		`{"kind":"workspace","path":"/tmp/wk/demo","created_at":"2024-01-01T00:00:00Z"}`,
 		`{"kind":"archived","created_at":"2024-01-01T00:00:00Z"}`,
 		`{"kind":"security_state","version":1,"revision":1,"approval_mode":"auto","created_at":"2024-01-01T00:00:00Z"}`,
-		`{"kind":"security_rule","version":1,"revision":2,"action":"grant","rule_id":"rule-1","tool_id":"goworker_fs_write","scope":{"path":"workspace/**"},"risk":"low","effects":["write"],"created_at":"2024-01-01T00:00:00Z"}`,
+		`{"kind":"security_rule","version":1,"revision":2,"action":"grant","rule_id":"rule-1","tool_id":"goworker_fs_write","scope":{"path":"workspace/**"},"risk":"low","effects":["write"],"origin":"legacy_import","source_rule_id":"legacy-1","created_at":"2024-01-01T00:00:00Z"}`,
 	}
 
 	for i, r := range recs {

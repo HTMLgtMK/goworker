@@ -1,7 +1,9 @@
 package service
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,8 +32,8 @@ func TestPreviewLegacyRulesIsStableReadOnlyAndFailClosed(t *testing.T) {
 		t.Fatalf("preview returned %d candidates, want 4", len(got))
 	}
 	for i, candidate := range got {
-		if candidate.ID == "" || candidate.Importable {
-			t.Fatalf("candidate %d = %+v, want stable ID and import disabled", i, candidate)
+		if candidate.ID == "" {
+			t.Fatalf("candidate %d = %+v, want stable ID", i, candidate)
 		}
 	}
 
@@ -41,12 +43,23 @@ func TestPreviewLegacyRulesIsStableReadOnlyAndFailClosed(t *testing.T) {
 		!reflect.DeepEqual(command.Effects, []string{"file_read", "network"}) {
 		t.Fatalf("command candidate lost legacy scope/risk/effects: %+v", command)
 	}
-	if command.ToolID != "" || command.Reason == "" {
-		t.Fatalf("command rule claimed an unproven tool binding: %+v", command)
+	if command.ToolID != "bash" || !command.Importable || !strings.Contains(command.Reason, "exact") {
+		t.Fatalf("command candidate did not describe its narrowed exact scope: %+v", command)
+	}
+	var exactScope struct {
+		Kind   string   `json:"kind"`
+		Tokens []string `json:"tokens"`
+	}
+	if err := json.Unmarshal(command.Scope, &exactScope); err != nil || exactScope.Kind != "command_tokens" ||
+		!reflect.DeepEqual(exactScope.Tokens, command.CommandPrefix) {
+		t.Fatalf("command candidate scope = %s, want exact token scope: %v", command.Scope, err)
 	}
 
-	if got[1].Reason != "complex shell command scope cannot be imported" {
-		t.Fatalf("shell command preview reason = %q", got[1].Reason)
+	if got[1].Importable || got[1].Reason != "complex shell command scope cannot be imported" {
+		t.Fatalf("shell command candidate = %+v, want non-importable", got[1])
+	}
+	if got[2].Importable || got[2].Reason == "" {
+		t.Fatalf("invalid command candidate = %+v, want fail-closed reason", got[2])
 	}
 
 	tool := got[3]
@@ -158,6 +171,106 @@ type previewSecurityStore struct {
 
 func (previewSecurityStore) SecurityState() session.SecurityState {
 	return session.SecurityState{ApprovalMode: session.ApprovalModeManual}
+}
+
+func TestImportLegacyRulesPersistsOnlySelectedRuleAndDeduplicates(t *testing.T) {
+	cfg := &runtimeconfig.Config{Sandbox: sandbox.SandboxConfig{AllowRules: []sandbox.AllowRuleConfig{
+		{Match: "git status", MaxRisk: "medium", Effects: []string{"file_read", "network"}},
+		{Match: "git log", MaxRisk: "low", Effects: []string{"file_read"}},
+		{Match: "sh -c 'rm -rf /'", MaxRisk: "high", Effects: []string{"destructive"}},
+		{Match: "git diff", MaxRisk: "bogus", Effects: []string{"file_read"}},
+		{Match: "git show", MaxRisk: "low", Effects: []string{"unknown"}},
+	}}}
+	storeDir := t.TempDir()
+	store, err := session.Open(storeDir)
+	if err != nil {
+		t.Fatalf("open session store: %v", err)
+	}
+	manager := runtimeagent.NewSessionManager()
+	const sessionID = "legacy-import-session"
+	rt := runtimeagent.NewSessionRuntime(sessionID, runtimeagent.NewSession(runtimeagent.SessionDeps{SecurityStore: store}))
+	if err := manager.Register(rt); err != nil {
+		t.Fatalf("register runtime: %v", err)
+	}
+	p := &AgentPlugin{cfg: cfg, manager: manager}
+	p.control = agentcontrol.NewService(manager, p, p)
+	const clientID = "legacy-import-client"
+	if p.control.AcquireControl(sessionID, clientID) {
+		t.Fatal("initial control acquisition unexpectedly took over a lease")
+	}
+
+	candidates, err := p.PreviewLegacyRules(sessionID, clientID)
+	if err != nil {
+		t.Fatalf("PreviewLegacyRules: %v", err)
+	}
+	if len(candidates) != 5 || !candidates[0].Importable || candidates[2].Importable || candidates[3].Importable || candidates[4].Importable {
+		t.Fatalf("preview candidates = %+v, want importable rules and rejected shell/risk/effects rules", candidates)
+	}
+
+	state, results, err := p.ImportLegacyRules(sessionID, clientID, 0, []string{candidates[0].ID})
+	if err != nil {
+		t.Fatalf("ImportLegacyRules: %v", err)
+	}
+	if state.Revision != 1 || len(state.Rules) != 1 || len(results) != 1 {
+		t.Fatalf("import result state=%+v results=%+v, want one persisted rule", state, results)
+	}
+	imported := state.Rules[0]
+	if imported.Origin != session.ScopedRuleOriginLegacyImport || imported.SourceRuleID != candidates[0].ID ||
+		imported.ToolID != "bash" || results[0].SourceRuleID != candidates[0].ID || results[0].RuleID != imported.ID {
+		t.Fatalf("persisted import metadata = %+v result=%+v", imported, results[0])
+	}
+	var scope struct {
+		Kind   string   `json:"kind"`
+		Tokens []string `json:"tokens"`
+	}
+	if err := json.Unmarshal(imported.Scope, &scope); err != nil || scope.Kind != "command_tokens" ||
+		!reflect.DeepEqual(scope.Tokens, []string{"git", "status"}) {
+		t.Fatalf("persisted scope = %s, want exact command tokens: %v", imported.Scope, err)
+	}
+
+	retried, duplicateResults, err := p.ImportLegacyRules(sessionID, clientID, state.Revision, []string{candidates[0].ID})
+	if err != nil {
+		t.Fatalf("repeated ImportLegacyRules: %v", err)
+	}
+	if retried.Revision != state.Revision || len(retried.Rules) != 1 || len(duplicateResults) != 1 || !duplicateResults[0].Deduplicated {
+		t.Fatalf("duplicate import changed state: state=%+v results=%+v", retried, duplicateResults)
+	}
+	for _, ruleID := range []string{candidates[2].ID, candidates[3].ID, candidates[4].ID, "missing-rule"} {
+		if _, _, err := p.ImportLegacyRules(sessionID, clientID, retried.Revision, []string{ruleID}); err == nil {
+			t.Errorf("import of rejected legacy rule %q succeeded", ruleID)
+		}
+		unchanged, err := rt.SecurityState()
+		if err != nil || unchanged.Revision != retried.Revision || len(unchanged.Rules) != 1 {
+			t.Fatalf("rejected import %q changed persisted state: state=%+v err=%v", ruleID, unchanged, err)
+		}
+	}
+	if _, _, err := p.ImportLegacyRules(sessionID, clientID, retried.Revision, []string{candidates[1].ID, candidates[2].ID}); err == nil {
+		t.Fatal("batch containing a non-importable rule succeeded")
+	}
+	unchanged, err := rt.SecurityState()
+	if err != nil || unchanged.Revision != retried.Revision || len(unchanged.Rules) != 1 {
+		t.Fatalf("rejected batch partially changed persisted state: state=%+v err=%v", unchanged, err)
+	}
+	if _, _, err := p.ImportLegacyRules(sessionID, clientID, 0, []string{candidates[1].ID}); err == nil {
+		t.Fatal("stale revision import succeeded")
+	}
+	revoked, err := rt.RevokeScopedRuleAtRevision(imported.ID, retried.Revision)
+	if err != nil || revoked.Revision != retried.Revision+1 || len(revoked.Rules) != 0 {
+		t.Fatalf("revoke imported rule = %+v err=%v", revoked, err)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("close session store: %v", err)
+	}
+	reopened, err := session.Open(storeDir)
+	if err != nil {
+		t.Fatalf("reopen session store: %v", err)
+	}
+	defer reopened.Close()
+	recovered := reopened.SecurityState()
+	if recovered.Revision != 2 || len(recovered.Rules) != 0 {
+		t.Fatalf("recovered state after revoking imported rule = %+v", recovered)
+	}
 }
 
 func TestPreviewLegacyRulesNilConfig(t *testing.T) {

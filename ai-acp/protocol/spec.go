@@ -305,8 +305,9 @@ type PermissionResponse struct {
 
 // PermissionOutcome 是用户的裁决：selected（选了某个 option）或 cancelled。
 type PermissionOutcome struct {
-	Outcome  string `json:"outcome"`            // selected / cancelled
-	OptionID string `json:"optionId,omitempty"` // 仅 selected 时有意义
+	Outcome  string  `json:"outcome"`            // selected / cancelled
+	OptionID string  `json:"optionId,omitempty"` // 仅 selected 时有意义
+	Content  *string `json:"content,omitempty"`  // goworker extension: feedback on reject_once
 }
 
 // SelectedPermissionOutcome 构造"用户选了某个 option"的应答。

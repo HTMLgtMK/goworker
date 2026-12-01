@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"reflect"
 	"strings"
@@ -110,6 +111,115 @@ func TestSessionSecurityInvalidationUsesAttachedSessionSubscription(t *testing.T
 		}
 	case <-time.After(time.Second):
 		t.Fatal("security invalidation was not forwarded")
+	}
+}
+
+func TestSessionSecurityInvalidationReachesEveryAttachedClient(t *testing.T) {
+	const sessionID = "session-shared"
+	hub, err := runtimeagent.NewEventHub(sessionID, nil)
+	if err != nil {
+		t.Fatalf("NewEventHub: %v", err)
+	}
+	defer hub.Close()
+	runs := newFakeRunControl()
+	runs.attachHub = hub
+
+	clients := make([]chan struct {
+		method string
+		params any
+	}, 2)
+	handlers := make([]*FrontendHandler, 2)
+	for i := range handlers {
+		clients[i] = make(chan struct {
+			method string
+			params any
+		}, 1)
+		handler := &FrontendHandler{
+			connectionID:          fmt.Sprintf("conn-%d", i),
+			runs:                  runs,
+			events:                securityNotificationSink{notifications: clients[i]},
+			securityNotifications: true,
+		}
+		handler.InitializeReady(context.Background(), &capsReporter{caps: decodeCaps(t, `{"x-goworker.session-security-notifications":{"version":1}}`)})
+		handlers[i] = handler
+		if _, err := handler.xgwSessionAttach(context.Background(), mustJSON(t, XSessionAttachParams{
+			SessionID: sessionID,
+			Mode:      XAttachModeObserve,
+		})); err != nil {
+			t.Fatalf("client %d attach: %v", i, err)
+		}
+	}
+	defer func() {
+		for _, handler := range handlers {
+			handler.Close()
+		}
+	}()
+
+	payload, err := json.Marshal(sessionSecurityUpdatedTestPayload{SessionID: sessionID, Revision: 12})
+	if err != nil {
+		t.Fatalf("marshal update: %v", err)
+	}
+	if err := hub.Publish(runtimeagent.IngressEvent{Type: agentSessionSecurityUpdatedEvent, Payload: payload}); err != nil {
+		t.Fatalf("publish security update: %v", err)
+	}
+	for i, notifications := range clients {
+		select {
+		case got := <-notifications:
+			if got.method != xgwprotocol.NotificationSessionSecurityUpdated {
+				t.Fatalf("client %d notification method = %q", i, got.method)
+			}
+			notice, ok := got.params.(xgwprotocol.XSessionSecurityUpdatedNotification)
+			if !ok || notice.SessionID != sessionID || notice.Revision != 12 {
+				t.Fatalf("client %d notification = %#v", i, got.params)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("client %d did not receive security update", i)
+		}
+	}
+}
+
+type sessionSecurityUpdatedTestPayload struct {
+	SessionID string `json:"sessionId"`
+	Revision  uint64 `json:"revision"`
+}
+
+func TestSessionSecurityHandlersRejectUnauthorizedSessionAndClient(t *testing.T) {
+	source := &protocolSecuritySource{
+		clientID:  "authorized-client",
+		sessionID: "session-a",
+		state: session.SecurityState{
+			ApprovalMode: session.ApprovalModeManual,
+			Revision:     7,
+			Rules:        []session.ScopedRule{{ID: "rule-a", ToolID: "bash", Scope: json.RawMessage(`{"command":"git status"}`)}},
+		},
+	}
+	h := &FrontendHandler{connectionID: "unauthorized-client", security: source}
+	expected := uint64(7)
+	requests := []struct {
+		name   string
+		method func() (any, error)
+	}{
+		{name: "get", method: func() (any, error) {
+			return h.xgwSessionSecurityGet(context.Background(), mustJSON(t, XSessionSecurityGetParams{Version: 1, SessionID: "session-a"}))
+		}},
+		{name: "set", method: func() (any, error) {
+			return h.xgwSessionSecuritySet(context.Background(), mustJSON(t, XSessionSecuritySetParams{
+				Version: 1, SessionID: "session-a", ExpectedRevision: &expected, ApprovalMode: xgwprotocol.SessionApprovalModeAuto,
+			}))
+		}},
+	}
+	for _, request := range requests {
+		t.Run(request.name, func(t *testing.T) {
+			if _, err := request.method(); err == nil || !strings.Contains(err.Error(), "control lease denied") {
+				t.Fatalf("unauthorized request error = %v", err)
+			}
+		})
+	}
+	if source.state.Revision != expected || source.state.ApprovalMode != session.ApprovalModeManual || len(source.state.Rules) != 1 {
+		t.Fatalf("unauthorized requests changed security state: %+v", source.state)
+	}
+	if source.calls != len(requests) {
+		t.Fatalf("authorized source calls = %d, want one fenced denial per request", source.calls)
 	}
 }
 

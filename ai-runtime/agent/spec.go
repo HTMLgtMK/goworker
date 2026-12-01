@@ -105,6 +105,7 @@ type SecurityStateStore interface {
 // SecurityStateRevisionStore provides atomic compare-and-write security mutations.
 type SecurityStateRevisionStore interface {
 	SetApprovalModeAtRevision(expectedRevision uint64, mode session.ApprovalMode) error
+	AddScopedRuleAtRevision(rule session.ScopedRule, expectedRevision uint64) (bool, error)
 	RevokeScopedRuleAtRevision(id string, expectedRevision uint64) error
 }
 

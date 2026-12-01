@@ -28,6 +28,7 @@ const (
 	XMethodSessionSecurityRulesList  = xgwprotocol.MethodSessionSecurityRulesList
 	XMethodSessionSecurityRuleRevoke = xgwprotocol.MethodSessionSecurityRuleRevoke
 	XMethodLegacyRulesPreview        = xgwprotocol.MethodLegacyRulesPreview
+	XMethodLegacyRulesImport         = xgwprotocol.MethodLegacyRulesImport
 
 	XProviderMethodList   = xgwprotocol.ProviderMethodList
 	XProviderMethodDetail = xgwprotocol.ProviderMethodDetail

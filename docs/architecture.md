@@ -70,6 +70,26 @@ daemon ──→ ai-runtime ──→ ai-core ──→ (zero goworker deps)
 
 ---
 
+## Session security control
+
+Session approval mode is separate from the legacy `sandbox.mode`. The shared
+control plane currently permits `manual` and `auto` changes; `accept_edits` is
+rejected even though the policy engine defines it. Manual uses the legacy
+permission path, including the legacy `off` bypass. Auto's new review path is
+currently limited to host-bound `bash`; unsupported tools and force-human calls
+are denied rather than falling back to human approval. This policy is not OS or
+process isolation: the tool host must enforce filesystem, network and device
+boundaries.
+
+CLI `/security` and capability-gated ACP methods share session control leases,
+revision checks and persisted session rules. Legacy global grants are previewed
+and explicitly selected for import into a specific session, never silently
+migrated. An independent reviewer must be configured for Auto calls requiring
+review; a remote provider receives command data and may incur cost. Failure or
+absence of that reviewer fails closed. See the [security quickstart](../specs/009-session-security-engine/quickstart.md)
+and [ACP protocol](../daemon/mobile/PROTOCOL.md) for actual availability and
+verification steps.
+
 ## 生命周期架构
 
 所有前端的生命周期由 main 统一管理，前端只负责 I/O 和交互逻辑。

@@ -10,8 +10,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -26,8 +24,10 @@ import (
 
 // ACPWorkerDeps 是 worker 模式的最小装配输入。
 type ACPWorkerDeps struct {
-	Config   *runtimeconfig.Config
-	AuditDir string // sandbox 审计目录（可空）
+	Config                  *runtimeconfig.Config
+	AuditDir                string // sandbox 审计目录（可空）
+	// Nil disables persistent Allow always for worker sessions.
+	SecurityStoreForSession func(sessionID string) runtimeagent.SecurityStateStore
 }
 
 // acpWorker 实现 dispatch.TaskHandler：一个 ACP session 对应一个 Session 会话。
@@ -35,7 +35,7 @@ type acpWorker struct {
 	deps ACPWorkerDeps
 
 	mu          sync.Mutex
-	runMu       sync.Mutex // serializes Session.Run with runtime allow-rule updates
+	runMu       sync.Mutex // serializes Session.Run calls
 	sessions    map[string]*runtimeagent.Session
 	caller      DeviceCaller           // client-ward 调用通道（dispatch.Server），nil = 未知
 	deviceTools []DeviceToolDescriptor // 探测到的客户端设备工具（连接级，一次探测全会话复用）
@@ -70,6 +70,11 @@ func (w *acpWorker) SetSession(sessionID, cwd string) {
 // It is not checked against AllowedWorkDir: dispatch worktrees may be outside that
 // prefix, and the caller is within the worker's trust boundary.
 func (w *acpWorker) setSession(sessionID, cwd string) {
+	var securityStore runtimeagent.SecurityStateStore
+	if w.deps.SecurityStoreForSession != nil {
+		securityStore = w.deps.SecurityStoreForSession(sessionID)
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -91,72 +96,15 @@ func (w *acpWorker) setSession(sessionID, cwd string) {
 	}
 
 	w.sessions[sessionID] = runtimeagent.NewSession(runtimeagent.SessionDeps{
-		Config:               w.deps.Config,
-		AuditDir:             w.deps.AuditDir,
-		CWD:                  cwd,
-		Memory:               nil,
-		CollectTools:         collectTools,
-		NewProvider:          ProviderFactory(acpHTTPClient()),
-		Store:                nil, // worker 会话由调用方管理生命周期，本地不持久化
-		PersistAllowRule:     w.persistAllowRule,
-		PersistToolAllowRule: w.persistToolAllowRule,
+		Config:        w.deps.Config,
+		AuditDir:      w.deps.AuditDir,
+		CWD:           cwd,
+		Memory:        nil,
+		CollectTools:  collectTools,
+		NewProvider:   ProviderFactory(acpHTTPClient()),
+		Store:         nil, // worker 会话由调用方管理生命周期，本地不持久化
+		SecurityStore: securityStore,
 	})
-}
-
-func (w *acpWorker) persistAllowRule(rule sandbox.AllowRule) error {
-	if w.deps.Config == nil {
-		return fmt.Errorf("acp worker: runtime config is nil")
-	}
-	if len(rule.MatchTokens) == 0 {
-		return fmt.Errorf("acp worker: allow rule has empty match")
-	}
-
-	candidate := sandbox.AllowRuleConfig{
-		Match:   strings.Join(rule.MatchTokens, " "),
-		MaxRisk: rule.MaxRisk.String(),
-		Effects: rule.Effects.Names(),
-		Desc:    rule.Desc,
-	}
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, existing := range w.deps.Config.Sandbox.AllowRules {
-		if existing.Match == candidate.Match &&
-			existing.MaxRisk == candidate.MaxRisk &&
-			existing.Desc == candidate.Desc &&
-			slices.Equal(existing.Effects, candidate.Effects) {
-			return nil
-		}
-	}
-	w.deps.Config.Sandbox.AllowRules = append(
-		w.deps.Config.Sandbox.AllowRules,
-		candidate,
-	)
-	return nil
-}
-
-func (w *acpWorker) persistToolAllowRule(rule sandbox.ToolAllowRule) error {
-	if w.deps.Config == nil {
-		return fmt.Errorf("acp worker: runtime config is nil")
-	}
-	if strings.TrimSpace(rule.Key) == "" {
-		return fmt.Errorf("acp worker: tool allow rule has empty key")
-	}
-
-	candidate := sandbox.ToolAllowRuleConfig{
-		Key:     rule.Key,
-		MaxRisk: rule.MaxRisk.String(),
-		Desc:    rule.Desc,
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, existing := range w.deps.Config.Sandbox.ToolAllowRules {
-		if existing.Key == candidate.Key && existing.MaxRisk == candidate.MaxRisk && existing.Desc == candidate.Desc {
-			return nil
-		}
-	}
-	w.deps.Config.Sandbox.ToolAllowRules = append(w.deps.Config.Sandbox.ToolAllowRules, candidate)
-	return nil
 }
 
 // Run 执行一回合：session/prompt 文本进 Session.Run，token 流映射为 session/update。

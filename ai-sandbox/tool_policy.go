@@ -12,6 +12,7 @@ const (
 // 其中的 allow_always_key 只能作为声明值；持久授权能力必须由宿主单独绑定。
 type ToolPolicyMetadata struct {
 	RiskLevel          RiskLevel
+	RiskLevelValid     bool
 	RequiresPermission bool
 	AllowAlwaysKey     string
 	ForceHITL          bool
@@ -27,7 +28,7 @@ func NormalizeToolMetadata(metadata map[string]string) ToolPolicyMetadata {
 	}
 
 	risk, exists := metadata[ToolMetadataRiskLevel]
-	parsed, err := ParseRiskLevel(risk)
+	parsed, err := ParseRiskLevel(strings.TrimSpace(risk))
 	if err != nil {
 		if exists {
 			result.ParseReason = "invalid risk_level"
@@ -36,6 +37,7 @@ func NormalizeToolMetadata(metadata map[string]string) ToolPolicyMetadata {
 		}
 	} else {
 		result.RiskLevel = parsed
+		result.RiskLevelValid = true
 	}
 	if result.ParseReason == "" && !exists {
 		result.ParseReason = "missing risk_level"

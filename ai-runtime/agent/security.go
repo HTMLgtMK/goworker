@@ -96,6 +96,25 @@ func (s *Session) AddScopedRule(rule session.ScopedRule) error {
 	}
 }
 
+func (s *Session) AddScopedRuleAtRevision(expectedRevision uint64, rule session.ScopedRule) (bool, error) {
+	if s.deps.SecurityStore == nil {
+		return false, ErrSecurityPersistenceUnavailable
+	}
+	store, ok := s.deps.SecurityStore.(SecurityStateRevisionStore)
+	if !ok {
+		return false, ErrSecurityPersistenceUnavailable
+	}
+
+	s.securityMu.Lock()
+	defer s.securityMu.Unlock()
+	added, err := store.AddScopedRuleAtRevision(rule, expectedRevision)
+	if err != nil {
+		return false, fmt.Errorf("agent: persist scoped rule %q: %w", rule.ID, err)
+	}
+	s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
+	return added, nil
+}
+
 // RevokeScopedRule persists removal of a session-only grant.
 func (s *Session) RevokeScopedRule(id string) error {
 	if s.deps.SecurityStore == nil {

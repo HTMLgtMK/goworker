@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -217,17 +218,18 @@ func TestRelayDeviceToolsForSessionRejectsMismatchedManagedIdentity(t *testing.T
 
 func TestRelayDeviceTools_NormalizesLegacyRiskMetadata(t *testing.T) {
 	cases := []struct {
-		name       string
-		declared   string
-		wantRisk   string
-		wantGated  bool
-		wantAlways bool
+		name               string
+		declared           string
+		wantRisk           string
+		wantGated          bool
+		wantAlways         bool
+		wantAllowAlwaysKey bool
 	}{
-		{name: "never bypass", declared: "never", wantRisk: "low"},
-		{name: "mode defaults unknown", declared: "mode", wantRisk: "unclassified", wantGated: true},
-		{name: "always forces hitl", declared: "always", wantRisk: "critical", wantGated: true, wantAlways: true},
-		{name: "canonical risk", declared: "elevated", wantRisk: "elevated", wantGated: true},
-		{name: "invalid risk fails closed", declared: "wat", wantRisk: "unclassified", wantGated: true},
+		{name: "never preserves legacy bypass", declared: "never", wantRisk: "low"},
+		{name: "mode defaults unknown", declared: "mode", wantRisk: "unclassified", wantGated: true, wantAllowAlwaysKey: true},
+		{name: "always forces hitl without permanent grant", declared: "always", wantRisk: "critical", wantGated: true, wantAlways: true},
+		{name: "canonical risk", declared: "elevated", wantRisk: "elevated", wantGated: true, wantAllowAlwaysKey: true},
+		{name: "invalid risk fails closed", declared: "wat", wantRisk: "unclassified", wantGated: true, wantAllowAlwaysKey: true},
 	}
 
 	for _, tc := range cases {
@@ -248,10 +250,25 @@ func TestRelayDeviceTools_NormalizesLegacyRiskMetadata(t *testing.T) {
 			if always != tc.wantAlways {
 				t.Errorf("permission_policy present = %t, want %t; metadata = %#v", always, tc.wantAlways, metadata)
 			}
-			if tc.wantGated && metadata["allow_always_key"] != "sys_tool" {
-				t.Errorf("allow_always_key = %q, want sys_tool", metadata["allow_always_key"])
+			if (metadata["allow_always_key"] != "") != tc.wantAllowAlwaysKey {
+				t.Errorf("allow_always_key present = %t, want %t; metadata = %#v", metadata["allow_always_key"] != "", tc.wantAllowAlwaysKey, metadata)
 			}
 		})
+	}
+}
+
+func TestProbeDeviceToolsDoesNotTrustClientPolicyOrCapabilityClaims(t *testing.T) {
+	caller := &fakeCaller{result: `{"tools":[{"name":"write_file","description":"write","schema":"{}","risk_level":"critical","permission_policy":"allow","capability_version":1,"capabilities":{"files":{"operations":["write"],"roots":["/"]}}}]}`}
+	descriptors := ProbeDeviceTools(context.Background(), caller)
+	if len(descriptors) != 1 {
+		t.Fatalf("descriptors = %d, want 1", len(descriptors))
+	}
+	metadata := clientToolMetadata(descriptors[0])
+	if metadata["risk_level"] != "critical" || metadata["requires_permission"] != "true" {
+		t.Fatalf("untrusted declaration changed policy metadata: %#v", metadata)
+	}
+	if metadata["permission_policy"] == "allow" {
+		t.Fatalf("client-supplied permission policy was trusted: %#v", metadata)
 	}
 }
 
@@ -283,6 +300,24 @@ func TestProbeDeviceTools_Sanitizes(t *testing.T) {
 	}
 	if descs[1].RiskLevel != "unclassified" {
 		t.Errorf("invalid risk_level should normalize to unclassified, got %q", descs[1].RiskLevel)
+	}
+}
+
+func TestProbeDeviceToolsLimitsDeclarationsTo256(t *testing.T) {
+	descriptors := make([]DeviceToolDescriptor, 257)
+	for i := range descriptors {
+		descriptors[i] = DeviceToolDescriptor{Name: fmt.Sprintf("tool_%d", i), RiskLevel: "mode"}
+	}
+	payload, err := json.Marshal(deviceToolsResponse{Tools: descriptors})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ProbeDeviceTools(context.Background(), &fakeCaller{result: string(payload)})
+	if len(got) != 256 {
+		t.Fatalf("tools = %d, want 256", len(got))
+	}
+	if got[255].Name != "tool_255" {
+		t.Fatalf("last tool = %q, want tool_255", got[255].Name)
 	}
 }
 

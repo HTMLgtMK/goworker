@@ -104,9 +104,11 @@ The new Auto bash path uses the session engine and does not inherit this legacy
 off bypass. Old `sandbox.allow_rules` and `sandbox.tool_allow_rules` are not
 automatically applied to sessions. The daemon's capability-gated ACP control
 currently accepts `manual` and `auto` mode changes, exposes session state and rule
-listing/revocation, plus read-only legacy-rule preview; `accept_edits` is rejected and
-importing legacy rules is not implemented. Complete CLI and Android mode/rule-
-management flows are not yet supported. This policy layer is not an OS sandbox:
+listing/revocation, plus legacy-rule preview and explicit selection for import into
+the current session. CLI users can run `/security help` after creating a session;
+control lease acquisition is explicit and changes require a current revision.
+`accept_edits` is rejected and Android mode/rule-management flows are not yet
+complete. This policy layer is not an OS sandbox:
 tools/hosts must enforce real filesystem, network, and device boundaries.
 
 Multiple LLM providers are supported per config (`llm.providers.<name>.type`: `openai` or `anthropic`, with `auth_type`/`max_tokens`/thinking options for Anthropic); `/model` edits the default one.

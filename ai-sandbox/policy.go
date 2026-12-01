@@ -126,9 +126,9 @@ func floorByEffects(e Effects) RiskLevel {
 	return RiskBenign
 }
 
-// matchAllowRule 按命令 token 前缀 + 风险上限 + effects 子集匹配用户预批准规则。
+// matchAllowRule matches exact command tokens within the declared risk/effects bounds.
 func (p *Policy) matchAllowRule(req CommandRequest, ra RiskAssessment, effLv RiskLevel) *AllowRule {
-	if len(p.allowRules) == 0 {
+	if len(p.allowRules) == 0 || !isCommandGrantBounded(req.Command) {
 		return nil
 	}
 	toks := mainTokens(req.Command)
@@ -172,8 +172,11 @@ func mainTokens(cmd string) []string {
 	return append([]string{base}, args...)
 }
 
-// AllowRuleForCommand builds a rule from the normalized command prefix.
+// AllowRuleForCommand builds an exact-scope rule from a bounded simple command.
 func AllowRuleForCommand(command string, maxRisk RiskLevel, effects []string) (AllowRule, bool) {
+	if !isCommandGrantBounded(command) {
+		return AllowRule{}, false
+	}
 	tokens := mainTokens(command)
 	if len(tokens) == 0 {
 		return AllowRule{}, false
@@ -186,7 +189,7 @@ func AllowRuleForCommand(command string, maxRisk RiskLevel, effects []string) (A
 }
 
 func tokensMatch(cmdTokens, matchTokens []string) bool {
-	if len(matchTokens) > len(cmdTokens) {
+	if len(matchTokens) != len(cmdTokens) {
 		return false
 	}
 	for i, m := range matchTokens {

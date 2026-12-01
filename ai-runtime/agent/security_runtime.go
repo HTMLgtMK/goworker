@@ -53,6 +53,22 @@ func (r *SessionRuntime) SetApprovalModeAtRevision(expectedRevision uint64, mode
 	return sess.SecurityState(), nil
 }
 
+// AddScopedRuleAtRevision applies a grant only against the current persisted revision.
+func (r *SessionRuntime) AddScopedRuleAtRevision(rule session.ScopedRule, expectedRevision uint64) (session.SecurityState, bool, error) {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+
+	sess, err := r.securitySession()
+	if err != nil {
+		return session.SecurityState{}, false, err
+	}
+	added, err := sess.AddScopedRuleAtRevision(expectedRevision, rule)
+	if err != nil {
+		return session.SecurityState{}, false, err
+	}
+	return sess.SecurityState(), added, nil
+}
+
 // RevokeScopedRuleAtRevision applies a revoke only against the current persisted revision.
 func (r *SessionRuntime) RevokeScopedRuleAtRevision(id string, expectedRevision uint64) (session.SecurityState, error) {
 	r.admissionMu.Lock()

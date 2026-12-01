@@ -601,6 +601,49 @@ func TestManualBashKeepsHardRestrictionsAndForceHuman(t *testing.T) {
 	})
 }
 
+func TestAcceptEditsPreservesPermissionGatedExternalToolApproval(t *testing.T) {
+	mw, bash := newSessionPolicyMiddlewareWithProvider(
+		t,
+		sandbox.ModeOff,
+		sandbox.ApprovalModeAcceptEdits,
+		decisionTypeProvider{decision: hitl.DecisionApprove},
+	)
+	var executions int
+	tool := core.Tool{
+		Name: "legacy_external",
+		Metadata: map[string]string{
+			sandbox.ToolMetadataRiskLevel:          "critical",
+			sandbox.ToolMetadataRequiresPermission: "true",
+		},
+		Execute: func(context.Context, map[string]any) (string, error) {
+			executions++
+			return "approved", nil
+		},
+	}
+	provider := &toolCallProvider{calls: []core.ToolCall{{
+		ID: "accept-edits-external-call", Type: "function",
+		Function: core.ToolCallFunction{Name: tool.Name, Arguments: `{}`},
+	}}}
+
+	tokens := runCoreAgent(t, provider, []core.Tool{bash, tool}, mw)
+
+	if executions != 1 {
+		t.Fatalf("external tool executions = %d, want 1 after approval", executions)
+	}
+	var interruptSeen, resultSeen bool
+	for _, token := range tokens {
+		if token.Type == core.TokenTypeEvent && token.Event != nil && token.Event.Type == hitl.EventInterrupt {
+			interruptSeen = true
+		}
+		if token.Type == core.TokenTypeToolResult && token.ToolCallID == "accept-edits-external-call" {
+			resultSeen = true
+		}
+	}
+	if !interruptSeen || !resultSeen {
+		t.Fatalf("external approval interaction: interrupt=%t correlated_result=%t", interruptSeen, resultSeen)
+	}
+}
+
 func TestManualModeOffRequiresHumanApprovalForPermissionGatedExternalTools(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -758,6 +801,7 @@ func TestSessionPolicyAuditsEngineDecisions(t *testing.T) {
 			legacyMode:       sandbox.ModeNormal,
 			command:          "python -c 'print(1)'",
 			reviewer:         &fakeAutoReviewer{verdict: reviewer.VerdictAllow},
+			wantUser:         "allow",
 			wantEngine:       "review",
 			wantOutcome:      "executed",
 			wantReviewerCall: 1,
@@ -936,6 +980,33 @@ func TestAcceptEditsForceHumanRequiresHumanWithoutAllowAlways(t *testing.T) {
 	}
 	if request.AllowAlways {
 		t.Fatal("force-human interrupt exposed Allow always")
+	}
+}
+
+func TestAcceptEditsPreservesExternalForceHuman(t *testing.T) {
+	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: string(sandbox.ModeNormal)})
+	policy, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeAcceptEdits, cfg, nil)
+	if err != nil {
+		t.Fatalf("NewPolicySnapshot: %v", err)
+	}
+	decisions := make(chan hitl.Decision, 1)
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionPolicy(
+		policy,
+		func(context.Context) (string, string, bool) { return "session-1", "run-1", true },
+		nil,
+		nil,
+	))
+	tool := core.Tool{Name: "sys_write", Metadata: map[string]string{
+		"risk_level": "critical", "requires_permission": "true", "permission_policy": "always_hitl",
+	}}
+	ev, emitter := newToolEvent(tool.Name, map[string]any{"path": "file.txt"})
+	ev.ToolDef = &tool
+	pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionReject})
+	mw.OnBeforeTool(ev)
+
+	request, ok := interruptFor(t, emitter.tokens, tool.Name)
+	if !ok || !request.ForceHITL || request.AllowAlways {
+		t.Fatalf("force-human interrupt = %#v, found=%t", request, ok)
 	}
 }
 
