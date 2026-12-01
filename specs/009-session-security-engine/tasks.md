@@ -2,7 +2,7 @@
 
 **输入**：已批准方案 [`ai-sandbox-structured-finch.md`](/Users/tinguo/.claude/plans/ai-sandbox-structured-finch.md)；现有基线 `specs/001-command-decision-engine/plan.md`、`specs/005-unified-tool-risk-policy/plan.md`。
 
-**状态**：此任务清单由已批准方案拆解；`spec.md`、设计契约及批准的修宪记录已创建并审阅，T001–T005 完成。以下 US 编号是按交付切片整理，与规格的用户故事对应关系见下文。编号 009 仅为本清单目录名，不改变当前分支。
+**状态**：此任务清单由已批准方案拆解；已完成的独立任务按已提交代码和测试核对勾选。实际测试文件可因实现拆分不同于最初规划路径。审计记录 API 已完成，但决策链审计接线仍待完成；仅部分完成的端到端能力保持未勾选。以下 US 编号是按交付切片整理，与规格的用户故事对应关系见下文。编号 009 仅为本清单目录名，不改变当前分支。
 
 **范围**：Go 主仓库与独立 Android 仓库 `/Users/tinguo/AndroidStudioProjects/goworkerclient`；不包含 OS 级沙箱实现。任务默认在主仓库执行，Android 路径显式标识。`[P]` 仅表示前置条件完成后可与同一批不同文件的任务并行；涉及同一文件的任务须串行或先协调接口。所有有行为的任务先写测试并确认 RED，再实现 GREEN。
 
@@ -22,13 +22,13 @@
 
 **验收**：独立 module 可表达统一请求与安全策略，不依赖 runtime/daemon；legacy API 行为和新硬拒绝优先级均可测试。
 
-- [ ] T006 [P] 在 `ai-sandbox/engine_contract_test.go` 先写统一请求校验、不可变策略快照、硬拒绝优先与无效审批模式失败的 RED 测试。
-- [ ] T007 [P] 在 `ai-sandbox/legacy_compat_test.go` 先写旧 `Evaluate`/`Check`、`normal/auto/strict/readonly/off` 与新审批模式交叉行为的 RED 契约测试，显式区分 legacy off bypass 与新路径安全边界。
-- [ ] T008 在 `ai-sandbox/engine_types.go` 定义强类型审批模式、工具请求、可信能力与作用域、快照、allow/deny/ask/review 决策和稳定 reason，不依赖 agent、ACP、provider 或宿主实现。
-- [ ] T009 在 `ai-sandbox/engine.go` 组装输入校验、`Assess`、effects floor、显式拒绝和 strict/readonly 约束，并保持 `ai-sandbox/policy.go` 的 legacy 入口有可验证兼容行为。
+- [x] T006 [P] 在 `ai-sandbox/engine_contract_test.go` 先写统一请求校验、不可变策略快照、硬拒绝优先与无效审批模式失败的 RED 测试。
+- [x] T007 [P] 在 `ai-sandbox/legacy_compat_test.go` 先写旧 `Evaluate`/`Check`、`normal/auto/strict/readonly/off` 与新审批模式交叉行为的 RED 契约测试，显式区分 legacy off bypass 与新路径安全边界。
+- [x] T008 在 `ai-sandbox/engine_types.go` 定义强类型审批模式、工具请求、可信能力与作用域、快照、allow/deny/ask/review 决策和稳定 reason，不依赖 agent、ACP、provider 或宿主实现。
+- [x] T009 在 `ai-sandbox/engine.go` 组装输入校验、`Assess`、effects floor、显式拒绝和 strict/readonly 约束，并保持 `ai-sandbox/policy.go` 的 legacy 入口有可验证兼容行为。
 - [ ] T010 在 `ai-sandbox/tool_policy.go` 和 `ai-sandbox/engine.go` 分离外部元数据解析与宿主可信授权，未知或伪造声明默认不直接放行；明确旧内部只读工具的显式能力适配方式。
-- [ ] T011 在 `ai-sandbox/audit.go`、`ai-sandbox/spec.go` 新增 session/run/tool ID、mode、来源、reason code、耗时和最终结果；保留旧审计可读性，限制文件权限、脱敏且显式报告写入失败。
-- [ ] T012 在 `ai-sandbox/audit_test.go` 验证旧记录兼容、新字段、权限、默认无原始参数与审计写入失败，运行 `ai-sandbox` 相关测试。
+- [x] T011 在 `ai-sandbox/audit.go`、`ai-sandbox/spec.go` 新增 session/run/tool ID、mode、来源、reason code、耗时和最终结果；保留旧审计可读性，限制文件权限、脱敏且显式报告写入失败。
+- [x] T012 在 `ai-sandbox/audit_test.go` 验证旧记录兼容、新字段、权限、默认无原始参数与审计写入失败，运行 `ai-sandbox` 相关测试。
 
 ## Phase 3 — US1：Manual / Accept edits 规则决策（P1，决策核心 MVP）
 
@@ -36,7 +36,7 @@
 
 - [ ] T013 [P] [US1] 在 `ai-sandbox/approval_modes_test.go` 先写 Manual/Accept edits × 文件创建修改删除、风险级别、effects、未知工具和 strict/readonly 的表格 RED 测试。
 - [ ] T014 [P] [US1] 在 `ai-sandbox/command_scope_test.go` 先写组合命令、重定向、命令替换、不同 effects 与前缀授权不可扩大范围的 RED 测试。
-- [ ] T015 [P] [US1] 在 `ai-sandbox/tool_capability_test.go` 先写工作区内外、敏感路径、不可信文件/网络能力声明、公开 GET/HEAD 与未知目标的 RED 测试。
+- [x] T015 [P] [US1] 在 `ai-sandbox/tool_capability_test.go` 先写工作区内外、敏感路径、不可信文件/网络能力声明、公开 GET/HEAD 与未知目标的 RED 测试。
 - [ ] T016 [US1] 在 `ai-sandbox/engine.go` 实现 Manual 与 Accept edits 决策矩阵，复用 `Assess`、`Policy.Decide` 风险和 effects；未知或不确定不得静默放行。
 - [ ] T017 [US1] 在 `ai-sandbox/normalize.go`、`ai-sandbox/policy.go` 加固命令授权匹配；只有可证明完整作用域的命令才允许生成或命中 Allow always，复杂 shell 保守回退 ask。
 - [ ] T018 [US1] 在 `ai-sandbox/tool_policy.go` 与 `ai-sandbox/engine.go` 接入宿主可信的文件/网络能力和作用域；不将客户端自报信息当作自动放行凭据。
@@ -46,12 +46,12 @@
 
 **目标**：Auto 无人工中断，规则不确定时使用独立 reviewer。**独立验收**：fake reviewer 返回 allow/deny/uncertain、无效输出、超时和错误时，验证只有 allow 执行，其余变成 tool result 且人工审批次数为零。
 
-- [ ] T020 [P] [US2] 在 `ai-sandbox/review_decision_test.go` 先写 Auto review 路由、force-human 直接 deny、hard deny 不触发 reviewer 的 RED 测试。
-- [ ] T021 [P] [US2] 在 `ai-runtime/reviewer/reviewer_test.go` 先写严格 verdict 解析、输出长度、恶意内容、缺配置、超时、取消和并发限制的 RED 测试。
-- [ ] T022 [P] [US2] 在 `ai-runtime/middlewares/auto_approval_test.go` 先写 fake reviewer 审批矩阵、无 HITL、拒绝作为 tool result 和本轮策略快照的 RED 集成测试。
+- [x] T020 [P] [US2] 在 `ai-sandbox/review_decision_test.go` 先写 Auto review 路由、force-human 直接 deny、hard deny 不触发 reviewer 的 RED 测试。
+- [x] T021 [P] [US2] 在 `ai-runtime/reviewer/reviewer_test.go` 先写严格 verdict 解析、输出长度、恶意内容、缺配置、超时、取消和并发限制的 RED 测试。
+- [x] T022 [P] [US2] 在 `ai-runtime/middlewares/auto_approval_test.go` 先写 fake reviewer 审批矩阵、无 HITL、拒绝作为 tool result 和本轮策略快照的 RED 集成测试。
 - [ ] T023 [US2] 在 `ai-sandbox/engine.go` 和 `ai-sandbox/engine_types.go` 定义 Auto 复核决策与 reviewer 窄契约；确保允许由确定性 Policy 最终裁决而非覆写硬约束。
 - [x] T024 [US2] 在 `ai-runtime/config/spec.go`、`ai-runtime/config/config.go` 和 `daemon/internal/app/config/config.go` 增加独立 reviewer provider/model、超时与长度/并发配置和验证；无凭证、无配置不回退主模型。
-- [ ] T025 [US2] 在 `ai-runtime/reviewer/` 使用现有 `core.Provider` 和 provider factory 实现无工具权限的独立模型调用、最小上下文封装、严格 `allow/deny/uncertain` 响应解析及 fail-closed。
+- [x] T025 [US2] 在 `ai-runtime/reviewer/` 使用现有 `core.Provider` 和 provider factory 实现无工具权限的独立模型调用、最小上下文封装、严格 `allow/deny/uncertain` 响应解析及 fail-closed。
 - [ ] T026 [US2] 在 `ai-runtime/middlewares/hitl.go` 将工具请求路由到统一引擎和 reviewer，Auto 拒绝作为 tool result 返回且不 emit HITL；Manual/Accept edits 保留原交互路径。
 - [ ] T027 [US2] 在 `ai-runtime/agent/session.go`、`ai-runtime/agent/spec.go` 注入 reviewer 并按 run 创建安全策略快照，明确人工授权仅更新本 session；测试模型不能修改规则或越过硬拒绝。
 - [ ] T028 [US2] 在 `ai-runtime/reviewer/testdata/` 与 `ai-runtime/reviewer/eval_test.go` 建立正常操作、破坏性命令、秘密外传、复杂 shell、提示注入的可版本化离线评测集；真实模型执行须显式 opt-in，报告漏放、误拒、延迟和费用。
@@ -72,12 +72,12 @@
 
 **目标**：控制者可查询/切换模式、列出/撤销 session 规则并手动导入旧规则。**独立验收**：只有 A 的持有者可导入选中规则到 A；B 无变化，原全局配置不变，重复请求去重，非法/过宽规则被拒绝。
 
-- [ ] T036 [P] [US4] 在 `daemon/internal/agentcontrol/security_test.go` 先写控制租约 fencing、并发接管、活跃 run 快照、归档只读、不同 session 隔离的 RED 测试。
+- [x] T036 [P] [US4] 在 `daemon/internal/agentcontrol/security_test.go` 先写控制租约 fencing、并发接管、活跃 run 快照、归档只读、不同 session 隔离的 RED 测试。
 - [ ] T037 [P] [US4] 在 `daemon/internal/core/service/acp/security_integration_test.go` 先写旧规则只读预览、逐条导入、精确作用域展示、重复导入、撤销与非法/复杂规则拒绝的 RED 测试。
 - [ ] T038 [P] [US4] 在 `daemon/internal/core/service/acp/security_protocol_test.go` 先写 capability 协商、无权限拒绝、旧客户端兼容及多客户端状态通知的 RED 测试。
-- [ ] T039 [US4] 在 `daemon/internal/agentcontrol/` 添加 session security 控制接口，复用 `WithControl`、session 路由与运行准入机制，以持有者校验和提交为原子操作。
+- [x] T039 [US4] 在 `daemon/internal/agentcontrol/` 添加 session security 控制接口，复用 `WithControl`、session 路由与运行准入机制，以持有者校验和提交为原子操作。
 - [ ] T040 [US4] 在 `daemon/internal/plugins/agent/` 添加 legacy `allow_rules` 和 `tool_allow_rules` 的只读预览、用户指定规则的 session 导入/去重/撤销；不删除或自动应用旧全局规则。
-- [ ] T041 [US4] 在 `daemon/xgoworker/protocol/` 定义版本化 session security 查询、模式设置、session 规则管理、旧规则选择导入及状态通知类型；不改变现有 provider 语义的 `x-goworker/session/modes`。
+- [x] T041 [US4] 在 `daemon/xgoworker/protocol/` 定义版本化 session security 查询、模式设置、session 规则管理、旧规则选择导入及状态通知类型；不改变现有 provider 语义的 `x-goworker/session/modes`。
 - [ ] T042 [US4] 在 `daemon/internal/core/service/acp/` 注册 capability-gated security 扩展，将请求路由到共享 `agentcontrol`，确保校验 session 身份、租约、参数和归档状态。
 - [ ] T043 [US4] 在 `daemon/mobile/PROTOCOL.md` 与 `daemon/xgoworker/protocol/` 文档描述版本协商、示例、授权范围、旧客户端降级和切换下一轮生效。
 
