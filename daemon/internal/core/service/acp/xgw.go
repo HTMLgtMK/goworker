@@ -150,6 +150,9 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 		fh.registerXGWMethod(server, XMethodSessionDetach, fh.xgwSessionDetach)
 		fh.registerXGWNotification(serverNotificationSessionEvents)
 	}
+	if fh.legacyRules != nil {
+		fh.registerXGWMethod(server, XMethodLegacyRulesPreview, fh.xgwLegacyRulesPreview)
+	}
 	if fh.security != nil {
 		fh.registerXGWMethod(server, XMethodSessionSecurityGet, fh.xgwSessionSecurityGet)
 		fh.registerXGWMethod(server, XMethodSessionSecuritySet, fh.xgwSessionSecuritySet)
@@ -244,6 +247,26 @@ func (h *FrontendHandler) xgwRunCancel(_ context.Context, params json.RawMessage
 		return nil, xgwError("%s: %v", XMethodRunCancel, err)
 	}
 	return XRunCancelResult{Accepted: true}, nil
+}
+
+func (h *FrontendHandler) xgwLegacyRulesPreview(_ context.Context, params json.RawMessage) (any, error) {
+	var req XLegacyRulesPreviewParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodLegacyRulesPreview, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodLegacyRulesPreview, err)
+	}
+	if h.legacyRules == nil {
+		return nil, xgwError("x-goworker: %s not supported: backend has no legacy rules preview capability", XMethodLegacyRulesPreview)
+	}
+	candidates, err := h.legacyRules.PreviewLegacyRules(req.SessionID, h.connectionID)
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodLegacyRulesPreview, err)
+	}
+	return XLegacyRulesPreviewResult{
+		Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID, Candidates: candidates,
+	}, nil
 }
 
 func (h *FrontendHandler) xgwSessionSecurityGet(_ context.Context, params json.RawMessage) (any, error) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -50,10 +51,13 @@ func TestSessionSecurityRoutesAreCapabilityGated(t *testing.T) {
 					t.Errorf("capabilities omit %q: %v", method, got.Methods)
 				}
 			}
-			for _, method := range []string{xgwprotocol.MethodLegacyRulesPreview, xgwprotocol.MethodLegacyRulesImport} {
+			for _, method := range []string{xgwprotocol.MethodLegacyRulesImport} {
 				if containsString(got.Methods, method) {
 					t.Errorf("unimplemented legacy method %q advertised", method)
 				}
+			}
+			if containsString(got.Methods, XMethodLegacyRulesPreview) {
+				t.Errorf("legacy preview advertised without a preview backend: %v", got.Methods)
 			}
 			if containsString(got.Notifications, xgwprotocol.NotificationSessionSecurityUpdated) {
 				t.Fatal("security update notification advertised without a sender")
@@ -63,6 +67,70 @@ func TestSessionSecurityRoutesAreCapabilityGated(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLegacyRulesPreviewRouteIsCapabilityGatedAndRoutesIdentity(t *testing.T) {
+	candidate := xgwprotocol.XLegacyRuleCandidate{
+		ID: "legacy_abc", Source: xgwprotocol.LegacyRuleSourceSandboxAllow,
+		CommandPrefix: []string{"git", "status"}, Scope: json.RawMessage(`{"kind":"legacy_command_prefix","match":"git status"}`),
+		Risk: "medium", Effects: []string{"file_read", "network"}, Importable: false,
+		Reason: "legacy command scope has no verified session-tool binding",
+	}
+	source := &protocolLegacyRulesSource{candidates: []xgwprotocol.XLegacyRuleCandidate{candidate}}
+	h := NewFrontendHandlerFactory(nil, nil, source, nil)().(*FrontendHandler)
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	server, err := aiacp.NewServer(serverConn, securityProtocolPromptHandler{})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.Close()
+	registerXGWMethods(server, h)
+
+	capabilitiesValue, err := h.xgwCapabilities(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("xgwCapabilities: %v", err)
+	}
+	if got := capabilitiesValue.(xgwprotocol.CapabilitiesResult); !containsString(got.Methods, XMethodLegacyRulesPreview) {
+		t.Fatalf("legacy preview method not advertised: %v", got.Methods)
+	}
+
+	req := XLegacyRulesPreviewParams{Version: xgwprotocol.SessionSecurityVersion, SessionID: "session-a"}
+	value, err := h.xgwLegacyRulesPreview(context.Background(), mustJSON(t, req))
+	if err != nil {
+		t.Fatalf("legacy preview: %v", err)
+	}
+	result := value.(XLegacyRulesPreviewResult)
+	if result.Version != xgwprotocol.SessionSecurityVersion || result.SessionID != req.SessionID || len(result.Candidates) != 1 || !reflect.DeepEqual(result.Candidates[0], candidate) {
+		t.Fatalf("legacy preview result = %+v", result)
+	}
+	if source.calls != 1 || source.lastSessionID != req.SessionID || source.lastClientID != h.connectionID {
+		t.Fatalf("preview source called %d times with session/client %q/%q", source.calls, source.lastSessionID, source.lastClientID)
+	}
+
+	req.Version++
+	if _, err := h.xgwLegacyRulesPreview(context.Background(), mustJSON(t, req)); err == nil {
+		t.Fatal("legacy preview accepted unsupported version")
+	}
+	if source.calls != 1 {
+		t.Fatalf("invalid version reached legacy preview source; calls = %d", source.calls)
+	}
+}
+
+type protocolLegacyRulesSource struct {
+	model.SessionSource
+	candidates    []xgwprotocol.XLegacyRuleCandidate
+	lastSessionID string
+	lastClientID  string
+	calls         int
+}
+
+func (s *protocolLegacyRulesSource) PreviewLegacyRules(sessionID, clientID string) ([]xgwprotocol.XLegacyRuleCandidate, error) {
+	s.calls++
+	s.lastSessionID = sessionID
+	s.lastClientID = clientID
+	return append([]xgwprotocol.XLegacyRuleCandidate(nil), s.candidates...), nil
 }
 
 func TestSessionSecurityInitializeCapabilityMatchesBackendAvailability(t *testing.T) {

@@ -27,6 +27,7 @@ const (
 	XMethodSessionSecuritySet        = xgwprotocol.MethodSessionSecuritySet
 	XMethodSessionSecurityRulesList  = xgwprotocol.MethodSessionSecurityRulesList
 	XMethodSessionSecurityRuleRevoke = xgwprotocol.MethodSessionSecurityRuleRevoke
+	XMethodLegacyRulesPreview        = xgwprotocol.MethodLegacyRulesPreview
 
 	XProviderMethodList   = xgwprotocol.ProviderMethodList
 	XProviderMethodDetail = xgwprotocol.ProviderMethodDetail
@@ -71,6 +72,8 @@ type XSessionSecurityRulesListParams = xgwprotocol.XSessionSecurityRulesListPara
 type XSessionSecurityRulesListResult = xgwprotocol.XSessionSecurityRulesListResult
 type XSessionSecurityRuleRevokeParams = xgwprotocol.XSessionSecurityRuleRevokeParams
 type XSessionSecurityRuleRevokeResult = xgwprotocol.XSessionSecurityRuleRevokeResult
+type XLegacyRulesPreviewParams = xgwprotocol.XLegacyRulesPreviewParams
+type XLegacyRulesPreviewResult = xgwprotocol.XLegacyRulesPreviewResult
 type XSessionSecurityRule = xgwprotocol.XSessionSecurityRule
 type SessionApprovalMode = xgwprotocol.SessionApprovalMode
 type XCommand = xgwprotocol.XCommand

@@ -12,6 +12,8 @@ import (
 // ErrApprovalModeNotSupported reports an approval mode the control plane cannot honor yet.
 var ErrApprovalModeNotSupported = errors.New("agentcontrol: approval mode not supported")
 
+var errSecurityStateCallbackRequired = errors.New("agentcontrol: security state callback is required")
+
 // ClientKind 是 Principal 的调用方类别。V1 仅 Client(客户端连接);Internal
 // 为后台任务/内部 Plugin 预留——「不建议使用一个默认可信的空 Principal 来绕过
 // Lease」,内部调度即便不依赖 Connection Lease,也必须有明确的执行身份,不做
@@ -162,18 +164,33 @@ func (s *Service) WithControl(sessionID, clientID string, fn func() error) error
 	return s.leases.WithControl(sessionID, clientID, fn)
 }
 
+// WithSecurityState resolves the session, validates its persisted security state, and
+// runs fn while holding the caller's control lease. Keep the callback short; takeover
+// cannot interleave with the read or callback.
+func (s *Service) WithSecurityState(sessionID, clientID string, fn func(session.SecurityState) error) error {
+	if fn == nil {
+		return errSecurityStateCallbackRequired
+	}
+	return s.WithControl(sessionID, clientID, func() error {
+		rt, err := s.securityRuntime(sessionID)
+		if err != nil {
+			return err
+		}
+		state, err := rt.SecurityState()
+		if err != nil {
+			return err
+		}
+		return fn(state)
+	})
+}
+
 // GetSecurityState reads the routed session's persisted security state while holding its
 // control lease. Security changes are fenced against both takeover and runtime archive.
 func (s *Service) GetSecurityState(sessionID, clientID string) (session.SecurityState, error) {
-	rt, err := s.securityRuntime(sessionID)
-	if err != nil {
-		return session.SecurityState{}, err
-	}
 	var state session.SecurityState
-	err = s.WithControl(sessionID, clientID, func() error {
-		var readErr error
-		state, readErr = rt.SecurityState()
-		return readErr
+	err := s.WithSecurityState(sessionID, clientID, func(current session.SecurityState) error {
+		state = current
+		return nil
 	})
 	if err != nil {
 		return session.SecurityState{}, err

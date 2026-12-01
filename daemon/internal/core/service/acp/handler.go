@@ -16,6 +16,7 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
+	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
 // Evaluator 执行一条用户输入（装配层通常注入 Engine.Eval）。
@@ -26,6 +27,10 @@ type Evaluator = func(ctx *model.Context, input string) error
 // The authorizer may be called concurrently for accepted connections. A nil
 // authorizer denies provider writes.
 type ProviderWriteAuthorizer func(connectionID string) bool
+
+type legacyRulesPreviewSource interface {
+	PreviewLegacyRules(sessionID, clientID string) ([]xgwprotocol.XLegacyRuleCandidate, error)
+}
 
 // FrontendHandler 实现 daemon 的 ACP 会话操作。每个连接使用独立 handler，
 // 会话选择通过连接级 Binding 路由；BoundSessionSource 不可用时兼容单会话后端。
@@ -69,7 +74,8 @@ type FrontendHandler struct {
 	// 降级同型。
 	runs model.RunControlSource
 	// security is optional and exposes only revision-fenced, session-scoped controls.
-	security model.SessionSecuritySource
+	security    model.SessionSecuritySource
+	legacyRules legacyRulesPreviewSource
 	// events 是 x-goworker 订阅泵的下行通知面:registerXGWMethods 注入本
 	// 连接的 *aiacp.Server。nil = 无 RunControlSource，订阅方法不会注册。
 	events xgwEventSink
@@ -159,6 +165,9 @@ func NewFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Comma
 			toolsReady:           make(chan struct{}),
 		}
 		if sessions != nil {
+			if legacyRules, ok := sessions.(legacyRulesPreviewSource); ok {
+				handler.legacyRules = legacyRules
+			}
 			// RunControlSource deliberately excludes host-only synchronous methods, so ACP
 			// run/start and run/cancel cannot bypass the connection-lease fencing path.
 			if security, ok := sessions.(model.SessionSecuritySource); ok {
