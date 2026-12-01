@@ -636,6 +636,33 @@ func TestHITL_ExternalAllowAlwaysCannotBypassStrictMode(t *testing.T) {
 	}
 }
 
+func TestHITL_BashApproveAlwaysFailsClosed(t *testing.T) {
+	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
+	decisions := make(chan hitl.Decision, 1)
+	persisted := false
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithAllowAlways(func(sandbox.AllowRule) error {
+		persisted = true
+		return nil
+	}))
+	ev, em := newToolEvent("bash", map[string]any{"command": "git push origin main"})
+	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
+	mw.OnBeforeTool(ev)
+
+	if ev.Abort == nil {
+		t.Fatal("bash Allow always must fail closed")
+	}
+	if persisted {
+		t.Fatal("fail-closed bash Allow always reached persistence")
+	}
+	req, ok := interruptFor(t, em.tokens, "bash")
+	if !ok {
+		t.Fatal("risky command should emit an interrupt")
+	}
+	if req.AllowAlways || req.AllowAlwaysPersistable || req.AllowAlwaysScopeTrusted || req.AllowAlwaysKey != "" {
+		t.Fatalf("bash advertised Allow always: %+v", req)
+	}
+}
+
 func TestHITL_ToolAllowRuleMatchesStableKeyAndRisk(t *testing.T) {
 	cases := []struct {
 		name   string

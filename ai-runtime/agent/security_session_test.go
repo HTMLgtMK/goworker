@@ -339,6 +339,41 @@ func TestSessionSecuritySnapshotIsRunScoped(t *testing.T) {
 	}
 }
 
+func TestLegacySessionCommandRuleIsIgnoredAfterStoreReopen(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.Open(dir)
+	if err != nil {
+		t.Fatalf("open session store: %v", err)
+	}
+	defer store.Close()
+	s := NewSession(SessionDeps{SecurityStore: store})
+	stored := session.ScopedRule{
+		ID:      "bash-rule-1",
+		ToolID:  "bash",
+		Scope:   json.RawMessage(`{"kind":"exact_command","command":"git push origin main"}`),
+		Risk:    "high",
+		Effects: []string{"process_spawn"},
+	}
+	if err := s.AddScopedRule(stored); err != nil {
+		t.Fatalf("persist session command rule: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close session store: %v", err)
+	}
+
+	reopened, err := session.Open(dir)
+	if err != nil {
+		t.Fatalf("reopen session store: %v", err)
+	}
+	defer reopened.Close()
+	restored := NewSession(SessionDeps{SecurityStore: reopened})
+	ctx := withRunIdentity(context.Background(), reopened.SessionID(), "run-after-restart")
+	policy, _, _ := restored.autoApprovalDependencies(ctx, restored.SecurityState(), sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"}), config.Default())
+	if got := policy.SessionRules(); len(got) != 0 {
+		t.Fatalf("restored unbound command rules = %+v; want no active grants", got)
+	}
+}
+
 func TestAutoApprovalDependenciesUseRunScopedSecurityAndIndependentReviewer(t *testing.T) {
 	fake := &runtimeReviewerStub{verdict: reviewer.VerdictAllow}
 	calls := 0
