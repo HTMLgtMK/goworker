@@ -591,6 +591,35 @@ func TestHITL_ExternalAllowAlwaysRejectsBeforePersistence(t *testing.T) {
 	}
 }
 
+func TestHITL_LegacyGlobalPersistenceDoesNotAdvertiseAllowAlways(t *testing.T) {
+	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
+	decisions := make(chan hitl.Decision, 1)
+	persisted := false
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithToolAllowAlways(func(sandbox.ToolAllowRule) error {
+		persisted = true
+		return nil
+	}))
+	ev, em := newSysToolEvent("custom_operation", map[string]any{"path": "/workspace/file"}, "elevated")
+	ev.ToolDef.Metadata[sandbox.ToolMetadataAllowAlwaysKey] = "custom-operation"
+	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
+
+	mw.OnBeforeTool(ev)
+
+	req, ok := interruptFor(t, em.tokens, "custom_operation")
+	if !ok {
+		t.Fatal("permission-gated tool should emit an interrupt")
+	}
+	if req.AllowAlways || req.AllowAlwaysPersistable || req.AllowAlwaysScopeTrusted || req.AllowAlwaysKey != "" {
+		t.Fatalf("legacy global persistence or untrusted metadata advertised session authorization: %+v", req)
+	}
+	if ev.Abort == nil {
+		t.Fatal("stale allow_always response must reject without a session-scoped capability")
+	}
+	if persisted {
+		t.Fatal("session allow_always must not fall back to legacy global persistence")
+	}
+}
+
 func TestHITL_ExternalAllowAlwaysCannotBypassStrictMode(t *testing.T) {
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{
 		Mode:           "strict",

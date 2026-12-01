@@ -745,8 +745,6 @@ func (p *AgentPlugin) startSession() {
 				MaxConcurrent:  cfg.Reviewer.MaxConcurrent,
 			}, provider, p.reviewerLimiter)
 		},
-		PersistAllowRule:     p.persistAllowRule,
-		PersistToolAllowRule: p.persistToolAllowRule,
 	}
 }
 

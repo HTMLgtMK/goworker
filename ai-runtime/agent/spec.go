@@ -62,12 +62,11 @@ type RunCallbacks struct {
 // Session 是一段会话：收敛会话状态（conversation/usage）与核心操作（Run/Compact/…）。
 // NewSession 创建会话（Init / /new 各一次）；/new 用新实例替换旧实例，旧会话状态随对象回收。
 type Session struct {
-	mu             sync.Mutex
-	conversation   []core.Message
-	usage          *core.UsageTracker
-	audit          *sandbox.AuditLogger    // 命令决策审计：配置开启 + 首次 Run 惰性打开，会话生命周期复用
-	workDir        string                  // 会话工作目录（SessionDeps.CWD 的运行时可变副本，锁内读写）
-	toolAllowRules []sandbox.ToolAllowRule // 会话级外部工具授权快照（锁内更新）
+	mu           sync.Mutex
+	conversation []core.Message
+	usage        *core.UsageTracker
+	audit        *sandbox.AuditLogger // 命令决策审计：配置开启 + 首次 Run 惰性打开，会话生命周期复用
+	workDir      string               // 会话工作目录（SessionDeps.CWD 的运行时可变副本，锁内读写）
 
 	securityMu    sync.Mutex
 	securityState session.SecurityState
@@ -121,8 +120,8 @@ type SessionDeps struct {
 	SecurityStore        SecurityStateStore                                                // nil = session 安全状态不可持久化
 	RunJournal           RunStateJournal                                                   // nil = Run 状态不持久化（接口字段必须真 nil，typed-nil 陷阱同 Store）
 	RunEvents            EventJournal                                                      // nil = 不启用事件流（P2+P3 的 daemon 不接线，openQuestion ④；P5 随 x-goworker 协议接入；接口字段必须真 nil，typed-nil 陷阱同 Store/RunJournal）
-	PersistAllowRule     func(sandbox.AllowRule) error                                     // 持久化 bash allow_always 规则
-	PersistToolAllowRule func(sandbox.ToolAllowRule) error                                 // 持久化外部工具 allow_always 规则
+	PersistAllowRule     func(sandbox.AllowRule) error                                     // Deprecated: session approvals do not write global bash rules.
+	PersistToolAllowRule func(sandbox.ToolAllowRule) error                                 // Deprecated: session approvals do not write global tool rules.
 	// TitleStore 是标题中间件的持久化面（nil = 自动标题禁用）。中间件在 AfterAgent
 	// 点位提议一次，判断与写回都在中间件内完成；接口字段必须真 nil，typed-nil 会让
 	// 禁用判断失效。*session.Store 实现它。

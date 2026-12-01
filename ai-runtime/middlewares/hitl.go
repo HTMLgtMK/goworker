@@ -228,17 +228,17 @@ func (mw *HITLMiddleware) checkPolicyTool(ev *core.BeforeToolEvent, policy sandb
 	argsJSON, _ := json.Marshal(ev.Args)
 	now := time.Now()
 	req := &hitl.InterruptRequest{
-		ID:                     fmt.Sprintf("req-%d", reqID.Add(1)),
-		ToolName:               ev.Tool.Function.Name,
-		Command:                string(argsJSON),
-		RiskReason:             fmt.Sprintf("declared risk_level=%s (tool metadata)", policy.RiskLevel),
-		Description:            fmt.Sprintf("tool %s with args %s", ev.Tool.Function.Name, string(argsJSON)),
-		RiskLevel:              policy.RiskLevel.String(),
-		AllowAlwaysKey:         policy.AllowAlwaysKey,
-		AllowAlwaysPersistable: mw.toolAllowAlways != nil,
-		ForceHITL:              policy.ForceHITL,
-		CreatedAt:              now,
-		ExpiresAt:              now.Add(hitl.DefaultTimeout),
+		ID:          fmt.Sprintf("req-%d", reqID.Add(1)),
+		ToolName:    ev.Tool.Function.Name,
+		Command:     string(argsJSON),
+		RiskReason:  fmt.Sprintf("declared risk_level=%s (tool metadata)", policy.RiskLevel),
+		Description: fmt.Sprintf("tool %s with args %s", ev.Tool.Function.Name, string(argsJSON)),
+		RiskLevel:   policy.RiskLevel.String(),
+		// The event carries no host-attested resource target. A client metadata key
+		// and the legacy global handler are not enough to offer session Allow always.
+		ForceHITL: policy.ForceHITL,
+		CreatedAt: now,
+		ExpiresAt: now.Add(hitl.DefaultTimeout),
 	}
 	switch decision {
 	case "allow":

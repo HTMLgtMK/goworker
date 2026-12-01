@@ -219,26 +219,59 @@ func (e *interruptIDEmitter) Emit(_ context.Context, tok core.Token) {
 	}
 }
 
-func TestSessionToolAllowRulesSnapshotRejectsUntrustedScope(t *testing.T) {
+func TestSessionDoesNotActivateLegacyGlobalToolAllowRules(t *testing.T) {
+	cfg := runtimeconfig.Default()
+	cfg.Sandbox.AllowRules = []sandbox.AllowRuleConfig{{Match: "git push", MaxRisk: "reserved"}}
+	cfg.Sandbox.ToolAllowRules = []sandbox.ToolAllowRuleConfig{{Key: "legacy-write", MaxRisk: "reserved"}}
+	sandboxCfg := sessionSandboxConfig(cfg)
+	if len(sandboxCfg.AllowRules) != 0 || len(sandboxCfg.ToolAllowRules) != 0 {
+		t.Fatalf("session policy inherited legacy global rules: %+v", sandboxCfg)
+	}
+	decisions := make(chan hitl.Decision, 1)
+	mw := middlewares.NewHITLMiddleware(*sandboxCfg, hitl.NewChannelDecisionProvider(decisions))
+	em := &interruptIDEmitter{ids: make(chan string, 1)}
+	ev := &core.BeforeToolEvent{
+		Ctx:  context.Background(),
+		Tool: &core.ToolCall{ID: "call-legacy", Function: core.ToolCallFunction{Name: "external_write"}},
+		ToolDef: &core.Tool{
+			Name: "external_write",
+			Metadata: map[string]string{
+				sandbox.ToolMetadataRiskLevel:          "elevated",
+				sandbox.ToolMetadataRequiresPermission: "true",
+				sandbox.ToolMetadataAllowAlwaysKey:     "legacy-write",
+			},
+		},
+		Emit: em,
+	}
+	go func() {
+		select {
+		case id := <-em.ids:
+			decisions <- hitl.Decision{InterruptID: id, Type: hitl.DecisionReject}
+		case <-time.After(5 * time.Second):
+		}
+	}()
+	mw.OnBeforeTool(ev)
+	if ev.Abort == nil {
+		t.Fatal("legacy global rule bypassed current-session HITL")
+	}
+}
+
+func TestSessionDoesNotUseLegacyGlobalAllowAlwaysPersistence(t *testing.T) {
 	cfg := runtimeconfig.Default()
 	persisted := 0
+	securityStore := newMemorySecurityStore()
 	s := NewSession(SessionDeps{
-		Config: cfg,
+		Config:        cfg,
+		SecurityStore: securityStore,
 		PersistToolAllowRule: func(sandbox.ToolAllowRule) error {
 			persisted++
 			return nil
 		},
 	})
-	if got := s.toolAllowRulesSnapshot(); len(got) != 0 {
-		t.Fatalf("initial tool rule snapshot = %+v, want empty", got)
-	}
 	cfg.Sandbox.ToolAllowRules = append(cfg.Sandbox.ToolAllowRules, sandbox.ToolAllowRuleConfig{Key: "config-only", MaxRisk: "reserved"})
-	if got := s.toolAllowRulesSnapshot(); len(got) != 0 {
-		t.Fatalf("session snapshot changed through config mutation: %+v", got)
-	}
 
 	provider := &captureProvider{}
-	sandboxCfg := sandbox.NewFromConfig(&cfg.Sandbox)
+	sandboxCfg := sessionSandboxConfig(cfg)
 	decisions := make(chan hitl.Decision, 1)
 	mws := s.buildMiddlewareChain(RunCallbacks{}, provider, sandboxCfg, cfg, decisions, &runErrorCapture{}, sandbox.PolicySnapshot{}, nil, false, core.NewHostToolRegistry())
 	mw := mws[0].(*middlewares.HITLMiddleware)
@@ -272,8 +305,8 @@ func TestSessionToolAllowRulesSnapshotRejectsUntrustedScope(t *testing.T) {
 	if persisted != 0 {
 		t.Fatalf("persist calls = %d, want 0 for untrusted scope", persisted)
 	}
-	if got := s.toolAllowRulesSnapshot(); len(got) != 0 {
-		t.Fatalf("untrusted scope changed session snapshot: %+v", got)
+	if rules := s.SecurityState().Rules; len(rules) != 0 {
+		t.Fatalf("session security store changed without a trusted resource scope: %+v", rules)
 	}
 }
 
