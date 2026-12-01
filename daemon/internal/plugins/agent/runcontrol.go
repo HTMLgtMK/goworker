@@ -22,6 +22,7 @@ import (
 // RunControlSource 编译期断言:AgentPlugin 提供唯一的连接级后台 Run 提交入口。
 var _ model.RunControlSource = (*AgentPlugin)(nil)
 var _ model.SessionTitleSource = (*AgentPlugin)(nil)
+var _ model.SessionSecuritySource = (*AgentPlugin)(nil)
 
 // InternalRunner 编译期断言：AgentPlugin 实现受限的同步宿主入口。该接口只隔离静态方法集，
 // 不构成运行时授权边界；协议控制仍由 Service 的 lease fencing 保护。
@@ -138,6 +139,19 @@ func (p *AgentPlugin) runJournalStore() *session.RunJournalStore {
 
 // RunControlSource methods. Control orchestration, lease fencing, idempotency, and
 // approval ownership live in agentcontrol.Service; this plugin supplies runtime access.
+
+// Session security control methods remain session-scoped and delegate lease fencing to agentcontrol.
+func (p *AgentPlugin) GetSecurityState(sessionID, connectionID string) (session.SecurityState, error) {
+	return p.control.GetSecurityState(sessionID, connectionID)
+}
+
+func (p *AgentPlugin) SetApprovalModeAtRevision(sessionID, connectionID string, expectedRevision uint64, mode session.ApprovalMode) (session.SecurityState, error) {
+	return p.control.SetApprovalModeAtRevision(sessionID, connectionID, expectedRevision, mode)
+}
+
+func (p *AgentPlugin) RevokeScopedRuleAtRevision(sessionID, connectionID, ruleID string, expectedRevision uint64) (session.SecurityState, error) {
+	return p.control.RevokeScopedRuleAtRevision(sessionID, connectionID, ruleID, expectedRevision)
+}
 
 // StartRun submits a background run. The connection's tool source and default-tool policy
 // are captured with the first idempotent submission and cannot be replaced by retries.

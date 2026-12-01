@@ -68,6 +68,8 @@ type FrontendHandler struct {
 	// SessionSource 插件/测试桩):全部 x-goworker 方法诚实报错,与 loader/lister
 	// 降级同型。
 	runs model.RunControlSource
+	// security is optional and exposes only revision-fenced, session-scoped controls.
+	security model.SessionSecuritySource
 	// events 是 x-goworker 订阅泵的下行通知面:registerXGWMethods 注入本
 	// 连接的 *aiacp.Server。nil = 无 RunControlSource，订阅方法不会注册。
 	events xgwEventSink
@@ -159,6 +161,9 @@ func NewFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Comma
 		if sessions != nil {
 			// RunControlSource deliberately excludes host-only synchronous methods, so ACP
 			// run/start and run/cancel cannot bypass the connection-lease fencing path.
+			if security, ok := sessions.(model.SessionSecuritySource); ok {
+				handler.security = security
+			}
 			if runs, ok := sessions.(model.RunControlSource); ok {
 				handler.runs = runs
 			}

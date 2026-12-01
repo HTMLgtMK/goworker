@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	aiacp "github.com/tinguo/goworker/ai-acp"
+	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
 // HandlerFactory creates the protocol-level handler for one accepted
@@ -204,6 +205,9 @@ func (s *Service) accept(conn io.ReadWriteCloser) {
 	var serverOptions []aiacp.ServerOption
 	if frontend, ok := handler.(*FrontendHandler); ok {
 		serverOptions = append(serverOptions, frontendSessionLifecycleOptions(frontend)...)
+		if frontend.security != nil {
+			serverOptions = append(serverOptions, aiacp.WithAgentCapability(xgwprotocol.XSessionSecurityCapability{}))
+		}
 	}
 	// Caller options run last so an explicit nil adapter can disable a
 	// capability that the handler's static interface would otherwise expose.

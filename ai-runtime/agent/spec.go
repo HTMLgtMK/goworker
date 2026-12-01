@@ -102,6 +102,12 @@ type SecurityStateStore interface {
 	RevokeScopedRule(id string) error
 }
 
+// SecurityStateRevisionStore provides atomic compare-and-write security mutations.
+type SecurityStateRevisionStore interface {
+	SetApprovalModeAtRevision(expectedRevision uint64, mode session.ApprovalMode) error
+	RevokeScopedRuleAtRevision(id string, expectedRevision uint64) error
+}
+
 // SessionDeps 是会话构造输入包：插件级资源 + 本会话参数，Init 组装后每次 NewSession 复用。
 // 其余字段跨会话不变。可变资源（instructions）的装载在 plugin 层，这里只收最终值。
 type SessionDeps struct {

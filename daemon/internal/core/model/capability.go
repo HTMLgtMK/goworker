@@ -9,6 +9,7 @@ import (
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
+	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 )
 
@@ -205,6 +206,15 @@ type NegotiatedClientToolBinder interface {
 // so implementations wrap this and any execution-layer sentinel for their respective consumers.
 var ErrSessionUnknown = errors.New("session: unknown session")
 
+// SessionSecuritySource exposes lease-fenced security controls for one logical session.
+// Client IDs identify control holders only; authorization state remains session-owned.
+type SessionSecuritySource interface {
+	GetSecurityState(sessionID, clientID string) (session.SecurityState, error)
+	SetApprovalModeAtRevision(sessionID, clientID string, expectedRevision uint64, mode session.ApprovalMode) (session.SecurityState, error)
+	RevokeScopedRuleAtRevision(sessionID, clientID, ruleID string, expectedRevision uint64) (session.SecurityState, error)
+}
+
+// SessionTitleSnapshot is the latest title state for one logical session.
 type SessionTitleSnapshot struct {
 	Title        string
 	TitleVersion uint64

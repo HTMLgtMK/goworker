@@ -150,6 +150,12 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 		fh.registerXGWMethod(server, XMethodSessionDetach, fh.xgwSessionDetach)
 		fh.registerXGWNotification(serverNotificationSessionEvents)
 	}
+	if fh.security != nil {
+		fh.registerXGWMethod(server, XMethodSessionSecurityGet, fh.xgwSessionSecurityGet)
+		fh.registerXGWMethod(server, XMethodSessionSecuritySet, fh.xgwSessionSecuritySet)
+		fh.registerXGWMethod(server, XMethodSessionSecurityRulesList, fh.xgwSessionSecurityRulesList)
+		fh.registerXGWMethod(server, XMethodSessionSecurityRuleRevoke, fh.xgwSessionSecurityRuleRevoke)
+	}
 	if fh.multi != nil {
 		fh.registerXGWMethod(server, XMethodSessionArchive, fh.xgwSessionArchive)
 	}
@@ -238,6 +244,85 @@ func (h *FrontendHandler) xgwRunCancel(_ context.Context, params json.RawMessage
 		return nil, xgwError("%s: %v", XMethodRunCancel, err)
 	}
 	return XRunCancelResult{Accepted: true}, nil
+}
+
+func (h *FrontendHandler) xgwSessionSecurityGet(_ context.Context, params json.RawMessage) (any, error) {
+	var req XSessionSecurityGetParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityGet, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityGet, err)
+	}
+	state, err := h.security.GetSecurityState(req.SessionID, h.connectionID)
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodSessionSecurityGet, err)
+	}
+	return XSessionSecurityGetResult{
+		Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID,
+		ApprovalMode: SessionApprovalMode(state.ApprovalMode), Revision: state.Revision,
+		PersistenceAvailable: true, Rules: xgwSecurityRules(state.Rules),
+	}, nil
+}
+
+func (h *FrontendHandler) xgwSessionSecuritySet(_ context.Context, params json.RawMessage) (any, error) {
+	var req XSessionSecuritySetParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecuritySet, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecuritySet, err)
+	}
+	if req.ApprovalMode == xgwprotocol.SessionApprovalModeAcceptEdits {
+		return nil, xgwError("%s: approval mode %q is not supported", XMethodSessionSecuritySet, req.ApprovalMode)
+	}
+	state, err := h.security.SetApprovalModeAtRevision(req.SessionID, h.connectionID, *req.ExpectedRevision, session.ApprovalMode(req.ApprovalMode))
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodSessionSecuritySet, err)
+	}
+	return XSessionSecuritySetResult{Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID, ApprovalMode: SessionApprovalMode(state.ApprovalMode), Revision: state.Revision}, nil
+}
+
+func (h *FrontendHandler) xgwSessionSecurityRulesList(_ context.Context, params json.RawMessage) (any, error) {
+	var req XSessionSecurityRulesListParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityRulesList, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityRulesList, err)
+	}
+	state, err := h.security.GetSecurityState(req.SessionID, h.connectionID)
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodSessionSecurityRulesList, err)
+	}
+	return XSessionSecurityRulesListResult{Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID, Revision: state.Revision, Rules: xgwSecurityRules(state.Rules)}, nil
+}
+
+func (h *FrontendHandler) xgwSessionSecurityRuleRevoke(_ context.Context, params json.RawMessage) (any, error) {
+	var req XSessionSecurityRuleRevokeParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityRuleRevoke, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityRuleRevoke, err)
+	}
+	state, err := h.security.RevokeScopedRuleAtRevision(req.SessionID, h.connectionID, req.RuleID, *req.ExpectedRevision)
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodSessionSecurityRuleRevoke, err)
+	}
+	return XSessionSecurityRuleRevokeResult{Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID, RuleID: req.RuleID, Revision: state.Revision}, nil
+}
+
+func xgwSecurityRules(rules []session.ScopedRule) []XSessionSecurityRule {
+	result := make([]XSessionSecurityRule, 0, len(rules))
+	for _, rule := range rules {
+		result = append(result, XSessionSecurityRule{
+			ID: rule.ID, Origin: xgwprotocol.SessionSecurityRuleOriginManual,
+			ToolID: rule.ToolID, Scope: append(json.RawMessage(nil), rule.Scope...),
+			Risk: rule.Risk, Effects: append([]string(nil), rule.Effects...), CreatedAt: rule.CreatedAt,
+		})
+	}
+	return result
 }
 
 // xgwSessionArchive archives a session under the management gate and its control lease.

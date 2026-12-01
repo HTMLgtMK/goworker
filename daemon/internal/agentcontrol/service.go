@@ -3,9 +3,14 @@
 package agentcontrol
 
 import (
+	"errors"
+
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/session"
 )
+
+// ErrApprovalModeNotSupported reports an approval mode the control plane cannot honor yet.
+var ErrApprovalModeNotSupported = errors.New("agentcontrol: approval mode not supported")
 
 // ClientKind 是 Principal 的调用方类别。V1 仅 Client(客户端连接);Internal
 // 为后台任务/内部 Plugin 预留——「不建议使用一个默认可信的空 Principal 来绕过
@@ -192,8 +197,50 @@ func (s *Service) SetApprovalMode(sessionID, clientID string, mode session.Appro
 		return err
 	}
 	return s.WithControl(sessionID, clientID, func() error {
+		if mode == session.ApprovalModeAcceptEdits {
+			return ErrApprovalModeNotSupported
+		}
 		return rt.SetApprovalMode(mode)
 	})
+}
+
+// SetApprovalModeAtRevision commits a mode change if the persisted session revision is current.
+func (s *Service) SetApprovalModeAtRevision(sessionID, clientID string, expectedRevision uint64, mode session.ApprovalMode) (session.SecurityState, error) {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	var state session.SecurityState
+	err = s.WithControl(sessionID, clientID, func() error {
+		if mode == session.ApprovalModeAcceptEdits {
+			return ErrApprovalModeNotSupported
+		}
+		var writeErr error
+		state, writeErr = rt.SetApprovalModeAtRevision(expectedRevision, mode)
+		return writeErr
+	})
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	return state, nil
+}
+
+// RevokeScopedRuleAtRevision removes one session grant with revision compare-and-write.
+func (s *Service) RevokeScopedRuleAtRevision(sessionID, clientID, ruleID string, expectedRevision uint64) (session.SecurityState, error) {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	var state session.SecurityState
+	err = s.WithControl(sessionID, clientID, func() error {
+		var writeErr error
+		state, writeErr = rt.RevokeScopedRuleAtRevision(ruleID, expectedRevision)
+		return writeErr
+	})
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	return state, nil
 }
 
 // RevokeScopedRule removes one grant from the routed session under the caller's control lease.

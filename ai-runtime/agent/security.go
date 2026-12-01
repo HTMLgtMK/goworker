@@ -45,6 +45,24 @@ func (s *Session) SetApprovalMode(mode session.ApprovalMode) error {
 	return nil
 }
 
+func (s *Session) SetApprovalModeAtRevision(expectedRevision uint64, mode session.ApprovalMode) error {
+	if !validAgentApprovalMode(mode) {
+		return fmt.Errorf("%w: %q", ErrInvalidApprovalMode, mode)
+	}
+	store, ok := s.deps.SecurityStore.(SecurityStateRevisionStore)
+	if !ok {
+		return ErrSecurityPersistenceUnavailable
+	}
+
+	s.securityMu.Lock()
+	defer s.securityMu.Unlock()
+	if err := store.SetApprovalModeAtRevision(expectedRevision, mode); err != nil {
+		return fmt.Errorf("agent: persist approval mode: %w", err)
+	}
+	s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
+	return nil
+}
+
 // AddScopedRule persists a session-only grant. Repeated grants with the same ID are idempotent.
 func (s *Session) AddScopedRule(rule session.ScopedRule) error {
 	if s.deps.SecurityStore == nil {
@@ -86,6 +104,23 @@ func (s *Session) RevokeScopedRule(id string) error {
 	s.securityMu.Lock()
 	defer s.securityMu.Unlock()
 	if err := s.deps.SecurityStore.RevokeScopedRule(id); err != nil {
+		return fmt.Errorf("agent: revoke scoped rule %q: %w", id, err)
+	}
+	s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
+	return nil
+}
+
+func (s *Session) RevokeScopedRuleAtRevision(id string, expectedRevision uint64) error {
+	if s.deps.SecurityStore == nil {
+		return ErrSecurityPersistenceUnavailable
+	}
+	store, ok := s.deps.SecurityStore.(SecurityStateRevisionStore)
+	if !ok {
+		return ErrSecurityPersistenceUnavailable
+	}
+	s.securityMu.Lock()
+	defer s.securityMu.Unlock()
+	if err := store.RevokeScopedRuleAtRevision(id, expectedRevision); err != nil {
 		return fmt.Errorf("agent: revoke scoped rule %q: %w", id, err)
 	}
 	s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())

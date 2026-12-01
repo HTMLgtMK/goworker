@@ -491,6 +491,36 @@ func TestSecurityStateRuleCopiesAndRevocation(t *testing.T) {
 	}
 }
 
+func TestSecurityStateCompareAndSetRejectsStaleRevisionWithoutWriting(t *testing.T) {
+	store := openSecurityStore(t, t.TempDir())
+	defer store.Close()
+
+	if err := store.SetApprovalModeAtRevision(0, ApprovalModeAuto); err != nil {
+		t.Fatalf("SetApprovalModeAtRevision(initial): %v", err)
+	}
+	if err := store.AddScopedRule(securityTestRule()); err != nil {
+		t.Fatalf("AddScopedRule: %v", err)
+	}
+	before := store.SecurityState()
+
+	if err := store.SetApprovalModeAtRevision(0, ApprovalModeManual); !errors.Is(err, ErrSecurityRevisionConflict) {
+		t.Fatalf("stale SetApprovalModeAtRevision error = %v, want ErrSecurityRevisionConflict", err)
+	}
+	if err := store.RevokeScopedRuleAtRevision("rule-1", 1); !errors.Is(err, ErrSecurityRevisionConflict) {
+		t.Fatalf("stale RevokeScopedRuleAtRevision error = %v, want ErrSecurityRevisionConflict", err)
+	}
+	if got := store.SecurityState(); got.Revision != before.Revision || got.ApprovalMode != before.ApprovalMode || len(got.Rules) != len(before.Rules) {
+		t.Fatalf("stale CAS changed security state: got %+v, before %+v", got, before)
+	}
+
+	if err := store.RevokeScopedRuleAtRevision("rule-1", before.Revision); err != nil {
+		t.Fatalf("RevokeScopedRuleAtRevision(current): %v", err)
+	}
+	if got := store.SecurityState(); got.Revision != before.Revision+1 || len(got.Rules) != 0 {
+		t.Fatalf("state after current-revision revoke = %+v", got)
+	}
+}
+
 func TestSecurityStateRejectsInvalidMutations(t *testing.T) {
 	store := openSecurityStore(t, t.TempDir())
 	defer store.Close()

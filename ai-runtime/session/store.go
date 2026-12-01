@@ -53,6 +53,9 @@ var (
 
 const securityPoisonMarker = ".security-state-poisoned"
 
+// ErrSecurityRevisionConflict reports an optimistic write based on stale session state.
+var ErrSecurityRevisionConflict = errors.New("session: security revision conflict")
+
 // Store 管理会话的 jsonl 持久化存储。
 type Store struct {
 	mu sync.Mutex
@@ -653,6 +656,40 @@ func (s *Store) SetApprovalMode(mode ApprovalMode) error {
 	return nil
 }
 
+// SetApprovalModeAtRevision appends a mode change only if expectedRevision is current.
+func (s *Store) SetApprovalModeAtRevision(expectedRevision uint64, mode ApprovalMode) error {
+	if !validApprovalMode(mode) {
+		return fmt.Errorf("session: invalid approval mode %q", mode)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if archivedFromRecords(s.recs) {
+		return ErrSessionArchived
+	}
+	if s.file == nil {
+		return ErrStoreClosed
+	}
+	if s.appendPoisoned {
+		return ErrStorePoisoned
+	}
+	state, valid := replaySecurityState(s.recs)
+	if !valid {
+		return ErrSecurityStateInvalid
+	}
+	if state.Revision != expectedRevision {
+		return ErrSecurityRevisionConflict
+	}
+	if state.Revision == ^uint64(0) {
+		return fmt.Errorf("session: security revision exhausted")
+	}
+	rec := newSecurityStateRecord(state.Revision+1, mode, time.Now())
+	if err := s.appendRecord(rec); err != nil {
+		return fmt.Errorf("session: persist approval mode: %w", err)
+	}
+	s.recs = append(s.recs, rec)
+	return nil
+}
+
 // AddScopedRule appends a validated session-only authorization grant.
 func (s *Store) AddScopedRule(rule ScopedRule) error {
 	if err := validateScopedRule(rule); err != nil {
@@ -712,6 +749,50 @@ func (s *Store) RevokeScopedRule(id string) error {
 		return ErrSecurityStateInvalid
 	}
 
+	found := false
+	for _, existing := range state.Rules {
+		if existing.ID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ErrScopedRuleMissing
+	}
+	if state.Revision == ^uint64(0) {
+		return fmt.Errorf("session: security revision exhausted")
+	}
+	rec := newSecurityRuleRecord(state.Revision+1, "revoke", ScopedRule{ID: id}, time.Now())
+	if err := s.appendRecord(rec); err != nil {
+		return fmt.Errorf("session: revoke scoped rule %s: %w", id, err)
+	}
+	s.recs = append(s.recs, rec)
+	return nil
+}
+
+// RevokeScopedRuleAtRevision appends a revoke only if expectedRevision is current.
+func (s *Store) RevokeScopedRuleAtRevision(id string, expectedRevision uint64) error {
+	if strings.TrimSpace(id) == "" || id != strings.TrimSpace(id) {
+		return fmt.Errorf("session: scoped rule id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if archivedFromRecords(s.recs) {
+		return ErrSessionArchived
+	}
+	if s.file == nil {
+		return ErrStoreClosed
+	}
+	if s.appendPoisoned {
+		return ErrStorePoisoned
+	}
+	state, valid := replaySecurityState(s.recs)
+	if !valid {
+		return ErrSecurityStateInvalid
+	}
+	if state.Revision != expectedRevision {
+		return ErrSecurityRevisionConflict
+	}
 	found := false
 	for _, existing := range state.Rules {
 		if existing.ID == id {

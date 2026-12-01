@@ -35,6 +35,39 @@ func (r *SessionRuntime) SetApprovalMode(mode session.ApprovalMode) error {
 	return sess.SetApprovalMode(mode)
 }
 
+// SetApprovalModeAtRevision applies a mode update only against the current persisted revision.
+func (r *SessionRuntime) SetApprovalModeAtRevision(expectedRevision uint64, mode session.ApprovalMode) (session.SecurityState, error) {
+	if err := validateSecurityMode(mode); err != nil {
+		return session.SecurityState{}, err
+	}
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+
+	sess, err := r.securitySession()
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	if err := sess.SetApprovalModeAtRevision(expectedRevision, mode); err != nil {
+		return session.SecurityState{}, err
+	}
+	return sess.SecurityState(), nil
+}
+
+// RevokeScopedRuleAtRevision applies a revoke only against the current persisted revision.
+func (r *SessionRuntime) RevokeScopedRuleAtRevision(id string, expectedRevision uint64) (session.SecurityState, error) {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+
+	sess, err := r.securitySession()
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	if err := sess.RevokeScopedRuleAtRevision(id, expectedRevision); err != nil {
+		return session.SecurityState{}, err
+	}
+	return sess.SecurityState(), nil
+}
+
 // RevokeScopedRule persists revocation atomically with run snapshot capture and archive.
 func (r *SessionRuntime) RevokeScopedRule(id string) error {
 	r.admissionMu.Lock()

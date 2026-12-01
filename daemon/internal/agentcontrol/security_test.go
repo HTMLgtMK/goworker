@@ -74,6 +74,23 @@ func TestSecurityControlFencesReadsAndMutations(t *testing.T) {
 	}
 }
 
+func TestSecurityControlRejectsAcceptEditsWithoutWriting(t *testing.T) {
+	store := newControlSecurityStore()
+	service, runtime := newSecurityTestService(t, "session-a", store, nil)
+	service.AcquireControl(runtime.ID, "client-a")
+
+	_, err := service.SetApprovalModeAtRevision(runtime.ID, "client-a", 0, session.ApprovalModeAcceptEdits)
+	if !errors.Is(err, ErrApprovalModeNotSupported) {
+		t.Fatalf("SetApprovalModeAtRevision(accept_edits) = %v, want unsupported mode error", err)
+	}
+	if err := service.SetApprovalMode(runtime.ID, "client-a", session.ApprovalModeAcceptEdits); !errors.Is(err, ErrApprovalModeNotSupported) {
+		t.Fatalf("SetApprovalMode(accept_edits) = %v, want unsupported mode error", err)
+	}
+	if got := store.SecurityState(); got.ApprovalMode != session.ApprovalModeManual || got.Revision != 0 {
+		t.Fatalf("unsupported mode changed security state: %+v", got)
+	}
+}
+
 func TestSecurityControlFencesConcurrentTakeover(t *testing.T) {
 	store := newControlSecurityStore()
 	store.writeStarted = make(chan struct{})
