@@ -66,14 +66,48 @@ The `/agent` command runs a ReAct agent with built-in tools:
 - `read_file` — read files with offset/limit
 - `write_file` — write files with auto-mkdir
 
-Command safety (`sandbox`): every `bash` call goes through a structured decision
-chain — `Assess` (risk level benign-reserved + side-effect dimensions) → `Policy` matrix →
-`allow / hitl / deny`. Unknown commands default to HITL confirmation (Unknown ≠
-Safe); regex rules stay deterministic, pre-approval rules (`allow_rules`) only
-soften normal-mode confirmations, and strict/readonly modes hard-deny. Injection
-vectors (subshell, interpreter `-c`, eval) and newline-joined commands are
-flagged. Set `audit_log: true` to append every decision (with the human verdict)
+Command safety (`sandbox`): legacy `bash` policy uses a structured decision
+chain — `Assess` (risk level benign-reserved + side-effect dimensions) → `Policy`
+matrix → `allow / hitl / deny`. Unknown commands default to HITL confirmation
+(Unknown ≠ Safe); regex rules stay deterministic. Injection vectors (subshell,
+interpreter `-c`, eval) and newline-joined commands are flagged. Set
+`sandbox.audit_log: true` to append legacy decisions (including the human verdict)
 to `audit/audit.jsonl`.
+
+Session security stores an approval mode per session: `manual` (default),
+`accept_edits`, or `auto`; the value is independent of `sandbox.mode`. The policy
+engine defines all three, but the current ACP control plane supports setting
+`manual` and `auto` only; it rejects `accept_edits`. `manual` continues through the
+legacy permission path rather than the new session policy engine. The new Auto
+review path is currently wired only for host-bound `bash`; unsupported or
+untrusted tools are denied, not sent to the reviewer. Do not rely on
+`accept_edits` to auto-approve edits. In Auto's new-engine path, hard denies, host
+execution boundaries, and applicable legacy `strict`/`readonly` restrictions take
+precedence over grants and reviewer decisions. A reviewer `allow` permits only the
+current bash call. Force-human operations and reviewer/configuration failures are
+denied in Auto, without a human-approval fallback or persistent grant.
+
+The `reviewer` configuration is independent of `llm`: it does not inherit the
+agent's provider or model. When omitted, review is disabled; Auto bash calls that
+need review fail closed. If configured with a remote endpoint, the bash command
+text being reviewed leaves the machine. Configure only an endpoint whose data
+handling is acceptable; avoid sending sensitive commands to an untrusted provider.
+`max_input_bytes` checks the operation before the provider call. `max_output_bytes`
+checks the response after the provider returns; it is not a transport-level response
+size cap. Provider calls also have a configured timeout and concurrency limit.
+
+Legacy `sandbox.mode` values (`normal`, `auto`, `strict`, `readonly`, `off`) are
+not session approval modes. `sandbox.mode: off` bypasses the legacy `Evaluate`
+policy used by the current Manual permission path, so Manual is not protected by
+the new session engine's hard-deny/host-boundary checks in that configuration.
+The new Auto bash path uses the session engine and does not inherit this legacy
+off bypass. Old `sandbox.allow_rules` and `sandbox.tool_allow_rules` are not
+automatically applied to sessions. The daemon's capability-gated ACP control
+currently accepts `manual` and `auto` mode changes, exposes session state and rule
+listing/revocation, plus read-only legacy-rule preview; `accept_edits` is rejected and
+importing legacy rules is not implemented. Complete CLI and Android mode/rule-
+management flows are not yet supported. This policy layer is not an OS sandbox:
+tools/hosts must enforce real filesystem, network, and device boundaries.
 
 Multiple LLM providers are supported per config (`llm.providers.<name>.type`: `openai` or `anthropic`, with `auth_type`/`max_tokens`/thinking options for Anthropic); `/model` edits the default one.
 
@@ -178,6 +212,37 @@ provided.
 
 (This sample is pinned by a test — `TestReadmeSampleConfigParses` — so it can't
 drift away from what the loader actually accepts.)
+
+Optional independent security reviewer configuration (example limits are explicit,
+not defaults):
+
+```yaml
+reviewer:
+  provider:
+    type: openai
+    endpoint: https://review.example/v1
+    api_key: "<review-provider-key>"
+    models:
+      security-reviewer:
+        context_window: 8192
+        thinking:
+          request_mode: auto
+          effort: medium
+  model: security-reviewer
+  timeout_seconds: 15
+  max_input_bytes: 4096
+  max_output_bytes: 1024
+  max_concurrent: 2
+```
+
+The selected `reviewer.model` must exist under `reviewer.provider.models`. Keep
+credentials out of checked-in files. The current runtime calls this reviewer only
+for unresolved Auto bash operations bound to a host executor; external tools that
+lack a trusted capability are denied instead. The endpoint receives the bash command
+text, so treat remote review as data outbound and choose an endpoint accordingly.
+`max_output_bytes` is checked after the provider returns and does not cap response
+transfer size.
+
 Dispatcher (`docs/dispatcher.md`, `dispatch.enabled: true` in config.yaml):
 - `/dispatch <prompt>` — queue a task: git repo → code task (mandatory worktree isolation, commits collected via `BaseCommit..HEAD`); otherwise general task (no git needed)
 - `/dispatch @claude <prompt>` — target a specific worker; `ls/show/approve/complete/reject/cancel` manage the lifecycle

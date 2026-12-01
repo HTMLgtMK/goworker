@@ -132,7 +132,7 @@ User Input → system prompt + tools → LLM
 
 最大 15 轮迭代。工具集可扩展：默认内置 bash、read_file、write_file，插件可通过 Hub 注册额外工具。
 
-### 命令与工具安全层（sandbox）
+### 旧全局命令与工具策略（sandbox）
 
 bash 工具执行前经结构化决策链路（`ai-sandbox` 独立 module）；MCP、sys 和显式注册的外部工具通过 `core.Tool.Metadata` 接入同一策略：
 
@@ -147,6 +147,16 @@ bash 工具执行前经结构化决策链路（`ai-sandbox` 独立 module）；M
 - **HardDeny 独立于风险等级**：denylist 命中直接拒绝，即使分类为 critical 也不进入 HITL；bash 的 `allow_rules` 与外部工具 `tool_allow_rules` 分开。
 - 注入向量检测（命令替换/子shell/解释器 `-c`/eval/heredoc）与换行拆分封堵绕过。
 - 审计：`audit_log: true` 时每次决策（含用户最终选择）落 `audit/audit.jsonl`，是未来模型训练数据。
+
+### Session 安全决策（独立于 sandbox.mode）
+
+session 审批状态类型包含 `manual`、`accept_edits`、`auto`，新 session 默认 `manual`。它与旧全局 `sandbox.mode` 是两个独立维度：旧 `normal`/`auto`/`off` 不映射成 session 模式。当前 ACP 控制面只允许设置 `manual` 和 `auto`，会拒绝 `accept_edits`。Manual 仍走旧权限审批路径，其中 `sandbox.mode=off` 会绕过 legacy `Evaluate` 策略；因此不能把 Manual 描述成受新 session engine 的 hard deny/宿主边界保护。Auto 新路径独立执行 session engine，不继承 legacy `off` 绕过；`strict`/`readonly` 的适用拒绝限制仍优先于 Auto 的授权和 reviewer。
+
+新 reviewer 流程当前仅接入 Auto 下的 host-bound bash：bash 身份未绑定到宿主执行器时拒绝；外部工具缺少可信能力时也拒绝，不送 reviewer。Auto 决策顺序是输入/能力校验、hard deny 与宿主执行边界、适用的 legacy strict/readonly 限制、风险/effects 下限、force-human、当前 session 授权与确定性策略，最后才是 reviewer。只有策略要求复核的 bash 命令文本会发给 reviewer；reviewer allow 仅许可当次调用，不建立授权或覆盖前置拒绝。reviewer 缺配置、错误、超时、取消或无效输出均 fail closed，不回退人工审批。
+
+reviewer 用顶层 `reviewer` 独立配置，不会继承 agent 的 `llm` provider/model。Auto 触发审查时只将待审查的 bash 命令文本发送到 reviewer endpoint；远端 endpoint 可能处理或留存该内容，配置前应确认其数据政策。`max_input_bytes` 在 provider 调用前校验输入；`max_output_bytes` 仅在 provider 返回后检查响应大小，不是传输层硬上限。provider 调用还有 `timeout_seconds` 和 `max_concurrent` 限制。省略 reviewer 配置即禁用 review，Auto 中需要 reviewer 的 bash 命令会被拒绝。
+
+旧 `sandbox.allow_rules` 与 `sandbox.tool_allow_rules` 不自动授予 session 权限。daemon 当前 capability-gated ACP 控制面支持查询安全状态、设置 `manual`/`auto`、查看/撤销 session 规则，以及只读预览旧规则；设置 `accept_edits` 会被拒绝，逐条导入功能尚未实现，预览项不表示已授权。完整 CLI 与 Android 模式/规则管理流程尚未得到支持验证。session 安全控制不是 OS 进程沙箱，也不提供容器/seccomp 隔离；文件、网络、设备的实际执行限制仍由宿主/工具落实。
 
 ---
 
