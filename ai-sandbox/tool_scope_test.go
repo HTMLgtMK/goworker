@@ -7,15 +7,16 @@ import (
 )
 
 func TestNetworkCapabilityRequiresTargetWithinExactOrigin(t *testing.T) {
-	networkScope, err := NewNetworkOriginScope("https://api.example")
+	networkScope, err := NewPublicNetworkOriginScope("https://api.example")
 	if err != nil {
-		t.Fatalf("NewNetworkOriginScope: %v", err)
+		t.Fatalf("NewPublicNetworkOriginScope: %v", err)
 	}
 	scope, err := NewToolScope(networkScope)
 	if err != nil {
 		t.Fatalf("NewToolScope: %v", err)
 	}
-	capability, err := NewTrustedToolCapability("external.read", scope, RiskLow, Effects(EffectNetwork), false)
+	capability, err := NewTrustedToolCapability("external.read", scope, RiskLow, Effects(EffectNetwork), false,
+		WithTrustedNetworkMethods(HTTPMethodGET))
 	if err != nil {
 		t.Fatalf("NewTrustedToolCapability: %v", err)
 	}
@@ -26,7 +27,7 @@ func TestNetworkCapabilityRequiresTargetWithinExactOrigin(t *testing.T) {
 		targets  []ToolTarget
 		wantDeny bool
 	}{
-		{name: "allowed origin", targets: []ToolTarget{{Kind: TargetNetworkURL, Value: "https://api.example/v1/data"}}},
+		{name: "allowed origin", targets: []ToolTarget{{Kind: TargetNetworkURL, Value: "https://api.example/v1/data", Method: HTTPMethodGET}}},
 		{name: "missing target", wantDeny: true},
 		{name: "different host", targets: []ToolTarget{{Kind: TargetNetworkURL, Value: "https://evil.example/data"}}, wantDeny: true},
 		{name: "host prefix confusion", targets: []ToolTarget{{Kind: TargetNetworkURL, Value: "https://api.example.evil.test/data"}}, wantDeny: true},
@@ -64,7 +65,8 @@ func TestFileCapabilityRequiresCanonicalPathWithinRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewToolScope: %v", err)
 	}
-	capability, err := NewTrustedToolCapability("filesystem.read", scope, RiskLow, Effects(EffectFileRead), false)
+	capability, err := NewTrustedToolCapability("filesystem.read", scope, RiskLow, Effects(EffectFileRead), false,
+		WithTrustedFileOperations(FileOperationRead))
 	if err != nil {
 		t.Fatalf("NewTrustedToolCapability: %v", err)
 	}
@@ -75,7 +77,7 @@ func TestFileCapabilityRequiresCanonicalPathWithinRoot(t *testing.T) {
 		target   ToolTarget
 		wantDeny bool
 	}{
-		{name: "inside workspace", target: ToolTarget{Kind: TargetFilePath, Value: filepath.Join(workspace, "notes.txt")}},
+		{name: "inside workspace", target: ToolTarget{Kind: TargetFilePath, Value: filepath.Join(workspace, "notes.txt"), Operation: FileOperationRead}},
 		{name: "outside workspace", target: ToolTarget{Kind: TargetFilePath, Value: filepath.Join(outside, "secret.txt")}, wantDeny: true},
 		{name: "sibling prefix is outside", target: ToolTarget{Kind: TargetFilePath, Value: filepath.Join(base, "workspace-other", "secret.txt")}, wantDeny: true},
 		{name: "relative traversal is unverifiable", target: ToolTarget{Kind: TargetFilePath, Value: "../outside/secret.txt"}, wantDeny: true},
@@ -114,7 +116,8 @@ func TestFileCapabilityRejectsSymlinkEscape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewToolScope: %v", err)
 	}
-	capability, err := NewTrustedToolCapability("filesystem.read", scope, RiskLow, Effects(EffectFileRead), false)
+	capability, err := NewTrustedToolCapability("filesystem.read", scope, RiskLow, Effects(EffectFileRead), false,
+		WithTrustedFileOperations(FileOperationRead))
 	if err != nil {
 		t.Fatalf("NewTrustedToolCapability: %v", err)
 	}
@@ -143,7 +146,8 @@ func TestResourceEffectsRequireMatchingScopesAndTargets(t *testing.T) {
 		t.Fatal("NewTrustedToolCapability accepted network effects without a network scope")
 	}
 
-	capability, err := NewTrustedToolCapability("filesystem.read", scope, RiskLow, Effects(EffectFileRead), false)
+	capability, err := NewTrustedToolCapability("filesystem.read", scope, RiskLow, Effects(EffectFileRead), false,
+		WithTrustedFileOperations(FileOperationRead))
 	if err != nil {
 		t.Fatalf("NewTrustedToolCapability: %v", err)
 	}
@@ -160,7 +164,7 @@ func TestMixedResourceEffectsRequireBothScopedTargets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFilesystemPathScope: %v", err)
 	}
-	networkScope, err := NewNetworkOriginScope("https://api.example")
+	networkScope, err := NewPublicNetworkOriginScope("https://api.example")
 	if err != nil {
 		t.Fatalf("NewNetworkOriginScope: %v", err)
 	}
@@ -168,15 +172,16 @@ func TestMixedResourceEffectsRequireBothScopedTargets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewToolScope: %v", err)
 	}
-	capability, err := NewTrustedToolCapability("external.fetch", scope, RiskLow, Effects(EffectFileRead|EffectNetwork), false)
+	capability, err := NewTrustedToolCapability("external.fetch", scope, RiskLow, Effects(EffectFileRead|EffectNetwork), false,
+		WithTrustedFileOperations(FileOperationRead), WithTrustedNetworkMethods(HTTPMethodGET))
 	if err != nil {
 		t.Fatalf("NewTrustedToolCapability: %v", err)
 	}
 	request := scopeTestRequest(capability)
 	request.DeclaredMetadata = map[string]string{ToolMetadataRiskLevel: "low"}
 	request.Targets = []ToolTarget{
-		{Kind: TargetFilePath, Value: filepath.Join(workspace, "cache.json")},
-		{Kind: TargetNetworkURL, Value: "https://api.example/v1/data"},
+		{Kind: TargetFilePath, Value: filepath.Join(workspace, "cache.json"), Operation: FileOperationRead},
+		{Kind: TargetNetworkURL, Value: "https://api.example/v1/data", Method: HTTPMethodGET},
 	}
 	outcome, err := NewEngine().Decide(request, newScopeTestSnapshot(t))
 	assertScopeOutcome(t, outcome, err, false)

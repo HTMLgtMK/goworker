@@ -75,6 +75,19 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 		return outcome, nil
 	}
 
+	assessment.Level = level
+	outcome.Assessment = assessment
+	if matchesSessionResourceGrant(request, assessment, snapshot) {
+		outcome.Decision = EngineAllow
+		outcome.ReasonCode = "session_resource_grant"
+		return outcome, nil
+	}
+	if snapshot.approvalMode == ApprovalModeAcceptEdits && isAcceptEditsWorkspaceEdit(request, assessment) {
+		outcome.Decision = EngineAllow
+		outcome.ReasonCode = "accept_edits_workspace_edit"
+		return outcome, nil
+	}
+
 	if level <= RiskLow {
 		outcome.Decision = EngineAllow
 		outcome.ReasonCode = "deterministic_low_risk"
@@ -128,6 +141,7 @@ func assessRequest(request Request, snapshot PolicySnapshot) (RiskAssessment, er
 	if capability.hardDeny {
 		assessment.Reasons = append(assessment.Reasons, Reason{Code: "host_tool_hard_deny", Detail: "host policy denies this tool"})
 	}
+	assessment = assessResourceOperations(request, assessment)
 	return assessment, nil
 }
 

@@ -61,12 +61,41 @@ const (
 	TargetNetworkURL TargetKind = "network_url"
 )
 
-// ToolTarget identifies the concrete resource used by a host-adapted invocation.
-// The host adapter must derive it from the same validated arguments passed to Execute
-// and re-check the target at the side-effect boundary to avoid substitution and TOCTOU.
+// FileOperation identifies a host-attested filesystem operation.
+type FileOperation string
+
+// HTTPMethod identifies a host-attested HTTP method.
+type HTTPMethod string
+
+const (
+	FileOperationRead   FileOperation = "read"
+	FileOperationCreate FileOperation = "create"
+	FileOperationModify FileOperation = "modify"
+	FileOperationDelete FileOperation = "delete"
+	FileOperationMove   FileOperation = "move"
+	FileOperationChmod  FileOperation = "chmod"
+
+	HTTPMethodGET     HTTPMethod = "GET"
+	HTTPMethodHEAD    HTTPMethod = "HEAD"
+	HTTPMethodPOST    HTTPMethod = "POST"
+	HTTPMethodPUT     HTTPMethod = "PUT"
+	HTTPMethodPATCH   HTTPMethod = "PATCH"
+	HTTPMethodDELETE  HTTPMethod = "DELETE"
+	HTTPMethodOPTIONS HTTPMethod = "OPTIONS"
+	HTTPMethodCONNECT HTTPMethod = "CONNECT"
+	HTTPMethodTRACE   HTTPMethod = "TRACE"
+)
+
+// ToolTarget identifies the concrete resource and operation used by a host-adapted
+// invocation. The host adapter must derive these fields from the same validated
+// arguments passed to Execute and re-check them at the side-effect boundary to avoid
+// substitution and TOCTOU. This decision package is not an OS sandbox.
 type ToolTarget struct {
-	Kind  TargetKind
-	Value string
+	Kind           TargetKind
+	Value          string
+	SecondaryValue string
+	Operation      FileOperation
+	Method         HTTPMethod
 }
 
 // TargetScope is a validated filesystem root or network origin. Its fields are
@@ -77,6 +106,8 @@ type TargetScope struct {
 	scheme string
 	host   string
 	port   string
+	public bool
+	exact  bool
 }
 
 // ToolScope is an immutable set of resource bounds for a trusted tool capability.
@@ -105,6 +136,16 @@ func NewFilesystemPathScope(root string) (TargetScope, error) {
 		return TargetScope{}, fmt.Errorf("sandbox: filesystem scope root is not a directory")
 	}
 	return TargetScope{kind: TargetFilePath, root: filepath.Clean(canonical)}, nil
+}
+
+// NewFilesystemPathTargetScope constructs an exact target bound, including paths
+// that do not exist yet. The host must repeat canonicalization at execution time.
+func NewFilesystemPathTargetScope(target string) (TargetScope, error) {
+	canonical, err := resolveTargetPath(target)
+	if err != nil {
+		return TargetScope{}, fmt.Errorf("sandbox: resolve filesystem target scope: %w", err)
+	}
+	return TargetScope{kind: TargetFilePath, root: canonical, exact: true}, nil
 }
 
 // NewNetworkOriginScope constructs a scope for one exact HTTP(S) origin.
@@ -140,12 +181,16 @@ func (s TargetScope) key() (string, error) {
 		if s.root == "" || !filepath.IsAbs(s.root) {
 			return "", fmt.Errorf("sandbox: invalid filesystem target scope")
 		}
-		return string(s.kind) + ":" + filepath.Clean(s.root), nil
+		return string(s.kind) + ":" + filepath.Clean(s.root) + ":" + fmt.Sprint(s.exact), nil
 	case TargetNetworkURL:
 		if s.scheme == "" || s.host == "" || s.port == "" {
 			return "", fmt.Errorf("sandbox: invalid network target scope")
 		}
-		return strings.Join([]string{string(s.kind), s.scheme, s.host, s.port}, ":"), nil
+		public := "private"
+		if s.public {
+			public = "public"
+		}
+		return strings.Join([]string{string(s.kind), s.scheme, s.host, s.port, public}, ":"), nil
 	default:
 		return "", fmt.Errorf("sandbox: invalid target scope kind %q", s.kind)
 	}
@@ -164,26 +209,37 @@ func (s ToolScope) hasKind(kind TargetKind) bool {
 	return false
 }
 
+// SessionResourceScope is one host-validated resource bound for a session grant.
+// File and network operations are explicit; an empty operation list grants nothing.
+type SessionResourceScope struct {
+	Scope          TargetScope
+	FileOperations []FileOperation
+	NetworkMethods []HTTPMethod
+}
+
 // SessionAllowRule is a validated authorization scoped to exactly one session.
 type SessionAllowRule struct {
-	ID            string
-	SessionID     string
-	ToolIdentity  string
-	CommandTokens []string
-	MaxRisk       RiskLevel
-	Effects       Effects
-	Scope         string
+	ID             string
+	SessionID      string
+	ToolIdentity   string
+	CommandTokens  []string
+	MaxRisk        RiskLevel
+	Effects        Effects
+	Scope          string
+	ResourceScopes []SessionResourceScope
 }
 
 // TrustedToolCapability is created by a host-side registry/adapter, never by parsing
 // client metadata. Its fields are private so declarations cannot be cast into trust.
 type TrustedToolCapability struct {
-	identity   string
-	scope      ToolScope
-	risk       RiskLevel
-	effects    Effects
-	forceHuman bool
-	hardDeny   bool
+	identity       string
+	scope          ToolScope
+	risk           RiskLevel
+	effects        Effects
+	fileOperations []FileOperation
+	networkMethods []HTTPMethod
+	forceHuman     bool
+	hardDeny       bool
 }
 
 // TrustedCapabilityOption adjusts a host-created trusted capability.
@@ -223,6 +279,9 @@ func NewTrustedToolCapability(identity string, scope ToolScope, risk RiskLevel, 
 		if option != nil {
 			option(&capability)
 		}
+	}
+	if err := validateCapabilityOperations(capability); err != nil {
+		return TrustedToolCapability{}, err
 	}
 	return capability, nil
 }
@@ -410,6 +469,11 @@ func cloneSessionRules(source []SessionAllowRule) []SessionAllowRule {
 	for i, rule := range source {
 		copy[i] = rule
 		copy[i].CommandTokens = append([]string(nil), rule.CommandTokens...)
+		copy[i].ResourceScopes = append([]SessionResourceScope(nil), rule.ResourceScopes...)
+		for j := range copy[i].ResourceScopes {
+			copy[i].ResourceScopes[j].FileOperations = append([]FileOperation(nil), rule.ResourceScopes[j].FileOperations...)
+			copy[i].ResourceScopes[j].NetworkMethods = append([]HTTPMethod(nil), rule.ResourceScopes[j].NetworkMethods...)
+		}
 	}
 	return copy
 }
@@ -421,6 +485,9 @@ func validateSessionRule(sessionID string, rule SessionAllowRule) error {
 	if strings.TrimSpace(rule.ToolIdentity) == "" && len(rule.CommandTokens) == 0 {
 		return fmt.Errorf("tool identity or command scope is required")
 	}
+	if len(rule.ResourceScopes) > 0 && strings.TrimSpace(rule.ToolIdentity) == "" {
+		return fmt.Errorf("typed resource grants require a tool identity")
+	}
 	for _, token := range rule.CommandTokens {
 		if strings.TrimSpace(token) == "" {
 			return fmt.Errorf("command scope contains an empty token")
@@ -431,6 +498,14 @@ func validateSessionRule(sessionID string, rule SessionAllowRule) error {
 	}
 	if !validEffects(rule.Effects) {
 		return fmt.Errorf("invalid effects %d", rule.Effects)
+	}
+	for _, scope := range rule.ResourceScopes {
+		if err := validateSessionResourceScope(scope); err != nil {
+			return err
+		}
+		if !sessionResourceEffectsMatch(rule.Effects, scope) {
+			return fmt.Errorf("session resource effects do not cover granted operations")
+		}
 	}
 	return nil
 }
@@ -494,9 +569,25 @@ func validateToolTargets(targets []ToolTarget, capability TrustedToolCapability)
 				return wrapTargetScopeError("target_invalid", "invalid filesystem target", err)
 			}
 			for _, scope := range capability.scope.targets {
-				if scope.kind == TargetFilePath && pathWithin(scope.root, canonical) {
+				if scope.kind == TargetFilePath && scopeContainsFilesystemTarget(scope, canonical) {
 					matched = true
 					break
+				}
+			}
+			if target.SecondaryValue != "" {
+				secondary, err := resolveTargetPath(target.SecondaryValue)
+				if err != nil {
+					return wrapTargetScopeError("target_invalid", "invalid secondary filesystem target", err)
+				}
+				secondaryMatched := false
+				for _, scope := range capability.scope.targets {
+					if scope.kind == TargetFilePath && scopeContainsFilesystemTarget(scope, secondary) {
+						secondaryMatched = true
+						break
+					}
+				}
+				if !secondaryMatched {
+					return newTargetScopeError("target_out_of_scope", "secondary target is outside trusted tool scope")
 				}
 			}
 			seenFile = true
