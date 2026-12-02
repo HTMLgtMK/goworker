@@ -12,9 +12,11 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
+	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-sandbox"
 	aisession "github.com/tinguo/goworker/ai-session"
+	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
@@ -62,6 +64,58 @@ func (p *AgentPlugin) ensureAISessionManager() error {
 	return nil
 }
 
+type initialApprovalModeKey struct{}
+
+// DefaultApprovalMode returns the effective default used for a new session.
+func (p *AgentPlugin) DefaultApprovalMode() (session.ApprovalMode, error) {
+	return p.initialApprovalMode("")
+}
+
+// DefaultApprovalModeWriteAvailable reports whether config updates can be persisted.
+func (p *AgentPlugin) DefaultApprovalModeWriteAvailable() bool {
+	return p != nil && p.hub != nil && p.hub.UpdateConfig != nil
+}
+
+// SetDefaultApprovalMode atomically persists the default for future sessions.
+func (p *AgentPlugin) SetDefaultApprovalMode(mode session.ApprovalMode) (session.ApprovalMode, error) {
+	if mode != session.ApprovalModeManual && mode != session.ApprovalModeAuto {
+		return "", fmt.Errorf("agent: unsupported default approval mode %q", mode)
+	}
+	if !p.DefaultApprovalModeWriteAvailable() {
+		return "", fmt.Errorf("agent: configuration update unavailable")
+	}
+	cfg, err := p.hub.UpdateConfig(func(cfg *runtimeconfig.Config) error {
+		cfg.Session.DefaultApprovalMode = string(mode)
+		return cfg.Session.ValidateDefaultApprovalMode()
+	})
+	if err != nil {
+		return "", fmt.Errorf("agent: update default approval mode: %w", err)
+	}
+	if cfg == nil || cfg.Session.DefaultApprovalMode != string(mode) {
+		return "", fmt.Errorf("agent: invalid committed default approval mode")
+	}
+	return mode, nil
+}
+
+func (p *AgentPlugin) initialApprovalMode(override session.ApprovalMode) (session.ApprovalMode, error) {
+	mode := override
+	if mode == "" {
+		if cfg := p.configSnapshot(); cfg != nil {
+			if err := cfg.Session.ValidateDefaultApprovalMode(); err != nil {
+				return "", err
+			}
+			mode = session.ApprovalMode(cfg.Session.DefaultApprovalMode)
+		}
+	}
+	if mode == "" {
+		mode = session.ApprovalModeManual
+	}
+	if mode != session.ApprovalModeManual && mode != session.ApprovalModeAuto {
+		return "", fmt.Errorf("agent: unsupported initial approval mode %q", mode)
+	}
+	return mode, nil
+}
+
 func (p *AgentPlugin) initializeAISession(ctx context.Context, managed aisession.Session) (func() error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -73,6 +127,11 @@ func (p *AgentPlugin) initializeAISession(ctx context.Context, managed aisession
 	st, err := p.repo.Open(id)
 	if err != nil {
 		return nil, fmt.Errorf("agent: open managed session %s: %w", id, err)
+	}
+	if mode, ok := ctx.Value(initialApprovalModeKey{}).(session.ApprovalMode); ok && mode != session.ApprovalModeManual {
+		if err := st.SetApprovalMode(mode); err != nil {
+			return nil, errors.Join(fmt.Errorf("agent: initialize approval mode: %w", err), p.repo.CloseSession(id))
+		}
 	}
 	if st.Archived() {
 		_ = p.repo.CloseSession(id)
@@ -129,14 +188,34 @@ func (p *AgentPlugin) CreateBoundSessionForConnection(cwd, connectionID string) 
 	if connectionID == "" {
 		return "", fmt.Errorf("agent: connection ID is required for scoped session creation")
 	}
-	if p.repo == nil {
-		return p.createInMemoryBoundSession(cwd, connectionID)
+	return p.CreateBoundSessionFromDraft(cwd, connectionID, agentcontrol.SessionDraft{})
+}
+
+// CreateBoundSessionFromDraft applies all draft options before publishing the new session.
+func (p *AgentPlugin) CreateBoundSessionFromDraft(cwd, connectionID string, draft agentcontrol.SessionDraft) (string, error) {
+	if connectionID == "" {
+		return "", fmt.Errorf("agent: connection ID is required for scoped session creation")
 	}
-	id, _, err := p.createBoundSessionWithConnection(cwd, p.currentResources(), connectionID, false)
+	mode, err := p.initialApprovalMode(draft.ApprovalMode)
+	if err != nil {
+		return "", err
+	}
+	if p.repo == nil {
+		return p.createInMemoryBoundSessionWithMode(cwd, connectionID, mode)
+	}
+	id, _, err := p.createBoundSessionWithMode(cwd, p.currentResources(), connectionID, false, mode)
 	return id, err
 }
 
 func (p *AgentPlugin) createInMemoryBoundSession(cwd, connectionID string) (string, error) {
+	mode, err := p.initialApprovalMode("")
+	if err != nil {
+		return "", err
+	}
+	return p.createInMemoryBoundSessionWithMode(cwd, connectionID, mode)
+}
+
+func (p *AgentPlugin) createInMemoryBoundSessionWithMode(cwd, connectionID string, mode session.ApprovalMode) (string, error) {
 	declared, err := normalizeSessionCWD(cwd)
 	if err != nil {
 		return "", err
@@ -155,6 +234,7 @@ func (p *AgentPlugin) createInMemoryBoundSession(cwd, connectionID string) (stri
 	}
 	deps.Store, deps.TitleStore, deps.TitleOnce = nil, nil, nil
 	deps.SecurityStore = nil
+	deps.InitialApprovalMode = mode
 	deps.RunJournal, deps.RunEvents, deps.SessionEvent = nil, nil, nil
 	rt := runtimeagent.NewSessionRuntime(id, runtimeagent.NewSession(deps))
 	p.declareSessionCWD(rt, declared)
@@ -199,6 +279,14 @@ func (p *AgentPlugin) createPendingBoundSession(cwd string, resources *sessionRe
 }
 
 func (p *AgentPlugin) createBoundSessionWithConnection(cwd string, resources *sessionResources, connectionID string, pending bool) (string, func() error, error) {
+	mode, err := p.initialApprovalMode("")
+	if err != nil {
+		return "", nil, err
+	}
+	return p.createBoundSessionWithMode(cwd, resources, connectionID, pending, mode)
+}
+
+func (p *AgentPlugin) createBoundSessionWithMode(cwd string, resources *sessionResources, connectionID string, pending bool, mode session.ApprovalMode) (string, func() error, error) {
 	if p.repo == nil {
 		return "", nil, fmt.Errorf("agent: session persistence disabled")
 	}
@@ -225,7 +313,8 @@ func (p *AgentPlugin) createBoundSessionWithConnection(cwd string, resources *se
 		p.lifecycleMu.Lock()
 		defer p.lifecycleMu.Unlock()
 	}
-	created, err := p.aiSessions.Create(context.Background(), aisession.CreateOptions{Metadata: metadata})
+	createCtx := context.WithValue(context.Background(), initialApprovalModeKey{}, mode)
+	created, err := p.aiSessions.Create(createCtx, aisession.CreateOptions{Metadata: metadata})
 	if err != nil {
 		return "", nil, fmt.Errorf("agent: create session: %w", err)
 	}

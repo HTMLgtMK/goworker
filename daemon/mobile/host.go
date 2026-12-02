@@ -172,7 +172,7 @@ func (h *Host) Start() (err error) {
 	appl, err := app.New(
 		app.WithACPConnection(&pipeConn{r: toWorkerR, w: fromWorkerW}),
 		// This pipe is created and owned by this in-process mobile Host; explicitly
-		// retain the trusted local client's provider-management capability.
+		// retain the trusted local client's global config write capability.
 		app.WithACPProviderWriteAuthorizer(func(string) bool { return true }),
 	)
 	assembling = false

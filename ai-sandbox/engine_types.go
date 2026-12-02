@@ -51,13 +51,16 @@ const (
 // Request is one invocation presented to the session security engine.
 // DeclaredMetadata is untrusted tool metadata; it never creates host authorization.
 type Request struct {
-	SessionID         string
-	RunID             string
-	ToolCallID        string
-	ToolName          string
-	Command           string
-	ParameterSummary  string
-	DeclaredMetadata  map[string]string
+	SessionID        string
+	RunID            string
+	ToolCallID       string
+	ToolName         string
+	Command          string
+	ParameterSummary string
+	DeclaredMetadata map[string]string
+	// DeclaredTool is an untrusted external declaration: it can be reviewed but
+	// cannot establish a deterministic allow, a resource scope, or a grant.
+	DeclaredTool      bool
 	Targets           []ToolTarget
 	TrustedCapability TrustedToolCapability
 }
@@ -390,7 +393,7 @@ func (s PolicySnapshot) validate() error {
 	return nil
 }
 
-// Validate checks request identity and requires host-bound trust for external tools.
+// Validate checks request identity and separates trusted capabilities from declared tools.
 func (r Request) Validate(snapshot PolicySnapshot) error {
 	if err := snapshot.validate(); err != nil {
 		return err
@@ -403,8 +406,17 @@ func (r Request) Validate(snapshot PolicySnapshot) error {
 		return fmt.Errorf("sandbox: request session does not match policy snapshot")
 	}
 	if r.ToolName == "bash" {
+		if r.DeclaredTool {
+			return fmt.Errorf("sandbox: bash cannot be a declared external tool")
+		}
 		if strings.TrimSpace(r.Command) == "" {
 			return fmt.Errorf("sandbox: command request is empty")
+		}
+		return nil
+	}
+	if r.DeclaredTool {
+		if r.TrustedCapability.identity != "" || len(r.Targets) != 0 || strings.TrimSpace(r.ParameterSummary) == "" {
+			return fmt.Errorf("sandbox: invalid declared tool review request")
 		}
 		return nil
 	}

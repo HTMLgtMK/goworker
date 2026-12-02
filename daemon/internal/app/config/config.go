@@ -357,6 +357,13 @@ func (c *Config) SetField(key, value string) error {
 			return fmt.Errorf("无效 inject_budget_ratio: %s（应为 0-1 的比例，如 0.15）", value)
 		}
 		c.Memory.InjectBudgetRatio = f
+	case "session.default_approval_mode":
+		candidate := c.Session
+		candidate.DefaultApprovalMode = value
+		if err := candidate.ValidateDefaultApprovalMode(); err != nil {
+			return err
+		}
+		c.Session = candidate
 	case "session.dir":
 		c.Session.Dir = value
 	case "session.enabled":
@@ -366,7 +373,7 @@ func (c *Config) SetField(key, value string) error {
 		}
 		c.Session.Enabled = b
 	default:
-		valid := "frontend.stdin.theme, frontend.web.{entry,port,host,workspace}, llm.current.{provider,model}, llm.providers.<name>.{type,endpoint,api_key,auth_type}, llm.providers.<name>.models.<model>.{display_name,context_window,max_tokens,thinking.request_mode,thinking.effort}, llm.compress_at, llm.compact_keep, llm.max_iterations, llm.thinking.show, sandbox.mode, sandbox.allowed_work_dir, log.level, log.file, log.max_size_mb, log.max_age_days, memory.dir, memory.enabled, memory.task_keep, memory.task_inject_n, memory.ltm_inject_top_k, memory.ltm_extract, session.dir, session.enabled, memory.inject_budget_ratio"
+		valid := "frontend.stdin.theme, frontend.web.{entry,port,host,workspace}, llm.current.{provider,model}, llm.providers.<name>.{type,endpoint,api_key,auth_type}, llm.providers.<name>.models.<model>.{display_name,context_window,max_tokens,thinking.request_mode,thinking.effort}, llm.compress_at, llm.compact_keep, llm.max_iterations, llm.thinking.show, sandbox.mode, sandbox.allowed_work_dir, log.level, log.file, log.max_size_mb, log.max_age_days, memory.dir, memory.enabled, memory.task_keep, memory.task_inject_n, memory.ltm_inject_top_k, memory.ltm_extract, session.dir, session.enabled, session.default_approval_mode, memory.inject_budget_ratio"
 		return fmt.Errorf("未知配置项: %s（可用: %s）", key, valid)
 	}
 	return nil
@@ -549,8 +556,12 @@ func Load(path string) *Config {
 		slog.Error("config: invalid LLM configuration", "err", err)
 		return nil
 	}
-	if err := cfg.Reviewer.Validate(); err != nil {
+	if err := cfg.Reviewer.ValidateWithLLM(cfg.LLM); err != nil {
 		slog.Error("config: invalid reviewer configuration", "err", err)
+		return nil
+	}
+	if err := cfg.Session.ValidateDefaultApprovalMode(); err != nil {
+		slog.Error("config: invalid session configuration", "err", err)
 		return nil
 	}
 	if err := cfg.Dispatch.Validate(); err != nil {
@@ -562,7 +573,10 @@ func Load(path string) *Config {
 
 // Save 原子写入配置文件：先写临时文件再 rename，避免 crash 丢数据。
 func Save(cfg *Config, path string) error {
-	if err := cfg.Reviewer.Validate(); err != nil {
+	if err := cfg.Session.ValidateDefaultApprovalMode(); err != nil {
+		return fmt.Errorf("config: invalid session configuration: %w", err)
+	}
+	if err := cfg.Reviewer.ValidateWithLLM(cfg.LLM); err != nil {
 		return fmt.Errorf("config: invalid reviewer configuration: %w", err)
 	}
 	data, err := yaml.Marshal(cfg)

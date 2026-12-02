@@ -18,14 +18,17 @@ import (
 	dispatch "github.com/tinguo/goworker/ai-dispatch"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
+	"github.com/tinguo/goworker/ai-runtime/middlewares"
+	"github.com/tinguo/goworker/ai-runtime/reviewer"
+	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-sandbox"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
 // ACPWorkerDeps 是 worker 模式的最小装配输入。
 type ACPWorkerDeps struct {
-	Config                  *runtimeconfig.Config
-	AuditDir                string // sandbox 审计目录（可空）
+	Config   *runtimeconfig.Config
+	AuditDir string // sandbox 审计目录（可空）
 	// Nil disables persistent Allow always for worker sessions.
 	SecurityStoreForSession func(sessionID string) runtimeagent.SecurityStateStore
 }
@@ -34,11 +37,12 @@ type ACPWorkerDeps struct {
 type acpWorker struct {
 	deps ACPWorkerDeps
 
-	mu          sync.Mutex
-	runMu       sync.Mutex // serializes Session.Run calls
-	sessions    map[string]*runtimeagent.Session
-	caller      DeviceCaller           // client-ward 调用通道（dispatch.Server），nil = 未知
-	deviceTools []DeviceToolDescriptor // 探测到的客户端设备工具（连接级，一次探测全会话复用）
+	mu              sync.Mutex
+	runMu           sync.Mutex // serializes Session.Run calls
+	sessions        map[string]*runtimeagent.Session
+	caller          DeviceCaller           // client-ward 调用通道（dispatch.Server），nil = 未知
+	deviceTools     []DeviceToolDescriptor // 探测到的客户端设备工具（连接级，一次探测全会话复用）
+	reviewerLimiter *reviewer.Limiter
 }
 
 // ServeACPWorker 在给定连接上服务 ACP worker 协议，返回 Server 便于测试与关闭。
@@ -82,29 +86,60 @@ func (w *acpWorker) setSession(sessionID, cwd string) {
 		if options.DisableDefaultTools {
 			return nil
 		}
-		return runtimeagent.DefaultTools(cfg)
+		return runtimeagent.DefaultTools(cfg, options.HostToolRegistry)
 	}
 	if w.caller != nil && len(w.deviceTools) > 0 {
 		relayed := RelayDeviceTools(w.caller, w.deviceTools)
 		collectTools = func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
 			tools := make([]core.Tool, 0, len(relayed)+3)
 			if !options.DisableDefaultTools {
-				tools = append(tools, runtimeagent.DefaultTools(cfg)...)
+				tools = append(tools, runtimeagent.DefaultTools(cfg, options.HostToolRegistry)...)
 			}
 			return append(tools, relayed...)
 		}
 	}
 
+	if w.reviewerLimiter == nil {
+		limit := runtimeconfig.ReviewerConfig{}.EffectiveLimits().MaxConcurrent
+		if w.deps.Config != nil {
+			limit = w.deps.Config.Reviewer.EffectiveLimits().MaxConcurrent
+		}
+		w.reviewerLimiter = reviewer.NewLimiter(limit)
+	}
+	initialMode := session.ApprovalModeManual
+	if w.deps.Config != nil && w.deps.Config.Session.ValidateDefaultApprovalMode() == nil && w.deps.Config.Session.DefaultApprovalMode == string(session.ApprovalModeAuto) {
+		initialMode = session.ApprovalModeAuto
+	}
 	w.sessions[sessionID] = runtimeagent.NewSession(runtimeagent.SessionDeps{
-		Config:        w.deps.Config,
-		AuditDir:      w.deps.AuditDir,
-		CWD:           cwd,
-		Memory:        nil,
-		CollectTools:  collectTools,
-		NewProvider:   ProviderFactory(acpHTTPClient()),
-		Store:         nil, // worker 会话由调用方管理生命周期，本地不持久化
-		SecurityStore: securityStore,
+		InitialApprovalMode: initialMode,
+		Config:              w.deps.Config,
+		AuditDir:            w.deps.AuditDir,
+		CWD:                 cwd,
+		Memory:              nil,
+		CollectTools:        collectTools,
+		NewProvider:         ProviderFactory(acpHTTPClient()),
+		NewReviewer:         workerReviewerFactory(acpHTTPClient(), w.reviewerLimiter),
+		Store:               nil, // worker 会话由调用方管理生命周期，本地不持久化
+		SecurityStore:       securityStore,
 	})
+}
+
+// workerReviewerFactory keeps a shared limit even when a timed-out provider is still running.
+func workerReviewerFactory(client *http.Client, limiter *reviewer.Limiter) func(*runtimeconfig.Config) (middlewares.AutoReviewer, error) {
+	providerFactory := ReviewerProviderFactory(client)
+	return func(cfg *runtimeconfig.Config) (middlewares.AutoReviewer, error) {
+		provider, err := providerFactory(cfg)
+		if err != nil {
+			return nil, err
+		}
+		limits := cfg.Reviewer.EffectiveLimits()
+		return reviewer.NewWithLimiter(reviewer.Config{
+			Timeout:        time.Duration(limits.TimeoutSeconds) * time.Second,
+			MaxInputBytes:  limits.MaxInputBytes,
+			MaxOutputBytes: limits.MaxOutputBytes,
+			MaxConcurrent:  limits.MaxConcurrent,
+		}, provider, limiter)
+	}
 }
 
 // Run 执行一回合：session/prompt 文本进 Session.Run，token 流映射为 session/update。
@@ -129,9 +164,20 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 		// 策略决定是自动放行还是转给订阅者）。决策失败一律拒绝，见 DecideViaACP。
 		Decide: model.DecideViaACP(ctx, rep, sessionID),
 	}
-	// stdio worker sessions are caller-managed and have no SessionRuntime, so
-	// Run does not record run history here. Preserve the existing error behavior.
-	if _, err := session.Run(ctx, runtimeagent.RunRequest{Input: prompt}, cb); err != nil {
+	// Use the manager's admission path to issue a trusted identity and security snapshot.
+	// This worker has always serialized runs; a short-lived manager preserves that
+	// lifecycle while keeping request cancellation tied to the ACP prompt.
+	manager := runtimeagent.NewSessionManager()
+	defer manager.Close()
+	if err := manager.Register(runtimeagent.NewSessionRuntime(sessionID, session)); err != nil {
+		return "", fmt.Errorf("register worker session: %w", err)
+	}
+	handle, err := manager.StartRun(sessionID, runtimeagent.RunRequest{Input: prompt}, cb)
+	if err != nil {
+		return "", fmt.Errorf("start worker run: %w", err)
+	}
+	if _, err := handle.Wait(ctx); err != nil {
+		_ = manager.CancelRun(sessionID, handle.RunID)
 		return "", err
 	}
 	return protocol.StopEndTurn, nil

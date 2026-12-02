@@ -256,6 +256,11 @@ type SessionConsolidator interface {
 	ConsolidateSession(context.Context, string) error
 }
 
+// DraftSessionCreator creates and initializes a connection's draft before publishing it.
+type DraftSessionCreator interface {
+	CreateBoundSessionFromDraft(cwd, connectionID string, draft agentcontrol.SessionDraft) (string, error)
+}
+
 // ConnectionBoundSessionCreator creates a session and records its lifecycle reference
 // atomically, preventing cleanup from reaping it before the frontend's first run.
 type ConnectionBoundSessionCreator interface {

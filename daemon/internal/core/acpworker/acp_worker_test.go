@@ -209,6 +209,42 @@ func TestACPWorker_SessionSecurityStoreFactoryPersistsScopedRules(t *testing.T) 
 	}
 }
 
+func TestACPWorker_DefaultApprovalMode(t *testing.T) {
+	for _, tc := range []struct {
+		configured string
+		want       runtimesession.ApprovalMode
+	}{
+		{"", runtimesession.ApprovalModeManual},
+		{"manual", runtimesession.ApprovalModeManual},
+		{"auto", runtimesession.ApprovalModeAuto},
+	} {
+		t.Run(tc.configured, func(t *testing.T) {
+			cfg := runtimeconfig.Default()
+			cfg.Session.DefaultApprovalMode = tc.configured
+			worker := &acpWorker{deps: ACPWorkerDeps{Config: cfg}, sessions: make(map[string]*runtimeagent.Session)}
+			worker.SetSession("session", t.TempDir())
+			if got := worker.sessions["session"].SecurityState().ApprovalMode; got != tc.want {
+				t.Fatalf("mode = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestACPWorker_StoredApprovalModeOverridesDefault(t *testing.T) {
+	store, err := runtimesession.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg := runtimeconfig.Default()
+	cfg.Session.DefaultApprovalMode = "auto"
+	worker := &acpWorker{deps: ACPWorkerDeps{Config: cfg, SecurityStoreForSession: func(string) runtimeagent.SecurityStateStore { return store }}, sessions: make(map[string]*runtimeagent.Session)}
+	worker.SetSession("session", t.TempDir())
+	if got := worker.sessions["session"].SecurityState().ApprovalMode; got != runtimesession.ApprovalModeManual {
+		t.Fatalf("stored mode = %q, want manual", got)
+	}
+}
+
 func TestACPWorker_WithoutSecurityStoreDoesNotPersistAllowAlways(t *testing.T) {
 	runtimeCfg := &runtimeconfig.Config{}
 	worker := &acpWorker{

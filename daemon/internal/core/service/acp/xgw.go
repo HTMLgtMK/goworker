@@ -195,6 +195,12 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 	}
 	if fh.sessions != nil {
 		fh.registerXGWMethod(server, XMethodSessionModes, fh.xgwSessionModes)
+		if _, ok := fh.sessions.(defaultApprovalModeSource); ok {
+			fh.registerXGWMethod(server, xgwprotocol.MethodSessionDefaultsGet, fh.xgwSessionDefaultsGet)
+		}
+	}
+	if writer, ok := fh.sessions.(defaultApprovalModeWriter); ok && fh.providerWriteAllowed && writer.DefaultApprovalModeWriteAvailable() {
+		fh.registerXGWMethod(server, xgwprotocol.MethodSessionDefaultsSet, fh.xgwSessionDefaultsSet)
 	}
 	if fh.commands != nil {
 		fh.registerXGWMethod(server, XMethodCommandsList, fh.xgwCommandsList)
@@ -351,10 +357,14 @@ func (h *FrontendHandler) xgwSessionSecurityGet(_ context.Context, params json.R
 	if err != nil {
 		return nil, xgwError("%s: %v", XMethodSessionSecurityGet, err)
 	}
+	persistenceAvailable := false // Unknown sources must not claim durable security state.
+	if source, ok := h.security.(interface{ SecurityPersistenceAvailable(string) bool }); ok {
+		persistenceAvailable = source.SecurityPersistenceAvailable(req.SessionID)
+	}
 	return XSessionSecurityGetResult{
 		Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID,
 		ApprovalMode: SessionApprovalMode(state.ApprovalMode), Revision: state.Revision,
-		PersistenceAvailable: true, Rules: xgwSecurityRules(state.Rules),
+		PersistenceAvailable: persistenceAvailable, Rules: xgwSecurityRules(state.Rules),
 	}, nil
 }
 

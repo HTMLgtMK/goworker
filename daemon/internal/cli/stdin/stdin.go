@@ -384,7 +384,11 @@ func (f *StdinFrontend) createDraftSession() error {
 		sessionID string
 		err       error
 	)
-	if creator, ok := value.(model.ConnectionBoundSessionCreator); ok {
+	if creator, ok := value.(model.DraftSessionCreator); ok {
+		sessionID, err = creator.CreateBoundSessionFromDraft("", f.connectionID, f.binding.Draft())
+	} else if f.binding.Draft().ApprovalMode != "" {
+		return fmt.Errorf("session creation does not support draft approval mode")
+	} else if creator, ok := value.(model.ConnectionBoundSessionCreator); ok {
 		sessionID, err = creator.CreateBoundSessionForConnection("", f.connectionID)
 	} else {
 		sessionID, err = source.CreateBoundSession("")

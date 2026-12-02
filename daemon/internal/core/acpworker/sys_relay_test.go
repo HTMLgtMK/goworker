@@ -227,7 +227,7 @@ func TestRelayDeviceTools_NormalizesLegacyRiskMetadata(t *testing.T) {
 	}{
 		{name: "never preserves legacy bypass", declared: "never", wantRisk: "low"},
 		{name: "mode defaults unknown", declared: "mode", wantRisk: "unclassified", wantGated: true, wantAllowAlwaysKey: true},
-		{name: "always forces hitl without permanent grant", declared: "always", wantRisk: "critical", wantGated: true, wantAlways: true},
+		{name: "always remains approval gated", declared: "always", wantRisk: "critical", wantGated: true, wantAllowAlwaysKey: true},
 		{name: "canonical risk", declared: "elevated", wantRisk: "elevated", wantGated: true, wantAllowAlwaysKey: true},
 		{name: "invalid risk fails closed", declared: "wat", wantRisk: "unclassified", wantGated: true, wantAllowAlwaysKey: true},
 	}

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/tinguo/goworker/ai-acp/protocol"
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
@@ -141,8 +142,13 @@ func (p *AgentPlugin) runJournalStore() *session.RunJournalStore {
 // approval ownership live in agentcontrol.Service; this plugin supplies runtime access.
 
 // SessionSecurityNotificationsAvailable reports whether the revision-fenced ACP approval-mode
-// and scoped-rule revocation methods publish invalidations after successful persistence.
+// and scoped-rule revocation methods publish invalidations after successful updates.
 func (p *AgentPlugin) SessionSecurityNotificationsAvailable() bool { return true }
+
+// SecurityPersistenceAvailable distinguishes volatile mode changes from persistent grants.
+func (p *AgentPlugin) SecurityPersistenceAvailable(sessionID string) bool {
+	return p.control.SecurityPersistenceAvailable(sessionID)
+}
 
 // Session security control methods remain session-scoped and delegate lease fencing to agentcontrol.
 func (p *AgentPlugin) GetSecurityState(sessionID, connectionID string) (session.SecurityState, error) {
@@ -396,7 +402,11 @@ type deviceToolExecutor struct {
 }
 
 func (e deviceToolExecutor) Invoke(ctx context.Context, toolName string, argsJSON []byte) (string, error) {
-	return acpworker.CallDeviceTool(ctx, e.caller, toolName, argsJSON)
+	result, err := acpworker.CallDeviceTool(ctx, e.caller, toolName, argsJSON)
+	if errors.Is(err, protocol.ErrClosed) {
+		return result, errors.Join(runtimeagent.ErrCapabilityConnectionClosed, err)
+	}
+	return result, err
 }
 
 // ClientToolSource returns a lazy device-tool collector for the connection. A failed or

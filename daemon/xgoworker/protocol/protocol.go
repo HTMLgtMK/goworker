@@ -23,6 +23,8 @@ const (
 	MethodSessionTitleSet              = "x-goworker/session/title/set"
 	MethodSessionTitleGenerate         = "x-goworker/session/title/generate"
 	MethodSessionModes                 = "x-goworker/session/modes"
+	MethodSessionDefaultsGet           = "x-goworker/session/defaults/get"
+	MethodSessionDefaultsSet           = "x-goworker/session/defaults/set"
 	MethodCommandsList                 = "x-goworker/commands/list"
 	MethodSessionSecurityGet           = "x-goworker/session/security/get"
 	MethodSessionSecuritySet           = "x-goworker/session/security/set"
@@ -223,6 +225,26 @@ type XSessionTitleGenerateResult struct {
 type XSessionModesResult struct {
 	CurrentModeID  string              `json:"currentModeId"`
 	AvailableModes []SessionModeChoice `json:"availableModes"`
+}
+
+// XSessionDefaultsGetResult reports defaults for newly created sessions, not existing state.
+type XSessionDefaultsGetResult struct {
+	ApprovalMode SessionApprovalMode `json:"approvalMode"`
+}
+
+type XSessionDefaultsSetParams struct {
+	ApprovalMode SessionApprovalMode `json:"approvalMode"`
+}
+
+func (p XSessionDefaultsSetParams) Validate() error {
+	if p.ApprovalMode != SessionApprovalModeManual && p.ApprovalMode != SessionApprovalModeAuto {
+		return fmt.Errorf("x-goworker: approvalMode must be manual or auto")
+	}
+	return nil
+}
+
+type XSessionDefaultsSetResult struct {
+	ApprovalMode SessionApprovalMode `json:"approvalMode"`
 }
 
 type SessionModeChoice struct {
@@ -498,6 +520,8 @@ func Methods() []string {
 		MethodSessionTitleSet,
 		MethodSessionTitleGenerate,
 		MethodSessionModes,
+		MethodSessionDefaultsGet,
+		MethodSessionDefaultsSet,
 		MethodCommandsList,
 		MethodSessionSecurityGet,
 		MethodSessionSecuritySet,

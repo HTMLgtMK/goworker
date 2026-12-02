@@ -42,17 +42,47 @@ func TestReviewerProviderFactoryUsesIndependentReviewerConfig(t *testing.T) {
 	}
 }
 
-func TestReviewerProviderFactoryDoesNotFallBackToPrimary(t *testing.T) {
+func TestReviewerProviderFactoryUsesCurrentChatSelectionByDefault(t *testing.T) {
 	cfg := &runtimeconfig.Config{LLM: runtimeconfig.DefaultLLM()}
+	cfg.LLM.Providers["other"] = runtimeconfig.ProviderConfig{
+		Type: runtimeconfig.ProviderTypeOpenAI, Endpoint: "https://other.example/v1",
+		Models: map[string]runtimeconfig.ModelConfig{"other-model": {}},
+	}
+	factory := ReviewerProviderFactory(&http.Client{})
+	for _, selection := range []runtimeconfig.CurrentConfig{
+		{Provider: "openai", Model: "gpt-4o"},
+		{Provider: "other", Model: "other-model"},
+	} {
+		cfg.LLM.Current = selection
+		provider, err := factory(cfg)
+		if err != nil || provider.Model() != selection.Model {
+			t.Fatalf("selection = %+v, provider = %v, error = %v", selection, provider, err)
+		}
+	}
+	cfg.Reviewer.Model = "incomplete"
+	if provider, err := factory(cfg); err == nil || provider != nil {
+		t.Fatalf("partial reviewer config fell back to chat: %v, %v", provider, err)
+	}
+}
+
+func TestReviewerProviderFactoryUsesRegisteredSelection(t *testing.T) {
+	cfg := &runtimeconfig.Config{LLM: runtimeconfig.DefaultLLM()}
+	chat := cfg.LLM.Providers["openai"]
+	chat.Models["review-model"] = runtimeconfig.ModelConfig{}
+	cfg.LLM.Providers["openai"] = chat
+	cfg.LLM.Providers["other"] = runtimeconfig.ProviderConfig{
+		Type: runtimeconfig.ProviderTypeOpenAI, Endpoint: "https://other.example/v1",
+		Models: map[string]runtimeconfig.ModelConfig{"other-model": {}},
+	}
+	cfg.Reviewer = runtimeconfig.ReviewerConfig{ProviderName: "openai", Model: "review-model"}
+	cfg.LLM.Current = runtimeconfig.CurrentConfig{Provider: "other", Model: "other-model"}
 	provider, err := ReviewerProviderFactory(&http.Client{})(cfg)
-	if err == nil {
-		t.Fatalf("ReviewerProviderFactory returned %T with unconfigured reviewer and configured primary LLM", provider)
+	if err != nil || provider.Model() != "review-model" {
+		t.Fatalf("reviewer = %v, error = %v", provider, err)
 	}
-	if provider != nil {
-		t.Fatalf("provider = %T, want nil on missing reviewer config", provider)
-	}
-	if !strings.Contains(err.Error(), "reviewer provider is not configured") {
-		t.Fatalf("error = %v, want missing reviewer configuration", err)
+	delete(cfg.LLM.Providers, "openai")
+	if provider, err := ReviewerProviderFactory(&http.Client{})(cfg); err == nil || provider != nil {
+		t.Fatalf("missing registered reviewer unexpectedly fell back: %v, %v", provider, err)
 	}
 }
 

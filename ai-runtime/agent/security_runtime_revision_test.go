@@ -51,16 +51,21 @@ func TestRuntimeSecurityRevisionLifecycle(t *testing.T) {
 	}
 }
 
-func TestRuntimeSecurityRequiresPersistentSession(t *testing.T) {
+func TestRuntimeMemorySecurityModeAndPersistentGrants(t *testing.T) {
 	rt := NewSessionRuntime("test", NewSession(SessionDeps{}))
-	if _, err := rt.SecurityState(); !errors.Is(err, ErrSecurityPersistenceUnavailable) {
-		t.Fatalf("state error = %v", err)
+	state, err := rt.SecurityState()
+	if err != nil || state.ApprovalMode != session.ApprovalModeManual || state.Revision != 0 {
+		t.Fatalf("initial state = %+v, error = %v", state, err)
 	}
-	if err := rt.SetApprovalMode(session.ApprovalModeAuto); !errors.Is(err, ErrSecurityPersistenceUnavailable) {
-		t.Fatalf("mode error = %v", err)
+	state, err = rt.SetApprovalModeAtRevision(0, session.ApprovalModeAuto)
+	if err != nil || state.ApprovalMode != session.ApprovalModeAuto || state.Revision != 1 {
+		t.Fatalf("mode state = %+v, error = %v", state, err)
 	}
-	if _, err := rt.SetApprovalModeAtRevision(0, session.ApprovalModeAuto); !errors.Is(err, ErrSecurityPersistenceUnavailable) {
-		t.Fatalf("revision mode error = %v", err)
+	if _, err := rt.SetApprovalModeAtRevision(0, session.ApprovalModeManual); !errors.Is(err, session.ErrSecurityRevisionConflict) {
+		t.Fatalf("stale revision error = %v", err)
+	}
+	if err := rt.SetApprovalMode(session.ApprovalModeManual); err != nil {
+		t.Fatalf("set manual: %v", err)
 	}
 	if _, _, err := rt.AddScopedRuleAtRevision(securityTestScopedRule(), 0); !errors.Is(err, ErrSecurityPersistenceUnavailable) {
 		t.Fatalf("grant error = %v", err)

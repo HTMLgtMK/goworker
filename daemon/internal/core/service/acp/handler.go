@@ -23,10 +23,10 @@ import (
 // Evaluator 执行一条用户输入（装配层通常注入 Engine.Eval）。
 type Evaluator = func(ctx *model.Context, input string) error
 
-// ProviderWriteAuthorizer decides whether one ACP connection may mutate the
-// daemon-wide provider registry. It is independent of session control leases.
-// The authorizer may be called concurrently for accepted connections. A nil
-// authorizer denies provider writes.
+// ProviderWriteAuthorizer decides whether one ACP connection may mutate global
+// configuration, including the provider registry and default approval mode. It is
+// independent of session control leases. A nil authorizer denies config writes.
+// The authorizer may be called concurrently for accepted connections.
 type ProviderWriteAuthorizer func(connectionID string) bool
 
 type sessionSecurityNotificationSource interface {
@@ -74,8 +74,9 @@ type FrontendHandler struct {
 	// control lease 的持有者寻址面,连接退出时经 Close 归还(订阅泵清理与能力
 	// 解绑同钩子)。仅在本连接内自洽,跨连接无意义。
 	connectionID string
-	// providerWriteAllowed is granted once per connection by the transport's
-	// injected authorizer. It never follows from session lease ownership/revision.
+	// providerWriteAllowed governs global config writes for this connection,
+	// including provider management and the default approval mode. It never follows
+	// from session lease ownership/revision.
 	providerWriteAllowed bool
 	// runs 是 x-goworker 扩展协议的消费面(model.RunControlSource,工厂内
 	// 对 sessions type-assert 获得)。nil = 后端无 run control 能力(纯
@@ -716,7 +717,7 @@ func (h *FrontendHandler) Prompt(ctx context.Context, sessionID string, prompt [
 	requestClientID := h.connectionID + "\x00acp-session\x00" + sessionID
 	commandContext := &model.Context{
 		Ctx: agentcontrol.WithProviderWriteAuthorization(
-			agentcontrol.WithClientID(agentcontrol.WithBinding(ctx, requestBinding), requestClientID),
+			agentcontrol.WithSecurityClientID(agentcontrol.WithClientID(agentcontrol.WithBinding(ctx, requestBinding), requestClientID), h.connectionID),
 			h.providerWriteAllowed,
 		),
 		FrontendContext: model.FrontendContext{

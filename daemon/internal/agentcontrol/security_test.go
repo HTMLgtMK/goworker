@@ -148,14 +148,18 @@ func TestSecurityControlIsSessionIsolated(t *testing.T) {
 	}
 }
 
-func TestSecurityControlFailsClosedForMissingOrFailedPersistence(t *testing.T) {
+func TestSecurityControlMemoryModeAndFailedPersistence(t *testing.T) {
 	service, runtime := newSecurityTestService(t, "session-a", nil, nil)
 	service.AcquireControl(runtime.ID, "client-a")
-	if _, err := service.GetSecurityState(runtime.ID, "client-a"); !errors.Is(err, runtimeagent.ErrSecurityPersistenceUnavailable) {
-		t.Fatalf("GetSecurityState without store = %v, want persistence unavailable", err)
+	if err := service.SetApprovalMode(runtime.ID, "client-a", session.ApprovalModeAuto); err != nil {
+		t.Fatalf("SetApprovalMode without store = %v", err)
 	}
-	if err := service.SetApprovalMode(runtime.ID, "client-a", session.ApprovalModeAuto); !errors.Is(err, runtimeagent.ErrSecurityPersistenceUnavailable) {
-		t.Fatalf("SetApprovalMode without store = %v, want persistence unavailable", err)
+	state, err := service.GetSecurityState(runtime.ID, "client-a")
+	if err != nil || state.ApprovalMode != session.ApprovalModeAuto || service.SecurityPersistenceAvailable(runtime.ID) {
+		t.Fatalf("volatile state = %+v, err = %v", state, err)
+	}
+	if err := service.RevokeScopedRule(runtime.ID, "client-a", "rule"); !errors.Is(err, runtimeagent.ErrSecurityPersistenceUnavailable) {
+		t.Fatalf("revoke without store = %v", err)
 	}
 
 	store := newControlSecurityStore()

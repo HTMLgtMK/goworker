@@ -28,7 +28,7 @@ func TestSessionAuditReviewerAndExternalEdit(t *testing.T) {
 	}{
 		{name: "reviewer deny", mode: sandbox.ApprovalModeAuto, reviewer: &fakeAutoReviewer{verdict: reviewer.VerdictDeny}, wantReason: "reviewer_deny", wantResult: "blocked"},
 		{name: "reviewer error", mode: sandbox.ApprovalModeAuto, reviewer: &fakeAutoReviewer{err: context.DeadlineExceeded}, wantReason: "reviewer_error", wantResult: "blocked"},
-		{name: "external edit", mode: sandbox.ApprovalModeManual, external: true, wantReason: "declared_tool_policy", wantUser: string(hitl.DecisionEdit), wantResult: "executed"},
+		{name: "external edit", mode: sandbox.ApprovalModeManual, external: true, wantReason: "declared_permission_required", wantUser: string(hitl.DecisionEdit), wantResult: "executed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -93,7 +93,7 @@ func TestSessionAuditFailurePathsAndExternalTool(t *testing.T) {
 			mw.autoIdentity = func(context.Context) (string, string, bool) { return "untrusted", "untrusted", false }
 		}},
 		{name: "missing provider", wantReason: "approval_required", setup: func(mw *HITLMiddleware, _ *core.BeforeToolEvent) { mw.decisionProvider = nil }},
-		{name: "external tool", wantReason: "declared_tool_policy", setup: func(mw *HITLMiddleware, ev *core.BeforeToolEvent) {
+		{name: "external tool", wantReason: "declared_permission_required", setup: func(mw *HITLMiddleware, ev *core.BeforeToolEvent) {
 			mw.decisionProvider = nil
 			ev.Tool.Function.Name = "sys_test"
 			ev.ToolDef = &core.Tool{Name: "sys_test", Metadata: map[string]string{"requires_permission": "true", "risk_level": "critical"}}

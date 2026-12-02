@@ -533,11 +533,12 @@ func TestSessionSecurityGetDoesNotClaimPersistenceForMemorySession(t *testing.T)
 	req := XSessionSecurityGetParams{Version: xgwprotocol.SessionSecurityVersion, SessionID: sessionID}
 
 	result, err := h.xgwSessionSecurityGet(context.Background(), mustJSON(t, req))
-	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "persistence unavailable") {
-		t.Fatalf("memory session get = (%v, %v), want persistence-unavailable error", result, err)
+	if err != nil {
+		t.Fatalf("memory session get: %v", err)
 	}
-	if result != nil {
-		t.Fatalf("memory session get returned a state that could claim persistence: %+v", result)
+	state := result.(XSessionSecurityGetResult)
+	if state.PersistenceAvailable || state.ApprovalMode != xgwprotocol.SessionApprovalModeManual {
+		t.Fatalf("memory session get = %+v", state)
 	}
 }
 
@@ -576,6 +577,8 @@ type protocolSecuritySource struct {
 	state         session.SecurityState
 	calls         int
 }
+
+func (*protocolSecuritySource) SecurityPersistenceAvailable(string) bool { return true }
 
 func (s *protocolSecuritySource) GetSecurityState(sessionID, clientID string) (session.SecurityState, error) {
 	s.calls++

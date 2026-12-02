@@ -31,6 +31,8 @@ func NewSession(deps SessionDeps) *Session {
 	}
 	if deps.SecurityStore != nil {
 		s.securityState = normalizedSecurityState(deps.SecurityStore.SecurityState())
+	} else if validAgentApprovalMode(deps.InitialApprovalMode) {
+		s.securityState.ApprovalMode = deps.InitialApprovalMode
 	}
 	_ = s.refreshConversation() // 构造时无并发，锁无害；与运行时共用统一刷新路径
 	return s
@@ -183,7 +185,7 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	// 见 errcapture.go 的 happens-before 论证。
 	errCap := &runErrorCapture{}
 	policy, reviewer, policyEnabled := s.autoApprovalDependencies(ctx, securitySnapshot, sandboxCfg, cfg)
-	mws := s.buildMiddlewareChain(cb, provider, sandboxCfg, cfg, decisions, errCap, policy, reviewer, policyEnabled, hostTools)
+	mws := s.buildMiddlewareChain(cb, provider, sandboxCfg, cfg, decisions, errCap, policy, reviewer, policyEnabled, securitySnapshot.ApprovalMode == session.ApprovalModeAuto, hostTools)
 	systemPrompt := s.buildSystemPrompt(cfg, tools)
 
 	opts := []coreagent.Option{coreagent.WithMaxIterations(cfg.LLM.MaxIterations)}
@@ -322,12 +324,12 @@ func (s *Session) autoApprovalDependencies(ctx context.Context, state session.Se
 		slog.Warn("sandbox: build run policy snapshot failed; session approval will deny", "err", err)
 		return sandbox.PolicySnapshot{}, nil, policyEnabled
 	}
-	if state.ApprovalMode != session.ApprovalModeAuto || s.deps.NewReviewer == nil || cfg == nil || !cfg.Reviewer.Configured() {
+	if state.ApprovalMode != session.ApprovalModeAuto || s.deps.NewReviewer == nil || cfg == nil {
 		return policy, nil, policyEnabled
 	}
 	review, err := s.deps.NewReviewer(cfg)
 	if err != nil {
-		slog.Warn("reviewer: construct independent reviewer failed; auto approval will deny", "err", err)
+		slog.Warn("reviewer: construct reviewer failed; auto approval will deny", "err", err)
 		return policy, nil, policyEnabled
 	}
 	return policy, review, policyEnabled
@@ -392,7 +394,7 @@ func sessionRuleEffects(names []string) (sandbox.Effects, bool) {
 
 // buildMiddlewareChain 组装中间件：HITL、usage、iteration、可选 memory、compression，最后捕获错误。
 // memory 在 compression 前以便按注入后的历史计量；错误捕获读取 AfterAgentEvent.Err。
-func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture, policy sandbox.PolicySnapshot, autoReviewer middlewares.AutoReviewer, policyEnabled bool, hostTools *core.HostToolRegistry) []core.Middleware {
+func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture, policy sandbox.PolicySnapshot, autoReviewer middlewares.AutoReviewer, policyEnabled, autoMode bool, hostTools *core.HostToolRegistry) []core.Middleware {
 	publish := func(event string, data any) {
 		if cb.Publish != nil {
 			cb.Publish(event, data)
@@ -418,6 +420,12 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 			hitlOptions = append(hitlOptions, middlewares.WithAutoApproval(policy, identity, autoReviewer, hostTools))
 		} else {
 			hitlOptions = append(hitlOptions, middlewares.WithSessionPolicy(policy, identity, nil, hostTools))
+		}
+		// Keep observing fail-closed denials even if snapshot construction failed.
+		if autoMode {
+			hitlOptions = append(hitlOptions, middlewares.WithAutoDecisionObserver(func(event session.AutoDecisionEvent) {
+				publish(session.EventAutoDecision, event)
+			}))
 		}
 	}
 	hitlMw := middlewares.NewHITLMiddleware(*sandboxCfg, hitl.NewChannelDecisionProvider(decisions), hitlOptions...)

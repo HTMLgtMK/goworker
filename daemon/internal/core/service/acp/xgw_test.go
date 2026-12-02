@@ -538,7 +538,7 @@ func TestXGWCapabilitiesReflectBackendSupport(t *testing.T) {
 	if len(capabilities.Notifications) != 0 {
 		t.Fatalf("notifications = %v, want none without run control", capabilities.Notifications)
 	}
-	for _, method := range []string{XMethodRunStart, XMethodSessionAttach, XMethodSessionArchive, XMethodCommandsList} {
+	for _, method := range []string{XMethodRunStart, XMethodSessionAttach, XMethodSessionArchive, XMethodCommandsList, xgwprotocol.MethodSessionDefaultsGet} {
 		if err := client.Call(context.Background(), method, map[string]any{}, &raw); err == nil {
 			t.Fatalf("unsupported method %q was registered", method)
 		}

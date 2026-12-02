@@ -14,12 +14,18 @@ import (
 // 边界重建的 journal 资源——两者经宿主注入的窄接口解析,接口定义放在
 // agentcontrol(而不是让 Service 反向依赖 plugin)。
 
+// SessionDraft holds options selected before a session exists. Empty fields use defaults.
+type SessionDraft struct {
+	ApprovalMode session.ApprovalMode
+}
+
 // SessionBinding is one connection's session selector, not a control lease or event
 // subscription. Standard ACP requests use it, while extension methods name a session; an
 // invalid non-empty binding is an error. Lifecycle reference counts live in BindingRegistry.
 type SessionBinding struct {
 	mu        sync.RWMutex
 	sessionID string
+	draft     SessionDraft
 }
 
 // Set records this connection's selected runtime ID. An empty value means the connection
@@ -27,6 +33,9 @@ type SessionBinding struct {
 // Thread-safe because request goroutines may declare and resolve concurrently.
 func (b *SessionBinding) Set(id string) {
 	b.mu.Lock()
+	if id != b.sessionID || id == "" {
+		b.draft = SessionDraft{}
+	}
 	b.sessionID = id
 	b.mu.Unlock()
 }
@@ -36,6 +45,24 @@ func (b *SessionBinding) Get() string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.sessionID
+}
+
+// SetDraftApprovalMode records a pending preference without creating a session.
+func (b *SessionBinding) SetDraftApprovalMode(mode session.ApprovalMode) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sessionID != "" {
+		return false
+	}
+	b.draft.ApprovalMode = mode
+	return true
+}
+
+// Draft returns a snapshot of the unbound session's pending options.
+func (b *SessionBinding) Draft() SessionDraft {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.draft
 }
 
 // bindingContextKey 是 SessionBinding 的 ctx 载体键(私有):Transport Adapter

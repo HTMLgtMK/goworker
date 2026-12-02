@@ -6,8 +6,8 @@ import (
 	"github.com/tinguo/goworker/ai-runtime/session"
 )
 
-// SecurityState returns the persisted security state while serialized with run admission
-// and archive transitions. A missing store is not a usable control-plane authority.
+// SecurityState returns the session security state serialized with run admission
+// and archive transitions. Without a store the state is process-local.
 func (r *SessionRuntime) SecurityState() (session.SecurityState, error) {
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
@@ -19,7 +19,7 @@ func (r *SessionRuntime) SecurityState() (session.SecurityState, error) {
 	return sess.SecurityState(), nil
 }
 
-// SetApprovalMode persists a mode change atomically with run snapshot capture and archive.
+// SetApprovalMode applies a mode change atomically with run snapshot capture and archive.
 // Already-reserved runs keep their captured state; only later reservations see the change.
 func (r *SessionRuntime) SetApprovalMode(mode session.ApprovalMode) error {
 	if err := validateSecurityMode(mode); err != nil {
@@ -35,7 +35,7 @@ func (r *SessionRuntime) SetApprovalMode(mode session.ApprovalMode) error {
 	return sess.SetApprovalMode(mode)
 }
 
-// SetApprovalModeAtRevision applies a mode update only against the current persisted revision.
+// SetApprovalModeAtRevision applies a mode update only against the current revision.
 func (r *SessionRuntime) SetApprovalModeAtRevision(expectedRevision uint64, mode session.ApprovalMode) (session.SecurityState, error) {
 	if err := validateSecurityMode(mode); err != nil {
 		return session.SecurityState{}, err
@@ -107,9 +107,6 @@ func (r *SessionRuntime) securitySession() (*Session, error) {
 	}
 	if r.session == nil {
 		return nil, ErrSessionNotBound
-	}
-	if r.session.deps.SecurityStore == nil {
-		return nil, ErrSecurityPersistenceUnavailable
 	}
 	return r.session, nil
 }

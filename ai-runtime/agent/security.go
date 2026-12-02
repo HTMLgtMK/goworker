@@ -17,6 +17,11 @@ var (
 	ErrScopedRuleConflict             = errors.New("agent: scoped rule ID conflicts with existing authorization")
 )
 
+// SecurityPersistenceAvailable reports whether security changes have a backing store.
+func (s *Session) SecurityPersistenceAvailable() bool {
+	return s.deps.SecurityStore != nil
+}
+
 // Session owns the latest security state for one logical conversation.
 func (s *Session) SecurityState() session.SecurityState {
 	s.securityMu.Lock()
@@ -27,17 +32,17 @@ func (s *Session) SecurityState() session.SecurityState {
 	return cloneSecurityState(s.securityState)
 }
 
-// SetApprovalMode persists a session mode before exposing it to later runs.
+// SetApprovalMode updates the mode, persisting it when a store is configured.
 func (s *Session) SetApprovalMode(mode session.ApprovalMode) error {
 	if !validAgentApprovalMode(mode) {
 		return fmt.Errorf("%w: %q", ErrInvalidApprovalMode, mode)
 	}
-	if s.deps.SecurityStore == nil {
-		return ErrSecurityPersistenceUnavailable
-	}
 
 	s.securityMu.Lock()
 	defer s.securityMu.Unlock()
+	if s.deps.SecurityStore == nil {
+		return s.setMemoryApprovalMode(s.securityState.Revision, mode)
+	}
 	if err := s.deps.SecurityStore.SetApprovalMode(mode); err != nil {
 		return fmt.Errorf("agent: persist approval mode: %w", err)
 	}
@@ -49,17 +54,32 @@ func (s *Session) SetApprovalModeAtRevision(expectedRevision uint64, mode sessio
 	if !validAgentApprovalMode(mode) {
 		return fmt.Errorf("%w: %q", ErrInvalidApprovalMode, mode)
 	}
+	s.securityMu.Lock()
+	defer s.securityMu.Unlock()
+	if s.deps.SecurityStore == nil {
+		return s.setMemoryApprovalMode(expectedRevision, mode)
+	}
 	store, ok := s.deps.SecurityStore.(SecurityStateRevisionStore)
 	if !ok {
 		return ErrSecurityPersistenceUnavailable
 	}
-
-	s.securityMu.Lock()
-	defer s.securityMu.Unlock()
 	if err := store.SetApprovalModeAtRevision(expectedRevision, mode); err != nil {
 		return fmt.Errorf("agent: persist approval mode: %w", err)
 	}
 	s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
+	return nil
+}
+
+// setMemoryApprovalMode requires securityMu and follows the persistent store's revision semantics.
+func (s *Session) setMemoryApprovalMode(expectedRevision uint64, mode session.ApprovalMode) error {
+	if s.securityState.Revision != expectedRevision {
+		return session.ErrSecurityRevisionConflict
+	}
+	if s.securityState.Revision == ^uint64(0) {
+		return errors.New("session: security revision exhausted")
+	}
+	s.securityState.ApprovalMode = mode
+	s.securityState.Revision++
 	return nil
 }
 

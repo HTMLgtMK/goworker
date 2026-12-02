@@ -362,11 +362,13 @@ func teeRunCallbacks(cb RunCallbacks, hub *EventHub, runID string) RunCallbacks 
 	return teed
 }
 
-// teePublishCallbackEvent maps usage and iteration callbacks to run events.
+// teePublishCallbackEvent maps usage, iteration and Auto decision callbacks to run events.
 func teePublishCallbackEvent(hub *EventHub, runID, event string, data any) {
 	switch event {
 	case runtimeconfig.EventUsage, runtimeconfig.EventIteration:
 		teePublish(hub, runID, session.EventUsageProgress, data)
+	case session.EventAutoDecision:
+		teePublish(hub, runID, session.EventAutoDecision, data)
 	}
 }
 

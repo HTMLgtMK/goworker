@@ -224,6 +224,7 @@ func (p *AgentPlugin) handleNew(ctx *model.Context) error {
 				return fmt.Errorf("agent: /new is not supported in an ACP prompt; use the standard ACP session/new method")
 			}
 			if binding.Get() == "" {
+				binding.Set("")
 				ctx.Writer("✔ New session draft ready\n")
 				return nil
 			}

@@ -38,35 +38,36 @@ The Android mode/rule-management UI is not complete. A fake client can exercise 
 
 ## Configuration and defaults
 
-The historical gate and proposed matrix below describe design intent. The current shared control plane rejects `accept_edits`; do not treat the matrix as a statement that it can be enabled. Configure the independent reviewer in the daemon configuration, for example (replace the endpoint and model with an authorized deployment):
+The historical gate and proposed matrix below describe design intent. The current shared control plane rejects `accept_edits`; do not treat the matrix as a statement that it can be enabled. In daemon/mobile and ACP worker, an omitted reviewer uses the current chat provider/model from the run snapshot with independent review requests and default limits (15 seconds, 4096 input bytes, 1024 output bytes, 2 concurrent calls). To select another model from the shared provider registry:
 
 ```yaml
+llm:
+  current: {provider: openai, model: chat-model}
+  providers:
+    openai:
+      type: openai
+      endpoint: http://127.0.0.1:8001/v1
+      models:
+        chat-model: {}
+        review-model: {}
 reviewer:
-  provider:
-    type: openai
-    endpoint: http://127.0.0.1:8001/v1
-    models:
-      review-model: {}
+  provider_name: openai
   model: review-model
-  timeout_seconds: 30
-  max_input_bytes: 8192
-  max_output_bytes: 4096
-  max_concurrent: 2
 ```
 
-All four limits must be positive when configured. Configure credentials using the deployment's established secret-management mechanism; do not check them into the repository. The reviewer receives the operation, currently the bash command for eligible Auto requests, and the fixed review instructions. It does not receive tool execution capability. Remote providers can retain this data and charge for calls. `max_output_bytes` is checked after the response arrives, not a transport size limit.
+Both `provider_name` and `model` must be supplied and resolve in `llm.providers`; neither may be supplied alone. The explicit selection remains fixed across chat model changes, and missing references fail closed. Registry selections use default limits when all four are omitted; when customizing, `timeout_seconds`, `max_input_bytes`, `max_output_bytes`, and `max_concurrent` must all be positive. The legacy inline `reviewer.provider` remains supported with all four limits explicitly positive, but cannot be mixed with `provider_name`. Configure credentials using the deployment's established secret-management mechanism; do not check them into the repository. For eligible Auto requests the reviewer receives the complete bash command, or the tool name, description and complete arguments for other tools, plus fixed review instructions. Tool descriptions and arguments may contain secrets. Inputs exceeding the limit are rejected rather than truncated. The reviewer does not receive tool execution capability. Remote providers can retain this data and charge for calls. `max_output_bytes` is checked after the response arrives, not a transport size limit.
 
 ### Audit behavior
 
-`sandbox.audit_log: true` enables a lazily opened `audit/audit.jsonl`. Session-engine bash and permission-gated external-tool decisions use redacted records with session/run/tool identifiers where available, risk, reason, decision and elapsed time; command, arguments and reviewer context are excluded. `outcome: executed` means the pre-execution decision permitted the call, **not** that the tool actually ran or succeeded. Compatibility paths for unmarked internal tools and legacy `mcp_`/`sys_` fallback are not comprehensively audited. Explicit legacy middleware/API use may still write the old record containing raw commands. Opening or writing the audit log can fail; a warning is logged and the tool decision remains unchanged, so audit availability is not guaranteed. Restrict access and manage retention externally.
+`sandbox.audit_log: true` enables a lazily opened `audit/audit.jsonl`. Session-engine tool decisions use redacted records with session/run/tool identifiers where available, risk, reason, decision and elapsed time; command, arguments and reviewer context are excluded. `outcome: executed` means the pre-execution decision permitted the call, **not** that the tool actually ran or succeeded. Explicit legacy middleware/API use may still write the old record containing raw commands. Opening or writing the audit log can fail; a warning is logged and the tool decision remains unchanged, so audit availability is not guaranteed. Restrict access and manage retention externally.
 
 ## Configuration contract notes
 
 - Session `approval_mode` is independent of `sandbox.mode`; a new or legacy session with no valid security record starts as `manual`.
 - Existing `sandbox.mode`, old global `allow_rules` and `tool_allow_rules` remain intact for compatibility. They are not silently copied into new session grants.
-- Auto requires an explicitly configured independent provider/model; it does not use the executing agent as fallback. Missing reviewer configuration is a fail-closed result for calls requiring review.
+- In daemon/mobile and ACP worker hosts, Auto uses the run's chat provider/model by default; a complete explicit reviewer configuration overrides it. Partial reviewer configuration fails validation, never silently falls back. Other hosts must inject a reviewer factory or review-eligible calls fail closed.
 - Reviewer calls have bounded input/output, timeout and concurrency, configured with the keys above.
-- Review data leaves the host for the separately selected provider/model. Disclose provider, model, data categories and cost implications before enabling it.
+- Review data leaves the host for the selected provider/model, which defaults to the chat selection. Disclose provider, model, data categories and cost implications before enabling Auto.
 
 ## Expected operation matrix (contract still to be finalized in T003)
 
@@ -76,7 +77,8 @@ All four limits must be positive when configured. Configure credentials using th
 | Trusted, deterministic low-risk operation | allow when current rules establish it | allow when within explicit policy | allow when current rules establish it |
 | Trusted, structured in-workspace file create/modify | ask unless exact session grant/rule allows | may allow within validated workspace limits | deterministic allow if policy permits; otherwise review if eligible |
 | Delete, sensitive/out-of-scope path, unknown or complex command | ask or deny by hard policy | ask or deny by policy; never infer safe from tool name | deny if force-human/non-reviewable; otherwise review may be attempted |
-| Force-human tool (including legacy Android `always`) | human approval path; no `Allow always` | human approval path or policy denial | deny; never ask a human and never send to reviewer |
+| Explicit force-human tool | human approval path; no `Allow always` | human approval path or policy denial | deny; never ask a human and never send to reviewer |
+| Legacy device `always` / MCP tool | human approval path | human approval path or policy denial | review unless a hard restriction denies it |
 | Reviewer returns strict `allow` | not used | not used | allow only if request was review-eligible and no higher-priority deny applies |
 | Reviewer denies/uncertain, malformed, unavailable, timeout, error or cancellation | not used | not used | deny as tool result; zero human permission requests |
 | Durable grant persistence fails | no durable grant; do not execute under it | same | same |

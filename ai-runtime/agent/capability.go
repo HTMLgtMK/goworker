@@ -81,10 +81,14 @@ type ToolCapabilityBinding struct {
 	ExpiresAt    time.Time
 }
 
+// ErrCapabilityConnectionClosed signals that an executor's connection is definitively
+// closed. Only this error causes the proxy to invalidate the connection's binding.
+var ErrCapabilityConnectionClosed = errors.New("capability connection closed")
+
 // ClientToolExecutor 是连接级执行通道(daemon 适配 x-device/call,即
 // acpworker/sys_relay.go 的 DeviceCaller.Call 面的等价收窄;SDK 测试用 fake)。
 // toolName 是客户端侧原名(不含 sys_ 前缀),argsJSON 是模型参数的 JSON 编码;
-// Invoke 失败由调用方(proxy Execute)即时 Invalidate 该绑定。
+// confirmed connection closure must wrap ErrCapabilityConnectionClosed.
 type ClientToolExecutor interface {
 	Invoke(ctx context.Context, toolName string, argsJSON []byte) (string, error)
 }
@@ -278,9 +282,8 @@ func (r *CapabilityRegistry) UnbindConnection(connectionID string) {
 	}
 }
 
-// Invalidate 即时撤销某会话某连接的绑定(proxy Execute 里 Invoke 失败的出口
-// 调用):连接声明过能力但执行失败 = 通道事实不可用,不等 TTL。不存在的
-// 组合为幂等空操作。
+// Invalidate explicitly removes a session/connection binding. Missing bindings are a no-op.
+// Proxies use invalidateIfCurrent instead to avoid deleting a newer registration.
 func (r *CapabilityRegistry) Invalidate(sessionID, connectionID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -514,15 +517,10 @@ func executeCapabilityToolForSpec(ctx context.Context, reg *CapabilityRegistry, 
 			if err == nil {
 				return result, nil
 			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				// Cancellation or deadline does not imply the binding is unhealthy; invalidating
-				// it would degrade healthy connections. Return directly through ai-core's tool
-				// error channel instead.
-				return result, err
+			if errors.Is(err, ErrCapabilityConnectionClosed) {
+				reg.invalidateIfCurrent(sessionID, connID, binding)
 			}
-			// Invoke failures can mean the device acted but its response was lost.
-			// Invalidate the old binding, but never resend this call to a replacement.
-			reg.invalidateIfCurrent(sessionID, connID, binding)
+			// Any failure may follow a device-side effect, so never retry this call.
 			return result, err
 		}
 		if !waiting {

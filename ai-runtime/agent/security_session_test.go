@@ -85,16 +85,16 @@ func TestSessionSecurityStateRestoresAndIsolates(t *testing.T) {
 	}
 }
 
-func TestSessionSecurityModeAndRuleRequirePersistence(t *testing.T) {
+func TestSessionSecurityMemoryModeAndPersistentRules(t *testing.T) {
 	s := NewSession(SessionDeps{})
-	if err := s.SetApprovalMode(session.ApprovalModeAuto); !errors.Is(err, ErrSecurityPersistenceUnavailable) {
-		t.Fatalf("SetApprovalMode error = %v, want ErrSecurityPersistenceUnavailable", err)
+	if err := s.SetApprovalMode(session.ApprovalModeAuto); err != nil {
+		t.Fatalf("SetApprovalMode: %v", err)
 	}
 	if err := s.AddScopedRule(securityTestScopedRule()); !errors.Is(err, ErrSecurityPersistenceUnavailable) {
 		t.Fatalf("AddScopedRule error = %v, want ErrSecurityPersistenceUnavailable", err)
 	}
-	if got := s.SecurityState(); got.ApprovalMode != session.ApprovalModeManual || len(got.Rules) != 0 {
-		t.Fatalf("memory-only state changed: %+v", got)
+	if got := s.SecurityState(); got.ApprovalMode != session.ApprovalModeAuto || got.Revision != 1 || len(got.Rules) != 0 {
+		t.Fatalf("memory-only state = %+v", got)
 	}
 }
 
@@ -450,7 +450,7 @@ func TestAutoApprovalDependenciesUseRunScopedSecurityAndIndependentReviewer(t *t
 	s := NewSession(SessionDeps{
 		NewReviewer: func(cfg *config.Config) (middlewares.AutoReviewer, error) {
 			calls++
-			if cfg.Reviewer.Model != "security-model" {
+			if calls == 1 && cfg.Reviewer.Model != "security-model" {
 				t.Fatalf("reviewer config model = %q", cfg.Reviewer.Model)
 			}
 			return fake, nil
@@ -473,8 +473,8 @@ func TestAutoApprovalDependenciesUseRunScopedSecurityAndIndependentReviewer(t *t
 	}
 
 	policy, review, enabled = s.autoApprovalDependencies(ctx, session.SecurityState{ApprovalMode: session.ApprovalModeAuto}, sandboxCfg, config.Default())
-	if !enabled || review != nil || calls != 1 {
-		t.Fatalf("unconfigured reviewer: enabled=%t reviewer=%T calls=%d; want enabled, nil reviewer, no fallback", enabled, review, calls)
+	if !enabled || review != fake || calls != 2 {
+		t.Fatalf("default reviewer: enabled=%t reviewer=%T calls=%d; want enabled, configured reviewer", enabled, review, calls)
 	}
 	if policy.SessionID() != "session-42" {
 		t.Fatalf("unconfigured reviewer changed policy session ID to %q", policy.SessionID())

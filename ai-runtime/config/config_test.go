@@ -9,10 +9,21 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestDefaultReviewerLimits(t *testing.T) {
+	cfg := ReviewerConfig{}.EffectiveLimits()
+	if cfg.TimeoutSeconds <= 0 || cfg.MaxInputBytes <= 0 || cfg.MaxOutputBytes <= 0 || cfg.MaxConcurrent <= 0 {
+		t.Fatalf("default reviewer limits must be positive: %+v", cfg)
+	}
+	partial := ReviewerConfig{MaxConcurrent: 3}
+	if got := partial.EffectiveLimits(); got != (ReviewerLimits{MaxConcurrent: 3}) {
+		t.Fatalf("partial limits silently defaulted: %+v", got)
+	}
+}
+
 func TestReviewerConfigDefaultsToUnconfiguredAndValidatesLimits(t *testing.T) {
 	cfg := Default()
 	if cfg.Reviewer.Configured() {
-		t.Fatal("default reviewer configuration must be disabled")
+		t.Fatal("default reviewer must not have an explicit provider configuration")
 	}
 	if err := cfg.Reviewer.Validate(); err != nil {
 		t.Fatalf("Validate unconfigured reviewer: %v", err)

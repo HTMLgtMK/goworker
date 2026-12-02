@@ -735,8 +735,11 @@ func TestSessionSecurityStoreIsScopedAndRestoredAfterRestart(t *testing.T) {
 	if memoryRuntime == nil {
 		t.Fatalf("in-memory session %s has no runtime", memoryID)
 	}
-	if err := memoryRuntime.Session().SetApprovalMode(session.ApprovalModeAuto); !errors.Is(err, runtimeagent.ErrSecurityPersistenceUnavailable) {
-		t.Fatalf("in-memory session SetApprovalMode error = %v, want persistence unavailable", err)
+	if err := memoryRuntime.Session().SetApprovalMode(session.ApprovalModeAuto); err != nil {
+		t.Fatalf("in-memory session SetApprovalMode: %v", err)
+	}
+	if got := persistedStore.SecurityState().ApprovalMode; got != session.ApprovalModeAcceptEdits {
+		t.Fatalf("memory session changed persisted store mode to %q", got)
 	}
 }
 

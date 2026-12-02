@@ -102,7 +102,7 @@ func normalizeDeviceToolDescriptor(d DeviceToolDescriptor) DeviceToolDescriptor 
 		d.permissionPolicy = "mode"
 	case "always":
 		d.RiskLevel = sandbox.RiskCritical.String()
-		d.permissionPolicy = "always_hitl"
+		d.permissionPolicy = "mode"
 	default:
 		if _, err := sandbox.ParseRiskLevel(d.RiskLevel); err != nil {
 			d.RiskLevel = sandbox.RiskUnclassified.String()

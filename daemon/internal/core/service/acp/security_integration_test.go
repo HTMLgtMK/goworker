@@ -14,6 +14,27 @@ import (
 	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
+type volatileSecuritySource struct{ *protocolLegacyImportSource }
+
+func (*volatileSecuritySource) SecurityPersistenceAvailable(string) bool { return false }
+
+func TestSecurityGetReportsVolatileState(t *testing.T) {
+	source := &volatileSecuritySource{&protocolLegacyImportSource{state: session.SecurityState{ApprovalMode: session.ApprovalModeAuto}}}
+	handler := NewFrontendHandlerFactory(nil, nil, source, nil)().(*FrontendHandler)
+	params, err := json.Marshal(XSessionSecurityGetParams{Version: xgwprotocol.SessionSecurityVersion, SessionID: "session-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := handler.xgwSessionSecurityGet(context.Background(), params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := value.(XSessionSecurityGetResult)
+	if result.PersistenceAvailable {
+		t.Fatal("volatile session advertised persistent security state")
+	}
+}
+
 func TestLegacyRulesPreviewOverACPIsReadOnlyAndShowsExactScope(t *testing.T) {
 	candidates := []xgwprotocol.XLegacyRuleCandidate{
 		{

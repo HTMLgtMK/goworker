@@ -33,6 +33,10 @@ import (
 // seam for background events, cross-connection approvals, and idempotency; companion xgw_test.go
 // focuses on scripted sources and wire errors. The real supervisor tee supplies run events.
 
+func approveDeviceTestTool(req *hitl.InterruptRequest) hitl.Decision {
+	return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionApprove}
+}
+
 // xgwDeviceToolName 是 ④ 的 fake 设备工具注册名(sys_ 前缀 + 客户端原名)。
 const xgwDeviceToolName = "sys_vibrate"
 
@@ -1488,7 +1492,7 @@ func TestXGWIntegrationDeviceToolBinderProbeAndDisconnectUnbind(t *testing.T) {
 		if reqCtx == nil {
 			reqCtx = context.Background()
 		}
-		cb := runtimeagent.RunCallbacks{Write: ctx.Writer, Decide: ctx.Decide}
+		cb := runtimeagent.RunCallbacks{Write: ctx.Writer, Decide: approveDeviceTestTool}
 		if ctx.FrontendContext.EmitToken != nil {
 			cb.EmitToken = ctx.FrontendContext.EmitToken
 		}

@@ -100,6 +100,7 @@ func TestNegotiatedClientToolSpecs(t *testing.T) {
 		Input:      "echo hello",
 		ToolSource: func(context.Context) []core.Tool { return tools },
 	}, runtimeagent.RunCallbacks{
+		Decide: approveTestTool,
 		EmitToken: func(tok core.Token) {
 			if tok.Type == core.TokenTypeToolResult {
 				toolResults = append(toolResults, tok.Content)

@@ -13,14 +13,17 @@ import (
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
+	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
 )
 
 // 本文件是 P5-9 设备工具切 CapabilityRegistry + proxy 的 daemon 集成测试：经真实
 // binder、Capabilities 注册表和 deviceToolExecutor 编排「绑定 → 断连 → 重绑 →
 // 完成」与「超时 → 明确失败」；Provider 与 caller 均为模拟实现，零真实 LLM。
-// fake caller 声明 canonical "benign"，归一后 normal 模式直接放行；若声明 legacy
-// "never" 会归一到 "low" 并落入 hitl 分支，把 run 卡进 waiting_input。
+// fake caller 的工具按统一策略请求审批；测试明确批准，再验证设备绑定行为。
+func approveTestTool(req *hitl.InterruptRequest) hitl.Decision {
+	return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionApprove}
+}
 
 // deviceToolName 是 fake caller 声明并归一后的注册工具名(与原始中继同名:
 // sys_ 前缀 + 客户端原名)。
@@ -148,6 +151,7 @@ func waitToolResultCollect(disconnect func(), toolResults *[]string) (cb runtime
 	done = make(chan struct{})
 	fired := false // 仅执行 goroutine 读写(EmitToken 单调用面)
 	cb = runtimeagent.RunCallbacks{
+		Decide: approveTestTool,
 		EmitToken: func(tok core.Token) {
 			if tok.Type == core.TokenTypeToolCall && tok.ToolCall.Function.Name == deviceToolName && !fired {
 				fired = true
@@ -204,6 +208,7 @@ func TestDeviceToolSourceBindsProxyAndExecutes(t *testing.T) {
 		Input:      "vibrate the device",
 		ToolSource: func(context.Context) []core.Tool { return tools },
 	}, runtimeagent.RunCallbacks{
+		Decide: approveTestTool,
 		EmitToken: func(tok core.Token) {
 			if tok.Type == core.TokenTypeToolResult {
 				toolResults = append(toolResults, tok.Content)

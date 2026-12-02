@@ -84,6 +84,21 @@ func (r *LeaseRegistry) Acquire(sessionID, clientID string) bool {
 	return tookOver
 }
 
+// AcquireIfFree grants an unheld lease without taking it from another client.
+func (r *LeaseRegistry) AcquireIfFree(sessionID, clientID string) bool {
+	if clientID == "" {
+		return false
+	}
+	l := r.lease(sessionID)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.holder != "" && l.holder != clientID {
+		return false
+	}
+	l.holder = clientID
+	return true
+}
+
 // Release 释放 (sessionID, clientID) 的 control lease:仅该会话的持有者本人有效,
 // 他人调用为空操作(不抢、不误清他会话)。空 clientID 不可能成为 holder。
 func (r *LeaseRegistry) Release(sessionID, clientID string) {

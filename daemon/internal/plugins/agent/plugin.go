@@ -131,7 +131,7 @@ func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *AgentPlugi
 	// run contexts, and register the terminal-run hook. The reentry marker lets a run invoke
 	// same-session commands without requeuing on its own gate.
 	p := &AgentPlugin{cfg: cfg, paths: paths}
-	p.reviewerLimiter = runtimereviewer.NewLimiter(cfg.Reviewer.MaxConcurrent)
+	p.reviewerLimiter = runtimereviewer.NewLimiter(cfg.Reviewer.EffectiveLimits().MaxConcurrent)
 	client := p.createhHttpClient()
 	p.providerFactory = acpworker.ProviderFactory(client)
 	p.reviewerProviderFactory = acpworker.ReviewerProviderFactory(client)
@@ -427,6 +427,15 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 		Name:        "/new",
 		Description: "End current session: consolidate memory → clear STM → inject reminders next run",
 		Handler:     p.handleNew,
+	})
+
+	h.RegisterCommand(model.Command{
+		Name: "/auto", Description: "Set the current session or draft to automatic tool approval",
+		Handler: func(ctx *model.Context) error { return p.handleApprovalMode(ctx, session.ApprovalModeAuto) },
+	})
+	h.RegisterCommand(model.Command{
+		Name: "/manual", Description: "Set the current session or draft to manual tool approval",
+		Handler: func(ctx *model.Context) error { return p.handleApprovalMode(ctx, session.ApprovalModeManual) },
 	})
 
 	h.RegisterCommand(model.Command{
@@ -737,18 +746,19 @@ func (p *AgentPlugin) startSession() {
 					limitConfig = current
 				}
 			}
-			if err := p.reviewerLimiter.SetLimit(limitConfig.Reviewer.MaxConcurrent); err != nil {
+			if err := p.reviewerLimiter.SetLimit(limitConfig.Reviewer.EffectiveLimits().MaxConcurrent); err != nil {
 				return nil, err
 			}
 			provider, err := p.reviewerProviderFactory(cfg)
 			if err != nil {
 				return nil, err
 			}
+			limits := cfg.Reviewer.EffectiveLimits()
 			return runtimereviewer.NewWithLimiter(runtimereviewer.Config{
-				MaxInputBytes:  cfg.Reviewer.MaxInputBytes,
-				MaxOutputBytes: cfg.Reviewer.MaxOutputBytes,
-				Timeout:        time.Duration(cfg.Reviewer.TimeoutSeconds) * time.Second,
-				MaxConcurrent:  cfg.Reviewer.MaxConcurrent,
+				MaxInputBytes:  limits.MaxInputBytes,
+				MaxOutputBytes: limits.MaxOutputBytes,
+				Timeout:        time.Duration(limits.TimeoutSeconds) * time.Second,
+				MaxConcurrent:  limits.MaxConcurrent,
 			}, provider, p.reviewerLimiter)
 		},
 	}

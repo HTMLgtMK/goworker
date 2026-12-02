@@ -19,9 +19,8 @@ import (
 	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
 
-// HITLMiddleware 通过 DecisionProvider 对接沙箱检查，拦截风险工具调用。
-// bash 使用命令决策引擎；带 requires_permission=true 的外部工具使用统一的
-// metadata 风险策略。未标记的内部工具保持原有直通行为。
+// HITLMiddleware routes session tools through the shared security engine when enabled.
+// Callers without session policy retain the legacy bash and external-tool checks.
 type HITLMiddleware struct {
 	sandboxCfg         sandbox.Config
 	decisionProvider   hitl.DecisionProvider
@@ -34,6 +33,7 @@ type HITLMiddleware struct {
 	autoIdentity       func(context.Context) (string, string, bool)
 	autoReviewer       AutoReviewer
 	autoHostTools      *core.HostToolRegistry
+	autoObserver       func(session.AutoDecisionEvent)
 	runGrantsMu        sync.RWMutex
 	runGrants          map[runGrantKey][]sandbox.SessionAllowRule
 }
@@ -69,6 +69,11 @@ func WithAutoApproval(snapshot sandbox.PolicySnapshot, identity AutoIdentity, re
 	return func(mw *HITLMiddleware) {
 		WithSessionPolicy(snapshot, identity, review, hostTools)(mw)
 	}
+}
+
+// WithAutoDecisionObserver observes final Auto decisions without granting authority.
+func WithAutoDecisionObserver(observer func(session.AutoDecisionEvent)) HITLOption {
+	return func(mw *HITLMiddleware) { mw.autoObserver = observer }
 }
 
 type AllowAlwaysHandler func(sandbox.AllowRule) error
@@ -177,7 +182,7 @@ func (mw *HITLMiddleware) OnBeforeTool(ev *core.BeforeToolEvent) *core.Middlewar
 		return &core.MiddlewareResponse{Err: fmt.Errorf("middleware: before-tool event is required")}
 	}
 	if ev.Tool == nil {
-		if mw.policyEnabled && mw.autoPolicy.ApprovalMode() != sandbox.ApprovalModeManual {
+		if mw.policyEnabled {
 			result := sandbox.EngineOutcome{Assessment: sandbox.RiskAssessment{Level: sandbox.RiskUnclassified, Source: sandbox.SourceUnclassified}, ReasonCode: "missing_tool_identity"}
 			mw.recordSessionAudit(ev, time.Now(), result, "deny", "", "blocked")
 			return mw.block(ev, "⛔ session approval requires a tool identity")
@@ -185,7 +190,7 @@ func (mw *HITLMiddleware) OnBeforeTool(ev *core.BeforeToolEvent) *core.Middlewar
 		return &core.MiddlewareResponse{}
 	}
 	name := ev.Tool.Function.Name
-	if mw.policyEnabled && (mw.autoPolicy.ApprovalMode() != sandbox.ApprovalModeManual || name == "bash") {
+	if mw.policyEnabled {
 		return mw.checkSessionPolicy(ev)
 	}
 	if name == "bash" {
@@ -206,7 +211,7 @@ func (mw *HITLMiddleware) OnBeforeTool(ev *core.BeforeToolEvent) *core.Middlewar
 	}
 }
 
-// resolveToolPolicy returns only explicit permission-gated tool declarations.
+// checkSessionPolicy evaluates each tool invocation using the session security engine.
 func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.MiddlewareResponse {
 	started := time.Now()
 	deny := func(reasonCode, message string) *core.MiddlewareResponse {
@@ -229,47 +234,36 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 	if strings.TrimSpace(toolName) == "" || ev.ToolDef == nil || ev.ToolDef.Name != toolName {
 		return deny("missing_tool_definition", "⛔ session approval requires a host-bound tool definition")
 	}
-	if toolName != "bash" {
-		if mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAuto {
-			return deny("unbound_external_tool", "⛔ automatic approval denied this operation: external tool lacks host-bound capability")
-		}
-		metadata := sandbox.NormalizeToolMetadata(ev.ToolDef.Metadata)
-		args, _ := json.Marshal(ev.Args)
-		now := time.Now()
-		return mw.confirm(ev, &hitl.InterruptRequest{
-			ID:         fmt.Sprintf("req-%d", reqID.Add(1)),
-			ToolName:   toolName,
-			Command:    string(args),
-			RiskReason: "external tool lacks a host-bound capability and scope",
-			RiskLevel:  sandbox.RiskUnclassified.String(),
-			ForceHITL:  metadata.ForceHITL,
-			CreatedAt:  now,
-			ExpiresAt:  now.Add(hitl.DefaultTimeout),
-		}, func(d hitl.Decision, result string) {
-			assessment := sandbox.RiskAssessment{Level: sandbox.RiskUnclassified, Source: sandbox.SourceUnclassified}
-			mw.recordSessionAudit(ev, started, sandbox.EngineOutcome{Assessment: assessment, ReasonCode: "unbound_external_tool"}, "hitl", string(d.Type), result)
-		})
-	}
-	if mw.autoHostTools == nil || !mw.autoHostTools.IsBound(ev.ToolDef) {
-		if mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAuto {
-			return deny("unbound_bash", "⛔ automatic approval requires a host-bound bash executor")
-		}
-		return deny("unbound_bash", "⛔ session approval requires a host-bound bash executor")
-	}
-	command, valid := ev.Args["command"].(string)
-	if !valid {
-		return deny("invalid_command", "⛔ session approval could not verify the command")
-	}
-
 	request := sandbox.Request{
-		SessionID:  sessionID,
-		RunID:      runID,
-		ToolCallID: ev.Tool.ID,
-		ToolName:   toolName,
-		Command:    command,
+		SessionID: sessionID, RunID: runID, ToolCallID: ev.Tool.ID,
+		ToolName: toolName, DeclaredMetadata: ev.ToolDef.Metadata,
+	}
+	command := ""
+	if toolName == "bash" {
+		if mw.autoHostTools == nil || !mw.autoHostTools.IsBound(ev.ToolDef) {
+			return deny("unbound_bash", "⛔ session approval requires a host-bound bash executor")
+		}
+		var valid bool
+		command, valid = ev.Args["command"].(string)
+		if !valid {
+			return deny("invalid_command", "⛔ session approval could not verify the command")
+		}
+		request.Command = command
+	} else {
+		operation, err := json.Marshal(struct {
+			Tool        string         `json:"tool"`
+			Description string         `json:"description"`
+			Arguments   map[string]any `json:"arguments"`
+		}{toolName, ev.ToolDef.Description, ev.Args})
+		if err != nil {
+			return deny("invalid_tool_arguments", "⛔ session approval could not encode tool arguments")
+		}
+		request.DeclaredTool = true
+		request.ParameterSummary = string(operation)
+		command = string(operation)
 	}
 	metadata := sandbox.NormalizeToolMetadata(ev.ToolDef.Metadata)
-	if metadata.ForceHITL {
+	if toolName == "bash" && metadata.ForceHITL {
 		scope, err := sandbox.NewToolScope()
 		if err != nil {
 			return deny("invalid_tool_policy", "⛔ session approval could not verify the tool policy")
@@ -590,6 +584,19 @@ func (mw *HITLMiddleware) recordAudit(out sandbox.Outcome, userDec, outcome stri
 }
 
 func (mw *HITLMiddleware) recordSessionAudit(ev *core.BeforeToolEvent, started time.Time, result sandbox.EngineOutcome, engineDecision, userDecision, outcome string) {
+	if mode := mw.autoPolicy.ApprovalMode(); (mode == sandbox.ApprovalModeAuto || mode == "") && mw.autoObserver != nil {
+		event := session.AutoDecisionEvent{Decision: "deny", Source: "policy", ReasonCode: result.ReasonCode}
+		if outcome == "executed" {
+			event.Decision = "allow"
+		}
+		if engineDecision == "review" {
+			event.Source = "reviewer"
+		}
+		if ev != nil && ev.Tool != nil {
+			event.ToolCallID, event.ToolName = ev.Tool.ID, ev.Tool.Function.Name
+		}
+		mw.autoObserver(event)
+	}
 	if mw.audit == nil {
 		return
 	}

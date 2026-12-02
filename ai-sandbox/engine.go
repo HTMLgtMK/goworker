@@ -64,7 +64,7 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 		}
 	}
 
-	if request.TrustedCapability.forceHuman || declared.ForceHITL || declared.RequiresPermission {
+	if request.TrustedCapability.forceHuman || declared.ForceHITL || (declared.RequiresPermission && snapshot.approvalMode != ApprovalModeAuto) {
 		if snapshot.approvalMode == ApprovalModeAuto {
 			outcome.Decision = EngineDeny
 			outcome.ReasonCode = "force_human_auto_denied"
@@ -182,6 +182,13 @@ func assessRequest(request Request, snapshot PolicySnapshot, declared ToolPolicy
 			config.Mode = ModeNormal
 		}
 		return Assess(request.Command, &config), nil
+	}
+
+	if request.DeclaredTool {
+		return RiskAssessment{
+			Level: RiskUnclassified, Source: SourceUnclassified,
+			Reasons: []Reason{{Code: "unclassified_tool", Detail: "external tool has no host-attested risk or scope"}},
+		}, nil
 	}
 
 	capability := request.TrustedCapability

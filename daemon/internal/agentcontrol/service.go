@@ -85,6 +85,11 @@ func (s *Service) AcquireControl(sessionID, clientID string) bool {
 	return s.leases.Acquire(sessionID, clientID)
 }
 
+// AcquireControlIfFree grants control without taking over another connection.
+func (s *Service) AcquireControlIfFree(sessionID, clientID string) bool {
+	return s.leases.AcquireIfFree(sessionID, clientID)
+}
+
 // ReleaseControl 释放 (sessionID, clientID) 的 control lease:仅该会话的持有者
 // 本人有效,他人调用为空操作。
 func (s *Service) ReleaseControl(sessionID, clientID string) {
@@ -184,7 +189,17 @@ func (s *Service) WithSecurityState(sessionID, clientID string, fn func(session.
 	})
 }
 
-// GetSecurityState reads the routed session's persisted security state while holding its
+// SecurityPersistenceAvailable reports whether this session has a backing security store.
+func (s *Service) SecurityPersistenceAvailable(sessionID string) bool {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return false
+	}
+	sess := rt.Session()
+	return sess != nil && sess.SecurityPersistenceAvailable()
+}
+
+// GetSecurityState reads the routed session's security state while holding its
 // control lease. Security changes are fenced against both takeover and runtime archive.
 func (s *Service) GetSecurityState(sessionID, clientID string) (session.SecurityState, error) {
 	var state session.SecurityState

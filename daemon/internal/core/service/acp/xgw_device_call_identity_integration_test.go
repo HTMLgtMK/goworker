@@ -71,6 +71,7 @@ func TestXGWDeviceCallCarriesRuntimeSessionAndRunIdentity(t *testing.T) {
 			ToolSource: ctx.FrontendContext.ToolSource,
 		}, runtimeagent.RunCallbacks{
 			Write:     ctx.Writer,
+			Decide:    approveDeviceTestTool,
 			EmitToken: ctx.FrontendContext.EmitToken,
 		})
 		if err != nil {

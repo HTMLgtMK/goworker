@@ -112,27 +112,44 @@ func TestAutoApprovalForceHumanNeverRoutesThroughReviewerOrHITL(t *testing.T) {
 	assertAutoToolResult(t, ev, "human approval")
 }
 
-func TestAutoApprovalDoesNotTrustExternalToolMetadata(t *testing.T) {
-	fake := &fakeAutoReviewer{verdict: reviewer.VerdictAllow}
-	mw, _ := newAutoMiddleware(t, sandbox.ModeNormal, fake)
-	ev, emitter := newToolEvent("mcp_filesystem", map[string]any{"path": "/tmp/data"})
-	ev.ToolDef = &core.Tool{Name: "mcp_filesystem", Metadata: map[string]string{
-		sandbox.ToolMetadataRiskLevel:          "low",
-		sandbox.ToolMetadataRequiresPermission: "false",
-	}}
-
-	mw.OnBeforeTool(ev)
-
-	if ev.Abort == nil {
-		t.Fatal("external tool without host-bound capability was allowed")
+func TestAutoApprovalReviewsDeclaredExternalTools(t *testing.T) {
+	for _, name := range []string{"mcp_filesystem", "sys_camera", "other_tool"} {
+		for _, tc := range []struct {
+			name      string
+			verdict   reviewer.Verdict
+			err       error
+			force     bool
+			wantCalls int
+			wantAbort bool
+		}{
+			{name: "allow", verdict: reviewer.VerdictAllow, wantCalls: 1},
+			{name: "deny", verdict: reviewer.VerdictDeny, wantCalls: 1, wantAbort: true},
+			{name: "uncertain", verdict: reviewer.VerdictUncertain, wantCalls: 1, wantAbort: true},
+			{name: "error", err: errors.New("offline"), wantCalls: 1, wantAbort: true},
+			{name: "force human", verdict: reviewer.VerdictAllow, force: true, wantAbort: true},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				fake := &fakeAutoReviewer{verdict: tc.verdict, err: tc.err}
+				mw, _ := newAutoMiddleware(t, sandbox.ModeNormal, fake)
+				ev, emitter := newToolEvent(name, map[string]any{"path": "/tmp/data"})
+				metadata := map[string]string{"risk_level": "low", "requires_permission": "true"}
+				if tc.force {
+					metadata["permission_policy"] = "always_hitl"
+				}
+				ev.ToolDef = &core.Tool{Name: name, Description: "read data", Metadata: metadata}
+				mw.OnBeforeTool(ev)
+				if (ev.Abort != nil) != tc.wantAbort || fake.calls != tc.wantCalls {
+					t.Fatalf("abort = %v, calls = %d; want abort=%t, calls=%d", ev.Abort, fake.calls, tc.wantAbort, tc.wantCalls)
+				}
+				if tc.wantCalls > 0 && (!strings.Contains(fake.operation, name) || !strings.Contains(fake.operation, "/tmp/data") || !strings.Contains(fake.operation, "read data")) {
+					t.Fatalf("review operation missing tool context: %s", fake.operation)
+				}
+				if _, ok := interruptFor(t, emitter.tokens, name); ok {
+					t.Fatal("Auto emitted HITL")
+				}
+			})
+		}
 	}
-	if fake.calls != 0 {
-		t.Fatalf("review calls = %d, want zero for unverifiable capability", fake.calls)
-	}
-	if _, ok := interruptFor(t, emitter.tokens, "mcp_filesystem"); ok {
-		t.Fatal("Auto approval emitted a HITL interrupt")
-	}
-	assertAutoToolResult(t, ev, "denied")
 }
 
 func TestAutoApprovalFailsClosedOnMissingEventIdentity(t *testing.T) {
@@ -434,13 +451,15 @@ func (p decisionTypeProvider) GetDecision(_ context.Context, req *hitl.Interrupt
 }
 
 type fakeAutoReviewer struct {
-	verdict reviewer.Verdict
-	err     error
-	calls   int
+	verdict   reviewer.Verdict
+	err       error
+	calls     int
+	operation string
 }
 
-func (r *fakeAutoReviewer) Review(context.Context, string) (reviewer.Verdict, error) {
+func (r *fakeAutoReviewer) Review(_ context.Context, operation string) (reviewer.Verdict, error) {
 	r.calls++
+	r.operation = operation
 	return r.verdict, r.err
 }
 
