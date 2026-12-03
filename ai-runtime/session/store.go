@@ -864,12 +864,22 @@ func (s *Store) RevokeScopedRuleAtRevision(id string, expectedRevision uint64) e
 // SecurityState returns a defensive copy of the latest valid session security state.
 // Missing or invalid records leave the approval mode at Manual and never grant access.
 func (s *Store) SecurityState() SecurityState {
+	state, _ := s.SecurityStateChecked()
+	return state
+}
+
+// SecurityStateChecked reports corrupt or poisoned state without exposing any grants.
+func (s *Store) SecurityStateChecked() (SecurityState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.appendPoisoned {
-		return SecurityState{ApprovalMode: ApprovalModeManual}
+		return SecurityState{ApprovalMode: ApprovalModeManual}, ErrStorePoisoned
 	}
-	return securityStateFromRecords(s.recs)
+	state, valid := replaySecurityState(s.recs)
+	if !valid {
+		return state, ErrSecurityStateInvalid
+	}
+	return state, nil
 }
 
 func validApprovalMode(mode ApprovalMode) bool {
@@ -914,11 +924,6 @@ func validateScopedRule(rule ScopedRule) error {
 		return fmt.Errorf("session: invalid scoped rule origin %q", rule.Origin)
 	}
 	return nil
-}
-
-func securityStateFromRecords(recs []Record) SecurityState {
-	state, _ := replaySecurityState(recs)
-	return state
 }
 
 func replaySecurityState(recs []Record) (SecurityState, bool) {

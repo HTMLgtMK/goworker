@@ -151,6 +151,9 @@ func (r *sessionCreationReporter) RequestPermissionResponse(ctx context.Context,
 	if err != nil {
 		return protocol.PermissionResponse{}, err
 	}
+	if option == "" {
+		return protocol.CancelledPermissionOutcome(), nil
+	}
 	return protocol.SelectedPermissionOutcome(option), nil
 }
 

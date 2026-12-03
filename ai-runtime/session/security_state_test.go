@@ -82,6 +82,9 @@ func TestSecurityStateInvalidRecordsFailClosed(t *testing.T) {
 			if got := reopened.SecurityState(); got.ApprovalMode != ApprovalModeManual || len(got.Rules) != 0 {
 				t.Fatalf("invalid records did not fail closed: %+v", got)
 			}
+			if _, err := reopened.SecurityStateChecked(); !errors.Is(err, ErrSecurityStateInvalid) {
+				t.Fatalf("checked state error = %v, want ErrSecurityStateInvalid", err)
+			}
 		})
 	}
 }

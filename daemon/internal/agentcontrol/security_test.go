@@ -59,6 +59,21 @@ func TestSecurityControlFencesReadsAndMutations(t *testing.T) {
 	}
 }
 
+func TestSecurityControlRejectsInvalidStoredMode(t *testing.T) {
+	store := newControlSecurityStore()
+	store.state.ApprovalMode = "invalid"
+	store.state.Revision = 7
+	store.state.Rules = []session.ScopedRule{controlRule("rule-a")}
+	service, runtime := newSecurityTestService(t, "session-invalid", store, nil)
+
+	for _, client := range []string{"client-a", "client-b"} {
+		state, err := service.GetSecurityState(runtime.ID, client)
+		if !errors.Is(err, session.ErrSecurityStateInvalid) || len(state.Rules) != 0 {
+			t.Fatalf("client %s: state = %+v, err = %v, want invalid without grants", client, state, err)
+		}
+	}
+}
+
 func TestSecurityControlRejectsAcceptEditsWithoutWriting(t *testing.T) {
 	store := newControlSecurityStore()
 	service, runtime := newSecurityTestService(t, "session-a", store, nil)

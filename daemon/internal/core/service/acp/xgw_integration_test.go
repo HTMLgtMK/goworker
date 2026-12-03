@@ -909,22 +909,44 @@ func TestXGWIntegrationApprovalAfterReconnect(t *testing.T) {
 		t.Fatalf("pending approvals = %d, want 1", len(pending))
 	}
 
-	// Either controller may answer; B responds here.
-	raw, err = stackB.liveCallRaw(t, XMethodApprovalRespond, map[string]any{
-		"sessionId": sid, "requestId": req.ID, "decision": map[string]any{"interrupt_id": req.ID, "type": "approve"},
-	})
-	if err != nil {
-		t.Fatalf("respond from new holder: %v", err)
+	// Both attached controllers race over the wire; exactly one response wins.
+	type approvalResult struct {
+		raw json.RawMessage
+		err error
 	}
-	var accepted map[string]any
-	if err := json.Unmarshal(raw, &accepted); err != nil || accepted["accepted"] != true {
-		t.Fatalf("respond result = %s (%v), want {accepted:true}", raw, err)
+	approvalStart := make(chan struct{})
+	approvalCtx, cancelApprovals := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelApprovals()
+	results := make(chan approvalResult, 2)
+	for _, stack := range []*xgwLiveStack{stackA, stackB} {
+		go func() {
+			<-approvalStart
+			var result json.RawMessage
+			err := stack.client.Call(approvalCtx, XMethodApprovalRespond, map[string]any{
+				"sessionId": sid, "requestId": req.ID, "decision": map[string]any{"interrupt_id": req.ID, "type": "approve"},
+			}, &result)
+			results <- approvalResult{raw: result, err: err}
+		}()
 	}
-	_, err = stackA.liveCallRaw(t, XMethodApprovalRespond, map[string]any{
-		"sessionId": sid, "requestId": req.ID, "decision": map[string]any{"interrupt_id": req.ID, "type": "approve"},
-	})
-	if err == nil {
-		t.Fatal("duplicate approval from another controller succeeded")
+	close(approvalStart)
+	successes := 0
+	for range 2 {
+		result := <-results
+		if result.err != nil {
+			var rpcErr *protocol.RPCError
+			if !errors.As(result.err, &rpcErr) {
+				t.Fatalf("approval request failed outside server rejection: %v", result.err)
+			}
+			continue
+		}
+		var accepted map[string]any
+		if err := json.Unmarshal(result.raw, &accepted); err != nil || accepted["accepted"] != true {
+			t.Fatalf("respond result = %s (%v), want {accepted:true}", result.raw, err)
+		}
+		successes++
+	}
+	if successes != 1 {
+		t.Fatalf("accepted %d concurrent controller responses, want one", successes)
 	}
 
 	deadline := time.Now().Add(5 * time.Second)

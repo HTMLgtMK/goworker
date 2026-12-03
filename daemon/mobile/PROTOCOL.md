@@ -185,7 +185,7 @@ Auto 审查命令时发送完整命令，审查其他工具时发送工具名、
 - `persistenceAvailable` 是服务端返回的持久化能力字段，不是客户端自行推断的状态。为 `false` 时审批模式及 revision 只保存在该内存 session 中，重启后不会恢复；切换模式仍可用，但持久化规则的添加、导入和撤销不可用。
 - `legacy/preview` 的 candidate 包含 `id`、`source`（`sandbox.allow_rules` 或 `sandbox.tool_allow_rules`）、`importable`，还可能有 `commandPrefix`、`toolId`、`scope`、`risk`、`effects`、`reason`。展示原因及完整范围；`importable:false` 不可选择。导入时服务端重新验证；旧命令前缀仅在可安全表达时收窄为精确 token 序列，旧工具 key 当前不可导入。预览不授予权限。
 - `legacy/import` 的 `ruleIds` 接受 1–256 个不重复 ID，使用最近一次读取到的 `expectedRevision`。响应中 `imported` 的每项含 `sourceRuleId`、新 session `ruleId`，重复导入时可能带 `deduplicated:true`。多条导入不是全有或全无：校验后的逐条持久化过程中仍可能部分成功；发生错误后重新 `get` / `rules/list` 和 preview，再决定是否重试。跨 session 的规则不会自动复制。
-- 查询和修改无需 attach；revision 用于并发冲突检测。归档或无运行时/持久存储的会话可能拒绝安全状态操作；不要承诺归档后仍能通过此 API 读取规则。
+- 查询和修改无需 attach；revision 用于并发冲突检测。归档或无运行时/持久存储的会话可能拒绝安全状态操作；不要承诺归档后仍能通过此 API 读取规则。持久化安全记录损坏或存储处于不确定状态时，`get` / `rules/list` 返回错误，不应把错误当成 revision 0 的正常空状态；执行侧仍回退 manual 且不加载授权规则。
 
 规则预览、导入和撤销示例（ID 仅作示意；前提是方法均在本连接的动态清单中，且 session-A 可路由）：
 

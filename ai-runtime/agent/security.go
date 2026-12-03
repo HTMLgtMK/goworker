@@ -15,7 +15,10 @@ var (
 	ErrSecurityPersistenceUnavailable = errors.New("agent: session security persistence unavailable")
 	ErrInvalidApprovalMode            = errors.New("agent: invalid session approval mode")
 	ErrScopedRuleConflict             = errors.New("agent: scoped rule ID conflicts with existing authorization")
+	ErrScopedRuleRetryLimit           = errors.New("agent: scoped rule retry limit exceeded")
 )
+
+const scopedRuleMaxAttempts = 4
 
 // SecurityPersistenceAvailable reports whether security changes have a backing store.
 func (s *Session) SecurityPersistenceAvailable() bool {
@@ -30,6 +33,34 @@ func (s *Session) SecurityState() session.SecurityState {
 		s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
 	}
 	return cloneSecurityState(s.securityState)
+}
+
+// SecurityStateChecked reports invalid store state while retaining fail-closed reads.
+func (s *Session) SecurityStateChecked() (session.SecurityState, error) {
+	s.securityMu.Lock()
+	defer s.securityMu.Unlock()
+	if s.deps.SecurityStore == nil {
+		return cloneSecurityState(s.securityState), nil
+	}
+	var state session.SecurityState
+	if checked, ok := s.deps.SecurityStore.(interface {
+		SecurityStateChecked() (session.SecurityState, error)
+	}); ok {
+		var err error
+		state, err = checked.SecurityStateChecked()
+		if err != nil {
+			s.securityState = session.SecurityState{ApprovalMode: session.ApprovalModeManual}
+			return cloneSecurityState(s.securityState), fmt.Errorf("agent: read security state: %w", err)
+		}
+	} else {
+		state = s.deps.SecurityStore.SecurityState()
+	}
+	if !validAgentApprovalMode(state.ApprovalMode) {
+		s.securityState = session.SecurityState{ApprovalMode: session.ApprovalModeManual}
+		return cloneSecurityState(s.securityState), session.ErrSecurityStateInvalid
+	}
+	s.securityState = cloneSecurityState(state)
+	return cloneSecurityState(s.securityState), nil
 }
 
 // SetApprovalMode updates the mode, persisting it when a store is configured.
@@ -91,7 +122,7 @@ func (s *Session) AddScopedRule(rule session.ScopedRule) error {
 	s.securityMu.Lock()
 	defer s.securityMu.Unlock()
 
-	for {
+	for attempt := 0; attempt < scopedRuleMaxAttempts; attempt++ {
 		err := s.deps.SecurityStore.AddScopedRule(rule)
 		if err == nil {
 			s.securityState = normalizedSecurityState(s.deps.SecurityStore.SecurityState())
@@ -114,6 +145,7 @@ func (s *Session) AddScopedRule(rule session.ScopedRule) error {
 		// A concurrent revoke won between the duplicate response and this read.
 		// Retry so this call still persists the requested grant.
 	}
+	return fmt.Errorf("%w: %q", ErrScopedRuleRetryLimit, rule.ID)
 }
 
 func (s *Session) AddScopedRuleAtRevision(expectedRevision uint64, rule session.ScopedRule) (bool, error) {

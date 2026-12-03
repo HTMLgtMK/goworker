@@ -16,7 +16,7 @@ func (r *SessionRuntime) SecurityState() (session.SecurityState, error) {
 	if err != nil {
 		return session.SecurityState{}, err
 	}
-	return sess.SecurityState(), nil
+	return sess.SecurityStateChecked()
 }
 
 // SetApprovalMode applies a mode change atomically with run snapshot capture and archive.
