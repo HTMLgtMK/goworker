@@ -363,7 +363,7 @@ func newHitlRunRuntime(t *testing.T, m *SessionManager, id string, pv core.Provi
 	deps := SessionDeps{
 		Config: cfg,
 		CollectTools: func(sb *sandbox.Config, options ToolCollectionOptions) []core.Tool {
-			return DefaultTools(sb, options.HostToolRegistry)
+			return DefaultTools(sb, options.HostTools)
 		},
 		NewProvider: func(*runtimeconfig.Config) (core.Provider, error) {
 			return pv, nil

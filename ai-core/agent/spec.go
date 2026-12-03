@@ -11,8 +11,8 @@ const defaultMaxIterations = int(^uint(0) >> 1) // math.MaxInt
 // Agent 是一个可使用工具的 ReAct Agent。
 type Agent struct {
 	provider      core.Provider
-	tools         []core.Tool
-	toolMap       map[string]core.Tool
+	toolSet       *core.ToolSet
+	toolSetErr    error
 	middlewares   []core.Middleware
 	maxIterations int
 	systemPrompt  string

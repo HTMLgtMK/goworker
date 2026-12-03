@@ -25,13 +25,14 @@ func resolveToolPath(cfg *sandbox.Config, path string) string {
 // DefaultTools 返回 Agent 的默认工具集。
 // cfg 为沙箱配置，nil 表示不启用沙箱。cfg.AllowedWorkDir 是工具执行目录基准
 // （bash 的 cmd.Dir 与 read/write 相对路径锚点）；会话级 cwd 由 Session.Run
-// 注入本配置副本实现优先。
-func DefaultTools(cfg *sandbox.Config, hostRegistry ...*core.HostToolRegistry) []core.Tool {
-	bash := hosttools.DefaultBashTool(cfg)
-	if len(hostRegistry) > 0 && hostRegistry[0] != nil {
-		bash = hostRegistry[0].Bind(bash)
+// 注入本配置副本实现优先。bash 写入 hostTools，其余工具通过返回值提供。
+// hostTools 必须由调用方提供，避免默认 bash 被误当作外部工具。
+func DefaultTools(cfg *sandbox.Config, hostTools *core.HostToolCollector) []core.Tool {
+	if hostTools == nil {
+		panic("agent: DefaultTools requires a host tool collector")
 	}
-	return []core.Tool{
+	bash := hosttools.DefaultBashTool(cfg)
+	tools := []core.Tool{
 		bash,
 		{
 			Name:        "read_file",
@@ -146,4 +147,6 @@ func DefaultTools(cfg *sandbox.Config, hostRegistry ...*core.HostToolRegistry) [
 			},
 		},
 	}
+	hostTools.Add(bash)
+	return tools[1:]
 }

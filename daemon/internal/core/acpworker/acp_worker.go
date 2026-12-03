@@ -86,14 +86,14 @@ func (w *acpWorker) setSession(sessionID, cwd string) {
 		if options.DisableDefaultTools {
 			return nil
 		}
-		return runtimeagent.DefaultTools(cfg, options.HostToolRegistry)
+		return runtimeagent.DefaultTools(cfg, options.HostTools)
 	}
 	if w.caller != nil && len(w.deviceTools) > 0 {
 		relayed := RelayDeviceTools(w.caller, w.deviceTools)
 		collectTools = func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
 			tools := make([]core.Tool, 0, len(relayed)+3)
 			if !options.DisableDefaultTools {
-				tools = append(tools, runtimeagent.DefaultTools(cfg, options.HostToolRegistry)...)
+				tools = append(tools, runtimeagent.DefaultTools(cfg, options.HostTools)...)
 			}
 			return append(tools, relayed...)
 		}

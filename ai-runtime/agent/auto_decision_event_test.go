@@ -33,7 +33,7 @@ func TestAutoDecisionPublishFailureDoesNotChangeDenial(t *testing.T) {
 	s := NewSession(SessionDeps{
 		Config: cfg, SecurityStore: newMemorySecurityStore(), RunEvents: journal,
 		CollectTools: func(sb *sandbox.Config, opts ToolCollectionOptions) []core.Tool {
-			return DefaultTools(sb, opts.HostToolRegistry)
+			return DefaultTools(sb, opts.HostTools)
 		},
 		NewProvider: func(*config.Config) (core.Provider, error) { return provider, nil },
 		NewReviewer: func(*config.Config) (middlewares.AutoReviewer, error) {
@@ -78,7 +78,7 @@ func TestAutoDecisionOnInvalidPolicySnapshot(t *testing.T) {
 	s := NewSession(SessionDeps{
 		Config: cfg, SecurityStore: newMemorySecurityStore(), RunEvents: journal,
 		CollectTools: func(sb *sandbox.Config, opts ToolCollectionOptions) []core.Tool {
-			return DefaultTools(sb, opts.HostToolRegistry)
+			return DefaultTools(sb, opts.HostTools)
 		},
 		NewProvider: func(*config.Config) (core.Provider, error) { return provider, nil },
 	})
@@ -132,7 +132,7 @@ func TestManagedAutoDecisionEventIsReplayed(t *testing.T) {
 	s := NewSession(SessionDeps{
 		Config: cfg, SecurityStore: security, RunJournal: journal, RunEvents: journal,
 		CollectTools: func(sb *sandbox.Config, opts ToolCollectionOptions) []core.Tool {
-			return DefaultTools(sb, opts.HostToolRegistry)
+			return DefaultTools(sb, opts.HostTools)
 		},
 		NewProvider: func(*config.Config) (core.Provider, error) { return provider, nil },
 		NewReviewer: func(*config.Config) (middlewares.AutoReviewer, error) {

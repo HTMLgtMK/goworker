@@ -46,6 +46,7 @@ func TestSessionAuditReviewerAndExternalEdit(t *testing.T) {
 				ev.ToolDef = &core.Tool{Name: "sys_test", Metadata: map[string]string{"requires_permission": "true", "risk_level": "critical"}}
 				pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionEdit})
 			}
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 			data, err := os.ReadFile(filepath.Join(dir, "audit.jsonl"))
 			if err != nil {
@@ -77,6 +78,7 @@ func TestSessionAuditWriteFailureLogsWarningWithoutChangingDecision(t *testing.T
 	mw, bash := newSessionPolicyMiddlewareWithAudit(t, sandbox.ModeNormal, sandbox.ApprovalModeManual, make(chan hitl.Decision), logger, nil)
 	ev, _ := newToolEvent("bash", map[string]any{"command": "printf safe"})
 	ev.ToolDef = &bash
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 	if ev.Abort != nil || !strings.Contains(logs.String(), "security audit write failed") {
 		t.Fatalf("abort = %+v, logs = %q", ev.Abort, logs.String())
@@ -110,6 +112,7 @@ func TestSessionAuditFailurePathsAndExternalTool(t *testing.T) {
 			ev, _ := newToolEvent("bash", map[string]any{"command": "touch secret-value"})
 			ev.ToolDef = &bash
 			tc.setup(mw, ev)
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 			if ev.Abort == nil {
 				t.Fatal("expected blocked tool")

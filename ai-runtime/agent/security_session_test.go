@@ -510,7 +510,7 @@ func TestUnmanagedManualSessionRunExecutesTrustedLowRiskBash(t *testing.T) {
 		Config:        cfg,
 		SecurityStore: newMemorySecurityStore(),
 		CollectTools: func(sandboxCfg *sandbox.Config, options ToolCollectionOptions) []core.Tool {
-			return DefaultTools(sandboxCfg, options.HostToolRegistry)
+			return DefaultTools(sandboxCfg, options.HostTools)
 		},
 		NewProvider: func(*config.Config) (core.Provider, error) { return provider, nil },
 	})

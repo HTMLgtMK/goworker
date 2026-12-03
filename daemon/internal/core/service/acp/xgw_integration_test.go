@@ -431,7 +431,7 @@ func newXGWToolPolicyControl(t *testing.T, id string, pv core.Provider) *xgwLive
 			if options.DisableDefaultTools {
 				return nil
 			}
-			return runtimeagent.DefaultTools(sb)
+			return runtimeagent.DefaultTools(sb, options.HostTools)
 		},
 		NewProvider: func(*runtimeconfig.Config) (core.Provider, error) { return pv, nil },
 		RunEvents:   &memEventJournal{},
@@ -841,7 +841,7 @@ func TestXGWIntegrationApprovalAfterReconnect(t *testing.T) {
 		{Role: "assistant", Content: "approved run done"},
 	}}
 	src := newXGWLiveControl(t, "xgw-proto-hitl", pv, func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
-		return runtimeagent.DefaultTools(cfg, options.HostToolRegistry)
+		return runtimeagent.DefaultTools(cfg, options.HostTools)
 	})
 
 	stackA := newXGWLiveStack(t, nil, src)

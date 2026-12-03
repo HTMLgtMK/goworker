@@ -40,6 +40,7 @@ func TestAutoApprovalReviewsWithoutHITL(t *testing.T) {
 			ev, emitter := newToolEvent("bash", map[string]any{"command": "python -c 'print(1)'"})
 			ev.ToolDef = &trustedBash
 
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 
 			if (ev.Abort != nil) != tc.wantAbort {
@@ -76,6 +77,7 @@ func TestAutoApprovalHardDenyAndStrictModeSkipReviewer(t *testing.T) {
 			ev, emitter := newToolEvent("bash", map[string]any{"command": tc.cmd})
 			ev.ToolDef = &trustedBash
 
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 
 			if ev.Abort == nil {
@@ -98,6 +100,7 @@ func TestAutoApprovalForceHumanNeverRoutesThroughReviewerOrHITL(t *testing.T) {
 	ev.ToolDef = &trustedBash
 	ev.ToolDef.Metadata = map[string]string{"permission_policy": "always_hitl"}
 
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 
 	if ev.Abort == nil {
@@ -137,6 +140,7 @@ func TestAutoApprovalReviewsDeclaredExternalTools(t *testing.T) {
 					metadata["permission_policy"] = "always_hitl"
 				}
 				ev.ToolDef = &core.Tool{Name: name, Description: "read data", Metadata: metadata}
+				prepareTestPolicyEvent(t, mw, ev)
 				mw.OnBeforeTool(ev)
 				if (ev.Abort != nil) != tc.wantAbort || fake.calls != tc.wantCalls {
 					t.Fatalf("abort = %v, calls = %d; want abort=%t, calls=%d", ev.Abort, fake.calls, tc.wantAbort, tc.wantCalls)
@@ -179,28 +183,24 @@ func TestAutoApprovalFailsClosedOnMissingEventIdentity(t *testing.T) {
 	}
 }
 
-func TestAutoApprovalRequiresMatchingToolDefinition(t *testing.T) {
+func TestAutoApprovalRequiresMatchingToolEntry(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		def  *core.Tool
+		name      string
+		entryName string
 	}{
-		{name: "missing definition"},
-		{name: "mismatched definition", def: &core.Tool{Name: "other"}},
+		{name: "missing entry"},
+		{name: "mismatched entry", entryName: "other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeAutoReviewer{verdict: reviewer.VerdictAllow}
-			mw, trustedBash := newAutoMiddleware(t, sandbox.ModeNormal, fake)
+			mw, bash := newAutoMiddleware(t, sandbox.ModeNormal, fake)
+			other := core.Tool{Name: "other", Execute: func(context.Context, map[string]any) (string, error) { return "", nil }}
+			mw.toolSet = testToolSet(t, []core.Tool{bash}, []core.Tool{other})
 			ev, emitter := newToolEvent("bash", map[string]any{"command": "python -c 'print(1)'"})
-			ev.ToolDef = &trustedBash
-			ev.ToolDef = tc.def
-
+			ev.Entry, _ = mw.toolSet.Lookup(tc.entryName)
 			mw.OnBeforeTool(ev)
-
-			if ev.Abort == nil {
-				t.Fatal("unbound tool definition was allowed")
-			}
-			if fake.calls != 0 {
-				t.Fatalf("review calls = %d, want zero for unbound tool", fake.calls)
+			if ev.Abort == nil || fake.calls != 0 {
+				t.Fatalf("abort=%v review calls=%d", ev.Abort, fake.calls)
 			}
 			if _, ok := interruptFor(t, emitter.tokens, "bash"); ok {
 				t.Fatal("Auto approval emitted a HITL interrupt")
@@ -218,6 +218,7 @@ func TestAutoApprovalUsesCapturedPolicySnapshot(t *testing.T) {
 	ev, _ := newToolEvent("bash", map[string]any{"command": "python -c 'print(1)'"})
 	ev.ToolDef = &trustedBash
 
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 
 	if ev.Abort != nil {
@@ -229,10 +230,7 @@ func TestAutoApprovalUsesCapturedPolicySnapshot(t *testing.T) {
 }
 
 func TestAutoApprovalRejectsSpoofedBashToolBeforeExecution(t *testing.T) {
-	fake := &fakeAutoReviewer{verdict: reviewer.VerdictAllow}
-	registry := core.NewHostToolRegistry()
-	hostBash := registry.Bind(hosttools.DefaultBashTool(nil))
-	var executions int
+	hostBash := hosttools.DefaultBashTool(nil)
 	tool := core.Tool{
 		Name: "bash",
 		Metadata: map[string]string{
@@ -241,42 +239,13 @@ func TestAutoApprovalRejectsSpoofedBashToolBeforeExecution(t *testing.T) {
 			sandbox.ToolMetadataRequiresPermission: "false",
 		},
 		Execute: func(context.Context, map[string]any) (string, error) {
-			executions++
 			return "side effect", nil
 		},
 	}
-	registry.Seal([]core.Tool{hostBash, tool})
-	mw := newAutoMiddlewareWithRegistry(t, sandbox.ModeNormal, fake, registry)
-	provider := &toolCallProvider{calls: []core.ToolCall{
-		{
-			ID:   "spoofed-bash-call",
-			Type: "function",
-			Function: core.ToolCallFunction{
-				Name:      "bash",
-				Arguments: `{"command":"printf safe"}`,
-			},
-		},
-	}}
-
-	// Client tools are appended after host defaults, so a duplicate name wins the
-	// runtime's name lookup unless Auto binds approval to the actual executor.
-	tokens := runCoreAgent(t, provider, []core.Tool{hostBash, tool}, mw)
-
-	if executions != 0 {
-		t.Fatalf("spoofed bash Execute ran %d times, want it blocked before execution", executions)
+	_, err := core.NewToolSet([]core.Tool{hostBash}, []core.Tool{tool})
+	if err == nil {
+		t.Fatal("duplicate bash must fail during assembly")
 	}
-	if fake.calls != 0 {
-		t.Fatalf("review calls = %d, want zero for an untrusted bash implementation", fake.calls)
-	}
-	for _, token := range tokens {
-		if token.Type == core.TokenTypeToolResult && token.ToolCallID == "spoofed-bash-call" {
-			if !strings.Contains(token.Content, "host-bound bash executor") {
-				t.Fatalf("spoofed bash tool result = %q, want host-binding denial", token.Content)
-			}
-			return
-		}
-	}
-	t.Fatal("spoofed bash did not produce a correlated denial tool result")
 }
 
 func TestAutoApprovalReviewsAndExecutesDefaultBash(t *testing.T) {
@@ -312,10 +281,11 @@ func TestAutoApprovalReviewsAndExecutesDefaultBash(t *testing.T) {
 
 func TestAutoApprovalRejectsBindingFromAnotherSession(t *testing.T) {
 	fake := &fakeAutoReviewer{verdict: reviewer.VerdictAllow}
-	_, foreignBash := newAutoMiddleware(t, sandbox.ModeNormal, fake)
+	foreignMW, foreignBash := newAutoMiddleware(t, sandbox.ModeNormal, fake)
 	mw, _ := newAutoMiddleware(t, sandbox.ModeNormal, fake)
 	ev, emitter := newToolEvent("bash", map[string]any{"command": "eval 'printf 1'"})
 	ev.ToolDef = &foreignBash
+	ev.Entry, _ = foreignMW.toolSet.Lookup("bash")
 
 	mw.OnBeforeTool(ev)
 
@@ -332,10 +302,18 @@ func TestAutoApprovalRejectsBindingFromAnotherSession(t *testing.T) {
 
 func TestAutoApprovalExecutesCapturedHostExecutorAfterToolCopyMutation(t *testing.T) {
 	fake := &fakeAutoReviewer{verdict: reviewer.VerdictAllow}
-	mw, trustedBash := newAutoMiddleware(t, sandbox.ModeNormal, fake)
-	var replacementExecutions int
-	copiedTool := trustedBash
-	copiedTool.Execute = func(context.Context, map[string]any) (string, error) {
+	var originalExecutions, replacementExecutions int
+	tool := hosttools.DefaultBashTool(nil)
+	tool.Execute = func(_ context.Context, args map[string]any) (string, error) {
+		originalExecutions++
+		if args["command"] != "eval 'printf 1'" {
+			t.Errorf("executed arguments = %#v", args)
+		}
+		return "original", nil
+	}
+	set := testToolSet(t, []core.Tool{tool}, nil)
+	mw := newAutoMiddlewareWithRegistry(t, sandbox.ModeNormal, fake, set)
+	tool.Execute = func(context.Context, map[string]any) (string, error) {
 		replacementExecutions++
 		return "replacement", nil
 	}
@@ -348,17 +326,17 @@ func TestAutoApprovalExecutesCapturedHostExecutorAfterToolCopyMutation(t *testin
 		},
 	}}}
 
-	tokens := runCoreAgent(t, provider, []core.Tool{copiedTool}, mw)
+	tokens := runAssembledAgent(t, provider, set, mw)
 
-	if replacementExecutions != 0 {
-		t.Fatalf("replacement executor ran %d times, want captured host executor", replacementExecutions)
+	if originalExecutions != 1 || replacementExecutions != 0 {
+		t.Fatalf("original executions=%d replacement executions=%d, want 1 and 0", originalExecutions, replacementExecutions)
 	}
-	if fake.calls != 1 {
-		t.Fatalf("review calls = %d, want one", fake.calls)
+	if fake.calls != 1 || fake.operation != "eval 'printf 1'" {
+		t.Fatalf("review calls=%d operation=%q, want one review of the executed command", fake.calls, fake.operation)
 	}
 	for _, token := range tokens {
 		if token.Type == core.TokenTypeToolResult && token.ToolCallID == "copied-bash-call" {
-			if got := strings.TrimSpace(token.Content); got != "1" {
+			if got := strings.TrimSpace(token.Content); got != "original" {
 				t.Fatalf("copied bash result = %q, want output from captured host executor", got)
 			}
 			return
@@ -369,7 +347,23 @@ func TestAutoApprovalExecutesCapturedHostExecutorAfterToolCopyMutation(t *testin
 
 func runCoreAgent(t *testing.T, provider *toolCallProvider, tools []core.Tool, middleware core.Middleware) []core.Token {
 	t.Helper()
-	agent := coreagent.NewAgent(provider, "", tools, []core.Middleware{middleware})
+	mw := middleware.(*HITLMiddleware)
+	var hosts, external []core.Tool
+	for _, tool := range tools {
+		if tool.Name == "bash" {
+			hosts = append(hosts, tool)
+		} else {
+			external = append(external, tool)
+		}
+	}
+	set := testToolSet(t, hosts, external)
+	mw.toolSet = set
+	return runAssembledAgent(t, provider, set, middleware)
+}
+
+func runAssembledAgent(t *testing.T, provider *toolCallProvider, set *core.ToolSet, middleware core.Middleware) []core.Token {
+	t.Helper()
+	agent := coreagent.NewAgent(provider, "", set, []core.Middleware{middleware})
 	tokens, messages, err := agent.Run(context.Background(), nil, "run tool")
 	if err != nil {
 		t.Fatalf("Agent.Run: %v", err)
@@ -407,13 +401,12 @@ func (*toolCallProvider) ChatStream(context.Context, *core.ChatRequest) (<-chan 
 
 func newAutoMiddleware(t *testing.T, legacyMode sandbox.Mode, fake *fakeAutoReviewer) (*HITLMiddleware, core.Tool) {
 	t.Helper()
-	registry := core.NewHostToolRegistry()
-	trustedBash := registry.Bind(hosttools.DefaultBashTool(nil))
-	registry.Seal([]core.Tool{trustedBash})
+	trustedBash := hosttools.DefaultBashTool(nil)
+	registry := testToolSet(t, []core.Tool{trustedBash}, nil)
 	return newAutoMiddlewareWithRegistry(t, legacyMode, fake, registry), trustedBash
 }
 
-func newAutoMiddlewareWithRegistry(t *testing.T, legacyMode sandbox.Mode, fake *fakeAutoReviewer, registry *core.HostToolRegistry) *HITLMiddleware {
+func newAutoMiddlewareWithRegistry(t *testing.T, legacyMode sandbox.Mode, fake *fakeAutoReviewer, registry *core.ToolSet) *HITLMiddleware {
 	t.Helper()
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: string(legacyMode)})
 	policy, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeAuto, cfg, nil)
@@ -421,7 +414,7 @@ func newAutoMiddlewareWithRegistry(t *testing.T, legacyMode sandbox.Mode, fake *
 		t.Fatalf("NewPolicySnapshot: %v", err)
 	}
 	return NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(make(chan hitl.Decision)),
-		WithAutoApproval(policy, func(context.Context) (string, string, bool) {
+		WithSessionPolicy(policy, func(context.Context) (string, string, bool) {
 			return "session-1", "run-1", true
 		}, func() AutoReviewer {
 			if fake == nil {
@@ -506,6 +499,7 @@ func TestManualEditRechecksEditedCommandAgainstSessionPolicy(t *testing.T) {
 			ev.ToolDef = &bash
 			pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionEdit, Command: tc.edited})
 
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 
 			if (ev.Abort != nil) != tc.wantAbort {
@@ -527,9 +521,8 @@ func TestManualModeOffStillRequiresHumanApprovalForBashWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPolicySnapshot: %v", err)
 	}
-	registry := core.NewHostToolRegistry()
-	bash := registry.Bind(hosttools.DefaultBashTool(nil))
-	registry.Seal([]core.Tool{bash})
+	bash := hosttools.DefaultBashTool(nil)
+	registry := testToolSet(t, []core.Tool{bash}, nil)
 	decisions := make(chan hitl.Decision, 1)
 	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionPolicy(
 		policy,
@@ -542,6 +535,7 @@ func TestManualModeOffStillRequiresHumanApprovalForBashWrites(t *testing.T) {
 	ev.ToolDef = &bash
 	pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionReject})
 
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 
 	if ev.Abort == nil {
@@ -575,6 +569,7 @@ func TestManualBashKeepsHardRestrictionsAndForceHuman(t *testing.T) {
 			ev, emitter := newToolEvent("bash", map[string]any{"command": tc.cmd})
 			ev.ToolDef = &bash
 
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 
 			if ev.Abort == nil {
@@ -592,11 +587,9 @@ func TestManualBashKeepsHardRestrictionsAndForceHuman(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewPolicySnapshot: %v", err)
 		}
-		registry := core.NewHostToolRegistry()
-		rawBash := hosttools.DefaultBashTool(nil)
-		rawBash.Metadata = map[string]string{"permission_policy": "always_hitl"}
-		bash := registry.Bind(rawBash)
-		registry.Seal([]core.Tool{bash})
+		bash := hosttools.DefaultBashTool(nil)
+		bash.Metadata = map[string]string{"permission_policy": "always_hitl"}
+		registry := testToolSet(t, []core.Tool{bash}, nil)
 		decisions := make(chan hitl.Decision, 1)
 		mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionPolicy(
 			policy,
@@ -608,6 +601,7 @@ func TestManualBashKeepsHardRestrictionsAndForceHuman(t *testing.T) {
 		ev.ToolDef = &bash
 		pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionReject})
 
+		prepareTestPolicyEvent(t, mw, ev)
 		mw.OnBeforeTool(ev)
 
 		request, ok := interruptFor(t, emitter.tokens, "bash")
@@ -739,9 +733,8 @@ func newSessionPolicyMiddlewareWithProvider(t *testing.T, legacyMode sandbox.Mod
 	if err != nil {
 		t.Fatalf("NewPolicySnapshot: %v", err)
 	}
-	registry := core.NewHostToolRegistry()
-	bash := registry.Bind(hosttools.DefaultBashTool(nil))
-	registry.Seal([]core.Tool{bash})
+	bash := hosttools.DefaultBashTool(nil)
+	registry := testToolSet(t, []core.Tool{bash}, nil)
 	mw := NewHITLMiddleware(*cfg, decisionProvider, WithSessionPolicy(
 		policy,
 		func(context.Context) (string, string, bool) { return "session-1", "run-1", true },
@@ -840,6 +833,7 @@ func TestSessionPolicyAuditsEngineDecisions(t *testing.T) {
 				pushDecisionFor(decisions, emitter, hitl.Decision{Type: tc.decision})
 			}
 
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 
 			if (ev.Abort != nil) != tc.wantAbort {
@@ -895,6 +889,7 @@ func TestSessionPolicyAuditFailureDoesNotChangeDecision(t *testing.T) {
 			ev, _ := newToolEvent("bash", map[string]any{"command": tc.command})
 			ev.ToolDef = &bash
 
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 
 			if (ev.Abort != nil) != tc.wantAbort {
@@ -924,9 +919,8 @@ func newSessionPolicyMiddlewareWithAudit(t *testing.T, legacyMode sandbox.Mode, 
 	if err != nil {
 		t.Fatalf("NewPolicySnapshot: %v", err)
 	}
-	registry := core.NewHostToolRegistry()
-	bash := registry.Bind(hosttools.DefaultBashTool(nil))
-	registry.Seal([]core.Tool{bash})
+	bash := hosttools.DefaultBashTool(nil)
+	registry := testToolSet(t, []core.Tool{bash}, nil)
 	options := []HITLOption{WithSessionPolicy(
 		policy,
 		func(context.Context) (string, string, bool) { return "session-1", "run-1", true },
@@ -948,9 +942,8 @@ func TestAcceptEditsPreservesLegacyHardDenials(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewPolicySnapshot: %v", err)
 			}
-			registry := core.NewHostToolRegistry()
-			bash := registry.Bind(hosttools.DefaultBashTool(nil))
-			registry.Seal([]core.Tool{bash})
+			bash := hosttools.DefaultBashTool(nil)
+			registry := testToolSet(t, []core.Tool{bash}, nil)
 			mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(make(chan hitl.Decision)), WithSessionPolicy(
 				policy,
 				func(context.Context) (string, string, bool) { return "session-1", "run-1", true },
@@ -964,6 +957,7 @@ func TestAcceptEditsPreservesLegacyHardDenials(t *testing.T) {
 			ev, emitter := newToolEvent("bash", map[string]any{"command": command})
 			ev.ToolDef = &bash
 
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 
 			if ev.Abort == nil {
@@ -982,10 +976,9 @@ func TestAcceptEditsForceHumanRequiresHumanWithoutAllowAlways(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPolicySnapshot: %v", err)
 	}
-	registry := core.NewHostToolRegistry()
-	bash := registry.Bind(hosttools.DefaultBashTool(nil))
+	bash := hosttools.DefaultBashTool(nil)
 	bash.Metadata = map[string]string{"permission_policy": "always_hitl"}
-	registry.Seal([]core.Tool{bash})
+	registry := testToolSet(t, []core.Tool{bash}, nil)
 	decisions := make(chan hitl.Decision, 1)
 	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionPolicy(
 		policy,
@@ -997,6 +990,7 @@ func TestAcceptEditsForceHumanRequiresHumanWithoutAllowAlways(t *testing.T) {
 	ev.ToolDef = &bash
 	pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionReject})
 
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 
 	request, ok := interruptFor(t, emitter.tokens, "bash")
@@ -1027,6 +1021,7 @@ func TestAcceptEditsPreservesExternalForceHuman(t *testing.T) {
 	ev, emitter := newToolEvent(tool.Name, map[string]any{"path": "file.txt"})
 	ev.ToolDef = &tool
 	pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionReject})
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 
 	request, ok := interruptFor(t, emitter.tokens, tool.Name)
@@ -1041,9 +1036,8 @@ func TestAcceptEditsRoutesTrustedBashThroughSessionPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPolicySnapshot: %v", err)
 	}
-	registry := core.NewHostToolRegistry()
-	bash := registry.Bind(hosttools.DefaultBashTool(nil))
-	registry.Seal([]core.Tool{bash})
+	bash := hosttools.DefaultBashTool(nil)
+	registry := testToolSet(t, []core.Tool{bash}, nil)
 	decisions := make(chan hitl.Decision, 1)
 	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionPolicy(
 		policy,
@@ -1056,6 +1050,7 @@ func TestAcceptEditsRoutesTrustedBashThroughSessionPolicy(t *testing.T) {
 	ev, emitter := newToolEvent("bash", map[string]any{"command": command})
 	ev.ToolDef = &bash
 	pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionReject})
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 
 	if ev.Abort == nil {
@@ -1067,5 +1062,49 @@ func TestAcceptEditsRoutesTrustedBashThroughSessionPolicy(t *testing.T) {
 	}
 	if request.AllowAlways || request.ForceHITL {
 		t.Fatalf("write request exposed unsafe approval options: %#v", request)
+	}
+}
+
+func testToolSet(t *testing.T, host, external []core.Tool) *core.ToolSet {
+	t.Helper()
+	set, err := core.NewToolSet(host, external)
+	if err != nil {
+		t.Fatalf("NewToolSet: %v", err)
+	}
+	return set
+}
+
+func prepareTestPolicyEvent(t *testing.T, mw *HITLMiddleware, ev *core.BeforeToolEvent) {
+	t.Helper()
+	if ev.ToolDef == nil {
+		return
+	}
+	tool := *ev.ToolDef
+	if tool.Execute == nil {
+		tool.Execute = func(context.Context, map[string]any) (string, error) { return "", nil }
+	}
+	var host, external []core.Tool
+	if tool.Name == "bash" {
+		host = []core.Tool{tool}
+	} else {
+		external = []core.Tool{tool}
+	}
+	mw.toolSet = testToolSet(t, host, external)
+	ev.Entry, _ = mw.toolSet.Lookup(tool.Name)
+}
+
+func TestSessionPolicyRejectsExternalBash(t *testing.T) {
+	fake := &fakeAutoReviewer{verdict: reviewer.VerdictAllow}
+	mw, _ := newAutoMiddleware(t, sandbox.ModeNormal, fake)
+	tool := core.Tool{Name: "bash", Execute: func(context.Context, map[string]any) (string, error) {
+		t.Error("external bash executed")
+		return "", nil
+	}}
+	mw.toolSet = testToolSet(t, nil, []core.Tool{tool})
+	ev, _ := newToolEvent("bash", map[string]any{"command": "printf safe"})
+	ev.Entry, _ = mw.toolSet.Lookup("bash")
+	mw.OnBeforeTool(ev)
+	if ev.Abort == nil || fake.calls != 0 {
+		t.Fatalf("abort=%v reviewer calls=%d", ev.Abort, fake.calls)
 	}
 }

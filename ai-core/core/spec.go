@@ -21,8 +21,6 @@ type Tool struct {
 	// 中间件按需读取，provider 序列化时不输出。
 	Metadata map[string]string
 	Execute  func(ctx context.Context, args map[string]any) (string, error)
-
-	hostBinding *hostToolBinding
 }
 
 // ---- 消息 ----
@@ -261,7 +259,8 @@ type BeforeToolEvent struct {
 	Iteration int
 	History   []Message
 	Tool      *ToolCall
-	ToolDef   *Tool // 命中的工具定义（含 Metadata）；未知工具时为 nil
+	ToolDef   *Tool      // 命中的工具定义（含 Metadata）；未知工具时为 nil
+	Entry     *ToolEntry // Immutable identity shared by policy and dispatch.
 	Emit      TokenEmitter
 	Args      map[string]any
 	Abort     *ToolAbort
@@ -303,6 +302,13 @@ type AfterModel interface {
 type BeforeTool interface {
 	Middleware
 	OnBeforeTool(*BeforeToolEvent) *MiddlewareResponse
+}
+
+// ToolAuthorizer runs after other BeforeTool hooks, immediately before dispatch.
+// Only one authorizer may be registered on an agent.
+type ToolAuthorizer interface {
+	BeforeTool
+	ToolAuthorization()
 }
 
 type AfterTool interface {

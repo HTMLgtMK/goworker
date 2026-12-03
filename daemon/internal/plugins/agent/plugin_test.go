@@ -132,7 +132,9 @@ func TestCollectToolsCanOmitOnlyRuntimeDefaults(t *testing.T) {
 		t.Errorf("default write_file tool should be omitted, got count %d", got["write_file"])
 	}
 
-	allTools := p.collectToolsWithResources(nil, resources, runtimeagent.ToolCollectionOptions{})
+	collector := &core.HostToolCollector{}
+	allTools := p.collectToolsWithResources(nil, resources, runtimeagent.ToolCollectionOptions{HostTools: collector})
+	allTools = append(allTools, collector.Tools()...)
 	for name, want := range map[string]int{"bash": 2, "read_file": 2, "write_file": 1} {
 		if count := countCoreTools(allTools, name); count != want {
 			t.Errorf("tool %q count = %d, want %d including registered same-name tools", name, count, want)
@@ -166,7 +168,7 @@ func TestCollectToolsPreservesRegisteredToolMetadata(t *testing.T) {
 	}
 	p := &AgentPlugin{hub: hub, cfg: cfg}
 
-	for _, tool := range p.collectTools(nil, runtimeagent.ToolCollectionOptions{}) {
+	for _, tool := range p.collectTools(nil, runtimeagent.ToolCollectionOptions{HostTools: &core.HostToolCollector{}}) {
 		if tool.Name != "custom_write" {
 			continue
 		}
@@ -720,7 +722,7 @@ func TestCollectTools_IncludesSkills(t *testing.T) {
 	// 惰性 ensure 已发布资源代快照：collectTools 从代快照读技能，注入要写进当前代。
 	p.currentResources().skills = append([]skills.Skill(nil), p.skills...)
 
-	tools := p.collectTools(nil, runtimeagent.ToolCollectionOptions{})
+	tools := p.collectTools(nil, runtimeagent.ToolCollectionOptions{HostTools: &core.HostToolCollector{}})
 	var found *core.Tool
 	for i := range tools {
 		if tools[i].Name == "skill_gofmt" {
@@ -974,7 +976,7 @@ func TestResourceSnapshotsKeepOldMCPCallsAliveAcrossRefresh(t *testing.T) {
 	}
 	oldResources.mcpTools = []core.Tool{oldTool}
 	p.publishResources(oldResources)
-	oldTools := p.collectToolsWithResources(nil, oldResources, runtimeagent.ToolCollectionOptions{})
+	oldTools := p.collectToolsWithResources(nil, oldResources, runtimeagent.ToolCollectionOptions{HostTools: &core.HostToolCollector{}})
 	foundOldSkill := false
 	for _, tool := range oldTools {
 		if tool.Name == "skill_old_skill" {
@@ -1620,7 +1622,7 @@ func TestCollectTools_RegistersMemorySearch(t *testing.T) {
 	p.memory.UpsertTask(&memory.Task{Title: "查询长沙天气", Status: "closed", Summary: "昨天查的"})
 
 	cfg := p.sandboxConfig()
-	tools := p.collectTools(&cfg, runtimeagent.ToolCollectionOptions{})
+	tools := p.collectTools(&cfg, runtimeagent.ToolCollectionOptions{HostTools: &core.HostToolCollector{}})
 	var ms *core.Tool
 	for i := range tools {
 		if tools[i].Name == "memory_search" {
@@ -1647,7 +1649,7 @@ func TestCollectTools_RegistersMemorySearch(t *testing.T) {
 	p2 := newAgentPlugin(hub2)
 	p2.memory = nil
 	cfg2 := p2.sandboxConfig()
-	for _, tl := range p2.collectTools(&cfg2, runtimeagent.ToolCollectionOptions{}) {
+	for _, tl := range p2.collectTools(&cfg2, runtimeagent.ToolCollectionOptions{HostTools: &core.HostToolCollector{}}) {
 		if tl.Name == "memory_search" {
 			t.Fatal("memory_search should not register when memory disabled")
 		}

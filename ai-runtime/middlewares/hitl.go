@@ -32,7 +32,7 @@ type HITLMiddleware struct {
 	autoPolicy         sandbox.PolicySnapshot
 	autoIdentity       func(context.Context) (string, string, bool)
 	autoReviewer       AutoReviewer
-	autoHostTools      *core.HostToolRegistry
+	toolSet            *core.ToolSet
 	autoObserver       func(session.AutoDecisionEvent)
 	runGrantsMu        sync.RWMutex
 	runGrants          map[runGrantKey][]sandbox.SessionAllowRule
@@ -54,20 +54,13 @@ type AutoIdentity func(context.Context) (sessionID, runID string, ok bool)
 // WithSessionPolicy enables run-snapshot-based decisions for session approval modes.
 // The resolver supplies a run-scoped identity for policy decisions.
 // Auto approval requires a manager-issued identity; Manual may use an unmanaged run scope.
-func WithSessionPolicy(snapshot sandbox.PolicySnapshot, identity AutoIdentity, review AutoReviewer, hostTools *core.HostToolRegistry) HITLOption {
+func WithSessionPolicy(snapshot sandbox.PolicySnapshot, identity AutoIdentity, review AutoReviewer, toolSet *core.ToolSet) HITLOption {
 	return func(mw *HITLMiddleware) {
 		mw.policyEnabled = true
 		mw.autoPolicy = snapshot
 		mw.autoIdentity = identity
 		mw.autoReviewer = review
-		mw.autoHostTools = hostTools
-	}
-}
-
-// WithAutoApproval enables the Auto session policy and reviewer route.
-func WithAutoApproval(snapshot sandbox.PolicySnapshot, identity AutoIdentity, review AutoReviewer, hostTools *core.HostToolRegistry) HITLOption {
-	return func(mw *HITLMiddleware) {
-		WithSessionPolicy(snapshot, identity, review, hostTools)(mw)
+		mw.toolSet = toolSet
 	}
 }
 
@@ -173,6 +166,8 @@ func NewHITLMiddleware(cfg sandbox.Config, dp hitl.DecisionProvider, opts ...HIT
 
 func (mw *HITLMiddleware) Name() string { return "HITLMiddleware" }
 
+func (*HITLMiddleware) ToolAuthorization() {}
+
 func (mw *HITLMiddleware) OnBeforeModel(ev *core.BeforeModelEvent) *core.MiddlewareResponse {
 	return &core.MiddlewareResponse{}
 }
@@ -231,16 +226,21 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 	}
 
 	toolName := ev.Tool.Function.Name
-	if strings.TrimSpace(toolName) == "" || ev.ToolDef == nil || ev.ToolDef.Name != toolName {
-		return deny("missing_tool_definition", "⛔ session approval requires a host-bound tool definition")
+	if mw.toolSet == nil || !mw.toolSet.Contains(ev.Entry) {
+		return deny("missing_tool_definition", "⛔ session approval requires an assembled tool entry")
 	}
+	definition := ev.Entry.Definition()
+	if strings.TrimSpace(toolName) == "" || definition.Name != toolName {
+		return deny("missing_tool_definition", "⛔ session approval requires an assembled tool definition")
+	}
+	ev.ToolDef = &definition
 	request := sandbox.Request{
 		SessionID: sessionID, RunID: runID, ToolCallID: ev.Tool.ID,
 		ToolName: toolName, DeclaredMetadata: ev.ToolDef.Metadata,
 	}
 	command := ""
 	if toolName == "bash" {
-		if mw.autoHostTools == nil || !mw.autoHostTools.IsBound(ev.ToolDef) {
+		if !ev.Entry.IsHost() {
 			return deny("unbound_bash", "⛔ session approval requires a host-bound bash executor")
 		}
 		var valid bool
@@ -822,7 +822,7 @@ func (mw *HITLMiddleware) recheckEditedSessionCommand(ev *core.BeforeToolEvent, 
 	}
 	if mw.autoIdentity == nil || ev.Ctx == nil || ev.Tool == nil || ev.ToolDef == nil ||
 		ev.ToolDef.Name != "bash" || strings.TrimSpace(ev.Tool.ID) == "" ||
-		mw.autoHostTools == nil || !mw.autoHostTools.IsBound(ev.ToolDef) {
+		mw.toolSet == nil || !mw.toolSet.Contains(ev.Entry) || !ev.Entry.IsHost() {
 		return deny("edited_tool_unverified", "⛔ edited command could not be verified against session policy")
 	}
 	sessionID, runID, ok := mw.autoIdentity(ev.Ctx)

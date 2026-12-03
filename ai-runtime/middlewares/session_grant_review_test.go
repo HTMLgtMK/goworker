@@ -60,6 +60,7 @@ func TestSessionAllowAlwaysUnavailableForUnknownEffects(t *testing.T) {
 	mw.sessionAllowAlways = func(session.ScopedRule) error { persisted = true; return nil }
 	ev, emitter := newToolEvent("bash", map[string]any{"command": "some_unknown_tool arg"})
 	ev.ToolDef = &bash
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 	req, ok := interruptFor(t, emitter.tokens, "bash")
 	if !ok || req.AllowAlways || req.AllowAlwaysPersistable || req.AllowAlwaysScopeTrusted {
@@ -86,6 +87,7 @@ func TestSessionAllowAlwaysAppliesWithinRunOnlyAfterPersistence(t *testing.T) {
 			for i := 0; i < 2; i++ {
 				ev, _ := newToolEvent("bash", map[string]any{"command": "touch notes.txt"})
 				ev.ToolDef = &bash
+				prepareTestPolicyEvent(t, mw, ev)
 				mw.OnBeforeTool(ev)
 				if (ev.Abort != nil) != (tc.persistErr != nil) {
 					t.Fatalf("call %d: abort=%v, persistence error=%v", i, ev.Abort, tc.persistErr)

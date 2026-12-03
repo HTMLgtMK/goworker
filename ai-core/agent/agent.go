@@ -18,15 +18,25 @@ func WithMaxIterations(n int) Option {
 	}
 }
 
-func NewAgent(provider core.Provider, systemPrompt string, tools []core.Tool, mws []core.Middleware, opts ...Option) *Agent {
-	tm := make(map[string]core.Tool, len(tools))
-	for _, t := range tools {
-		tm[t.Name] = t
+// NewAgent uses the assembled tool identities for policy and execution.
+func NewAgent(provider core.Provider, systemPrompt string, set *core.ToolSet, mws []core.Middleware, opts ...Option) *Agent {
+	var err error
+	if set == nil {
+		err = fmt.Errorf("agent: tool set is required")
+	}
+	authorizers := 0
+	for _, mw := range mws {
+		if _, ok := mw.(core.ToolAuthorizer); ok {
+			authorizers++
+		}
+	}
+	if authorizers > 1 && err == nil {
+		err = fmt.Errorf("agent: multiple tool authorizers are not supported")
 	}
 	a := &Agent{
 		provider:      provider,
-		tools:         tools,
-		toolMap:       tm,
+		toolSet:       set,
+		toolSetErr:    err,
 		middlewares:   mws,
 		maxIterations: defaultMaxIterations,
 		systemPrompt:  systemPrompt,
@@ -41,6 +51,9 @@ func NewAgent(provider core.Provider, systemPrompt string, tools []core.Tool, mw
 // 调用者必须 drain 到 tokenCh 关闭，然后读取 <-msgCh。
 // HITL 决策通过 middleware 的 DecisionProvider 处理，不在 Run 参数中传递。
 func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (<-chan core.Token, <-chan []core.Message, error) {
+	if a.toolSetErr != nil {
+		return nil, nil, a.toolSetErr
+	}
 	a.fireMiddlewareEvent(&core.BeforeAgentEvent{Ctx: ctx, Input: input})
 	messages := a.buildMessages(history, input)
 
@@ -65,7 +78,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 			req := &core.ChatRequest{
 				Model:    a.provider.Model(),
 				Messages: messages,
-				Tools:    a.tools,
+				Tools:    a.toolSet.Definitions(),
 			}
 
 			resp, streamed, err := a.chat(ctx, req, ch)
@@ -128,7 +141,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 				})
 
 				result := ""
-				tool, known := a.toolMap[tc.Function.Name]
+				entry, known := a.toolSet.Lookup(tc.Function.Name)
 				switch {
 				case tc.Type != "function":
 					result = fmt.Sprintf("unsupported tool call type: %s", tc.Type)
@@ -139,14 +152,18 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 					if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 						result = fmt.Sprintf("invalid args: %v", err)
 					} else {
-						btEv := &core.BeforeToolEvent{Ctx: ctx, Iteration: iter, History: messages, Tool: &tc, ToolDef: &tool, Emit: tokenEmitter{ch: ch}, Args: args}
-						a.fireMiddlewareEvent(btEv)
+						tool := entry.Definition()
+						btEv := &core.BeforeToolEvent{Ctx: ctx, Iteration: iter, History: messages, Tool: &tc, ToolDef: &tool, Entry: entry, Emit: tokenEmitter{ch: ch}, Args: args}
+						originalCall := tc
+						a.fireBeforeTool(btEv, entry, originalCall)
+						tc = originalCall
+						args = btEv.Args
 						if btEv.Abort != nil {
 							result = abortResult(btEv.Abort, tc.ID)
 						} else {
 							toolCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 							var execErr error
-							result, execErr = tool.ExecuteBound(toolCtx, args)
+							result, execErr = entry.Execute(toolCtx, args)
 							cancel()
 							if execErr != nil {
 								result = fmt.Sprintf("error: %v", execErr)
@@ -208,6 +225,41 @@ func (a *Agent) chat(ctx context.Context, req *core.ChatRequest, ch chan<- core.
 	return nil, false, fmt.Errorf("stream ended without a complete response")
 }
 
+// fireBeforeTool keeps authorization last and rejects identity changes by hooks.
+func (a *Agent) fireBeforeTool(ev *core.BeforeToolEvent, entry *core.ToolEntry, call core.ToolCall) {
+	deny := func(message string) {
+		ev.Abort = &core.ToolAbort{Messages: []core.Message{{Role: "tool", ToolCallID: call.ID, Content: message}}}
+	}
+	for _, final := range []bool{false, true} {
+		for _, mw := range a.middlewares {
+			m, ok := mw.(core.BeforeTool)
+			_, authorizer := mw.(core.ToolAuthorizer)
+			if !ok || authorizer != final {
+				continue
+			}
+			if ev.Tool == nil || *ev.Tool != call || ev.Entry != entry {
+				deny("tool identity changed before execution")
+				return
+			}
+			if authorizer {
+				definition := entry.Definition()
+				ev.ToolDef = &definition
+			}
+			resp := m.OnBeforeTool(ev)
+			if ev.Abort != nil {
+				return
+			}
+			if resp != nil && resp.Err != nil {
+				deny("tool authorization failed")
+				return
+			}
+		}
+	}
+	if ev.Tool == nil || *ev.Tool != call || ev.Entry != entry {
+		deny("tool identity changed before execution")
+	}
+}
+
 // fireMiddlewareEvent 统一分发 middleware 事件到各 hook 接口。
 // event 必须是 *core.{Before,After}{Agent,Model,Tool}Event 的指针。
 func (a *Agent) fireMiddlewareEvent(event any) {
@@ -228,10 +280,6 @@ func (a *Agent) fireMiddlewareEvent(event any) {
 		case *core.AfterModelEvent:
 			if m, ok := mw.(core.AfterModel); ok {
 				m.OnAfterModel(ev)
-			}
-		case *core.BeforeToolEvent:
-			if m, ok := mw.(core.BeforeTool); ok {
-				m.OnBeforeTool(ev)
 			}
 		case *core.AfterToolEvent:
 			if m, ok := mw.(core.AfterTool); ok {

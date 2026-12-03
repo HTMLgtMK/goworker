@@ -86,6 +86,7 @@ func TestExternalAutoApprovalRejectsUnreviewableAndRestrictedTools(t *testing.T)
 			mw, _ := newAutoMiddleware(t, tc.mode, fake)
 			ev, emitter := newToolEvent("any_tool", tc.args)
 			ev.ToolDef = &core.Tool{Name: "any_tool", Metadata: map[string]string{"risk_level": "benign"}}
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 			if ev.Abort == nil || fake.calls != 0 {
 				t.Fatalf("abort = %v, review calls = %d", ev.Abort, fake.calls)
@@ -108,6 +109,7 @@ func TestExternalReviewAuditDoesNotContainArguments(t *testing.T) {
 	mw, _ := newSessionPolicyMiddlewareWithAudit(t, sandbox.ModeNormal, sandbox.ApprovalModeAuto, nil, logger, fake)
 	ev, _ := newToolEvent("sys_test", map[string]any{"secret": "confidential-value"})
 	ev.ToolDef = &core.Tool{Name: "sys_test", Description: "confidential-description"}
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 	if ev.Abort != nil || fake.calls != 1 {
 		t.Fatalf("abort = %v, review calls = %d", ev.Abort, fake.calls)

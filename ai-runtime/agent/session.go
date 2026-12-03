@@ -153,15 +153,23 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 		}
 		sandboxCfg.AllowedWorkDir = cwd
 	}
-	hostTools := core.NewHostToolRegistry()
-	req.ToolOptions.HostToolRegistry = hostTools
+	hostTools := &core.HostToolCollector{}
+	req.ToolOptions.HostTools = hostTools
 	tools := s.deps.CollectTools(sandboxCfg, req.ToolOptions)
 	// 连接级工具源惰性合并：probe 只在本轮确实收集工具时发生一次，probe 失败
 	// 返回空切片，不影响 bash/mcp 工具。
 	if req.ToolSource != nil {
 		tools = append(tools, req.ToolSource(ctx)...)
 	}
-	hostTools.Seal(tools)
+	toolSet, err := core.NewToolSet(hostTools.Tools(), tools)
+	if err != nil {
+		err = fmt.Errorf("agent: assemble tools: %w", err)
+		if cb.Write != nil {
+			cb.Write(fmt.Sprintf("✘ %v\n", err))
+		}
+		return RunResult{State: RunFailed, Err: err}, nil
+	}
+	tools = toolSet.Definitions()
 
 	// 命令决策审计：配置开启时首次 Run 惰性打开，复用文件句柄（不每轮重开）。
 	if s.audit == nil && cfg.Sandbox.AuditLog {
@@ -185,11 +193,11 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	// 见 errcapture.go 的 happens-before 论证。
 	errCap := &runErrorCapture{}
 	policy, reviewer, policyEnabled := s.autoApprovalDependencies(ctx, securitySnapshot, sandboxCfg, cfg)
-	mws := s.buildMiddlewareChain(cb, provider, sandboxCfg, cfg, decisions, errCap, policy, reviewer, policyEnabled, securitySnapshot.ApprovalMode == session.ApprovalModeAuto, hostTools)
+	mws := s.buildMiddlewareChain(cb, provider, sandboxCfg, cfg, decisions, errCap, policy, reviewer, policyEnabled, securitySnapshot.ApprovalMode == session.ApprovalModeAuto, toolSet)
 	systemPrompt := s.buildSystemPrompt(cfg, tools)
 
 	opts := []coreagent.Option{coreagent.WithMaxIterations(cfg.LLM.MaxIterations)}
-	agent := coreagent.NewAgent(provider, systemPrompt, tools, mws, opts...)
+	agent := coreagent.NewAgent(provider, systemPrompt, toolSet, mws, opts...)
 
 	// agentCtx 不设硬超时：多轮 tool call 总耗时不可控，5 分钟硬超时只会在工具循环
 	// 中途切断会话，且超时瞬间 sendToken 会把唯一的错误提示吞掉，前端表现成"莫名停止"。
@@ -394,7 +402,7 @@ func sessionRuleEffects(names []string) (sandbox.Effects, bool) {
 
 // buildMiddlewareChain 组装中间件：HITL、usage、iteration、可选 memory、compression，最后捕获错误。
 // memory 在 compression 前以便按注入后的历史计量；错误捕获读取 AfterAgentEvent.Err。
-func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture, policy sandbox.PolicySnapshot, autoReviewer middlewares.AutoReviewer, policyEnabled, autoMode bool, hostTools *core.HostToolRegistry) []core.Middleware {
+func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture, policy sandbox.PolicySnapshot, autoReviewer middlewares.AutoReviewer, policyEnabled, autoMode bool, toolSet *core.ToolSet) []core.Middleware {
 	publish := func(event string, data any) {
 		if cb.Publish != nil {
 			cb.Publish(event, data)
@@ -416,11 +424,7 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 			}
 			return "", "", false
 		}
-		if policy.ApprovalMode() == sandbox.ApprovalModeAuto {
-			hitlOptions = append(hitlOptions, middlewares.WithAutoApproval(policy, identity, autoReviewer, hostTools))
-		} else {
-			hitlOptions = append(hitlOptions, middlewares.WithSessionPolicy(policy, identity, nil, hostTools))
-		}
+		hitlOptions = append(hitlOptions, middlewares.WithSessionPolicy(policy, identity, autoReviewer, toolSet))
 		// Keep observing fail-closed denials even if snapshot construction failed.
 		if autoMode {
 			hitlOptions = append(hitlOptions, middlewares.WithAutoDecisionObserver(func(event session.AutoDecisionEvent) {
@@ -449,7 +453,7 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 		cfg.LLM.CompressAt,
 	)
 
-	mws := []core.Middleware{hitlMw, usageMw, iterationMw}
+	mws := []core.Middleware{usageMw, iterationMw}
 	if s.deps.Memory != nil {
 		memMw := middlewares.NewMemoryMiddleware(&memoryClientAdapter{s.deps.Memory}, cfg.Memory, contextWindow(cfg))
 		mws = append(mws, memMw)
@@ -462,7 +466,8 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 		}
 		mws = append(mws, middlewares.NewTitleMiddleware(s.deps.TitleStore, once, provider, cfg, s.deps.SessionEvent))
 	}
-	return append(mws, compressMw, errCap)
+	// The policy must see the final arguments immediately before dispatch.
+	return append(mws, compressMw, errCap, hitlMw)
 }
 
 func contextWindow(cfg *runtimeconfig.Config) int {

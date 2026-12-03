@@ -648,6 +648,7 @@ func TestHITL_BashApproveAlwaysPersistsSessionRuleBeforeExecution(t *testing.T) 
 	mw, _, toolDef := withTestSessionPolicy(t, mw)
 	ev, em := newToolEvent("bash", map[string]any{"command": "git push origin main"})
 	ev.ToolDef = toolDef
+	ev.Entry, _ = mw.toolSet.Lookup("bash")
 	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
 	mw.OnBeforeTool(ev)
 
@@ -675,6 +676,7 @@ func TestHITL_BashApproveAlwaysRejectsWhenSessionPersistenceFails(t *testing.T) 
 	mw, _, toolDef := withTestSessionPolicy(t, mw)
 	ev, em := newToolEvent("bash", map[string]any{"command": "git push origin main"})
 	ev.ToolDef = toolDef
+	ev.Entry, _ = mw.toolSet.Lookup("bash")
 	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
 	mw.OnBeforeTool(ev)
 
@@ -683,15 +685,14 @@ func TestHITL_BashApproveAlwaysRejectsWhenSessionPersistenceFails(t *testing.T) 
 	}
 }
 
-func withTestSessionPolicy(t *testing.T, mw *HITLMiddleware) (*HITLMiddleware, *core.HostToolRegistry, *core.Tool) {
+func withTestSessionPolicy(t *testing.T, mw *HITLMiddleware) (*HITLMiddleware, *core.ToolSet, *core.Tool) {
 	t.Helper()
 	snapshot, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeManual, nil, nil)
 	if err != nil {
 		t.Fatalf("NewPolicySnapshot: %v", err)
 	}
-	hostTools := core.NewHostToolRegistry()
-	tool := hostTools.Bind(hosttools.DefaultBashTool(nil))
-	hostTools.Seal([]core.Tool{tool})
+	tool := hosttools.DefaultBashTool(nil)
+	hostTools := testToolSet(t, []core.Tool{tool}, nil)
 	WithSessionPolicy(snapshot, func(context.Context) (string, string, bool) { return "session-1", "run-1", true }, nil, hostTools)(mw)
 	return mw, hostTools, &tool
 }

@@ -148,7 +148,7 @@ func TestAgent_EmitsThinkingBeforeFinalContent(t *testing.T) {
 		Content:  "answer",
 		Thinking: core.Thinking{Text: "reasoning"},
 	}}}
-	a := NewAgent(provider, "", nil, nil)
+	a := NewAgent(provider, "", testToolSet(t, nil), nil)
 
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "question")
 	if err != nil {
@@ -190,7 +190,7 @@ func TestAgent_EmitsThinkingBeforeToolCallAndFinalContent(t *testing.T) {
 		},
 		{Role: "assistant", Content: "done", Thinking: core.Thinking{Text: "final reasoning"}},
 	}}
-	a := NewAgent(provider, "", testTools(), nil)
+	a := NewAgent(provider, "", testToolSet(t, testTools()), nil)
 
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "question")
 	if err != nil {
@@ -217,7 +217,7 @@ func TestAgent_EmitsThinkingBeforeToolCallAndFinalContent(t *testing.T) {
 }
 
 func TestAgent_CustomMaxIterationsRespected(t *testing.T) {
-	a := NewAgent(&toolLoopProvider{count: 999}, "", testTools(), nil, WithMaxIterations(3))
+	a := NewAgent(&toolLoopProvider{count: 999}, "", testToolSet(t, testTools()), nil, WithMaxIterations(3))
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
@@ -251,7 +251,7 @@ func TestAgent_IterationMiddlewareFiresPerIteration(t *testing.T) {
 	fired := 0
 	iterMw := iterationSpy{fired: &fired}
 	// count=2：两轮 tool call + 一轮 final = 3 次迭代，每轮 OnBeforeModel fire 一次
-	a := NewAgent(&toolLoopProvider{count: 2}, "", testTools(), []core.Middleware{iterMw})
+	a := NewAgent(&toolLoopProvider{count: 2}, "", testToolSet(t, testTools()), []core.Middleware{iterMw})
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
@@ -271,7 +271,7 @@ func TestAgent_BeforeToolEventCarriesIteration(t *testing.T) {
 	iterations := []int{}
 	mw := beforeToolIterationSpy{iterations: &iterations}
 	// count=2：两轮 tool call，BeforeTool 应分别看到 iter 0 和 1。
-	a := NewAgent(&toolLoopProvider{count: 2}, "", testTools(), []core.Middleware{mw})
+	a := NewAgent(&toolLoopProvider{count: 2}, "", testToolSet(t, testTools()), []core.Middleware{mw})
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
@@ -288,7 +288,7 @@ func TestAgent_BeforeToolEventCarriesIteration(t *testing.T) {
 }
 
 func TestAgent_ProviderErrorIsVisible(t *testing.T) {
-	a := NewAgent(errProvider{}, "", nil, nil)
+	a := NewAgent(errProvider{}, "", testToolSet(t, nil), nil)
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "hi")
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
@@ -315,7 +315,7 @@ func TestAgent_ProviderErrorIsVisible(t *testing.T) {
 }
 
 func TestAgent_EmptyChoicesIsVisible(t *testing.T) {
-	a := NewAgent(emptyProvider{}, "", nil, nil)
+	a := NewAgent(emptyProvider{}, "", testToolSet(t, nil), nil)
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "hi")
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
@@ -336,7 +336,7 @@ func TestAgent_EmptyChoicesIsVisible(t *testing.T) {
 }
 
 func TestAgent_EmptyContentIsVisible(t *testing.T) {
-	a := NewAgent(emptyContentProvider{}, "", nil, nil)
+	a := NewAgent(emptyContentProvider{}, "", testToolSet(t, nil), nil)
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "hi")
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
@@ -357,7 +357,7 @@ func TestAgent_EmptyContentIsVisible(t *testing.T) {
 }
 
 func TestAgent_NilResponseIsVisible(t *testing.T) {
-	a := NewAgent(nilRespProvider{}, "", nil, nil)
+	a := NewAgent(nilRespProvider{}, "", testToolSet(t, nil), nil)
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "hi")
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
@@ -380,7 +380,7 @@ func TestAgent_NilResponseIsVisible(t *testing.T) {
 func TestAgent_MaxIterationsExhaustedStillFinishes(t *testing.T) {
 	// 显式给个小上限触发耗尽：defaultMaxIterations 已是 MaxInt，靠默认值跑不出耗尽。
 	const exhaustedIters = 5
-	a := NewAgent(&toolLoopProvider{count: 999}, "", testTools(), nil, WithMaxIterations(exhaustedIters))
+	a := NewAgent(&toolLoopProvider{count: 999}, "", testToolSet(t, testTools()), nil, WithMaxIterations(exhaustedIters))
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
@@ -423,7 +423,7 @@ func (replaceMW) OnBeforeModel(ev *core.BeforeModelEvent) *core.MiddlewareRespon
 
 func TestAgent_SendsReplacedHistoryToChat(t *testing.T) {
 	provider := &captureProvider{}
-	a := NewAgent(provider, "test", nil, []core.Middleware{replaceMW{}})
+	a := NewAgent(provider, "test", testToolSet(t, nil), []core.Middleware{replaceMW{}})
 
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "hello")
 	if err != nil {
@@ -489,7 +489,7 @@ func (p *streamProvider) ChatStream(context.Context, *core.ChatRequest) (<-chan 
 
 func TestAgentRun_StreamsDeltasWithoutDuplication(t *testing.T) {
 	provider := &streamProvider{}
-	a := NewAgent(provider, "", nil, nil)
+	a := NewAgent(provider, "", testToolSet(t, nil), nil)
 
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "question")
 	if err != nil {
@@ -553,7 +553,7 @@ func TestAgent_BeforeToolEventCarriesToolDefMetadata(t *testing.T) {
 			return "ok", nil
 		},
 	}}
-	a := NewAgent(&toolLoopProvider{count: 1}, "", tools, []core.Middleware{&mw})
+	a := NewAgent(&toolLoopProvider{count: 1}, "", testToolSet(t, tools), []core.Middleware{&mw})
 	tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
@@ -570,4 +570,13 @@ func TestAgent_BeforeToolEventCarriesToolDefMetadata(t *testing.T) {
 	if *mw.got != "never" {
 		t.Errorf("risk_level = %q, want never", *mw.got)
 	}
+}
+
+func testToolSet(t *testing.T, tools []core.Tool) *core.ToolSet {
+	t.Helper()
+	set, err := core.NewToolSet(nil, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return set
 }

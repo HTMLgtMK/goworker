@@ -33,6 +33,7 @@ func TestAutoDecisionEvents(t *testing.T) {
 			WithAutoDecisionObserver(func(event session.AutoDecisionEvent) { events = append(events, event) })(mw)
 			ev, _ := newToolEvent("bash", map[string]any{"command": tc.command})
 			ev.ToolDef = &bash
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 			if len(events) != 1 {
 				t.Fatalf("events = %+v, want one", events)
@@ -72,6 +73,7 @@ func TestAutoDecisionEventBoundaries(t *testing.T) {
 			ev, _ := newToolEvent("bash", map[string]any{"command": "python -c 'print(1)'"})
 			ev.ToolDef = &bash
 			tc.mutate(ev)
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 			if ev.Abort == nil || len(events) != 1 || events[0].Decision != "deny" || events[0].Source != "policy" || events[0].ReasonCode != tc.reason {
 				t.Fatalf("abort = %v, events = %+v", ev.Abort, events)
@@ -86,6 +88,7 @@ func TestAutoDecisionEventExternalToolDoesNotLeakArguments(t *testing.T) {
 	WithAutoDecisionObserver(func(e session.AutoDecisionEvent) { events = append(events, e) })(mw)
 	ev, _ := newToolEvent("sys_camera", map[string]any{"secret": "private-value"})
 	ev.ToolDef = &core.Tool{Name: "sys_camera", Description: "private-description"}
+	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)
 	if ev.Abort != nil || len(events) != 1 || events[0].Decision != "allow" || events[0].Source != "reviewer" || events[0].ToolName != "sys_camera" {
 		t.Fatalf("abort = %v, events = %+v", ev.Abort, events)
@@ -109,6 +112,7 @@ func TestAutoDecisionEventNotEmittedOutsideAuto(t *testing.T) {
 			WithAutoDecisionObserver(func(e session.AutoDecisionEvent) { events = append(events, e) })(mw)
 			ev, _ := newToolEvent("bash", map[string]any{"command": "printf safe"})
 			ev.ToolDef = &bash
+			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
 			if len(events) != 0 {
 				t.Fatalf("unexpected events: %+v", events)

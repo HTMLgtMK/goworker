@@ -273,8 +273,8 @@ func TestSessionDoesNotUseLegacyGlobalAllowAlwaysPersistence(t *testing.T) {
 	provider := &captureProvider{}
 	sandboxCfg := sessionSandboxConfig(cfg)
 	decisions := make(chan hitl.Decision, 1)
-	mws := s.buildMiddlewareChain(RunCallbacks{}, provider, sandboxCfg, cfg, decisions, &runErrorCapture{}, sandbox.PolicySnapshot{}, nil, false, false, core.NewHostToolRegistry())
-	mw := mws[0].(*middlewares.HITLMiddleware)
+	mws := s.buildMiddlewareChain(RunCallbacks{}, provider, sandboxCfg, cfg, decisions, &runErrorCapture{}, sandbox.PolicySnapshot{}, nil, false, false, func() *core.ToolSet { set, _ := core.NewToolSet(nil, nil); return set }())
+	mw := mws[len(mws)-1].(*middlewares.HITLMiddleware)
 	em := &interruptIDEmitter{ids: make(chan string, 1)}
 	ev := &core.BeforeToolEvent{
 		Ctx:  context.Background(),

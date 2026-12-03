@@ -35,9 +35,8 @@ type RunRequest struct {
 // The zero value preserves the normal tool set; request-scoped tools are independent.
 type ToolCollectionOptions struct {
 	DisableDefaultTools bool
-	// HostToolRegistry is supplied by Session.Run and binds only the host-owned
-	// definitions assembled for that run. Request tool sources are never registered.
-	HostToolRegistry *core.HostToolRegistry
+	// HostTools collects host-owned tools separately from request tool sources.
+	HostTools *core.HostToolCollector
 }
 
 type RenderKind string
