@@ -11,7 +11,6 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-
 func TestAgentPlugin_ArchiveSessionTerminalState(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "ok"})
 	sid := p.CurrentSessionID()
@@ -156,7 +155,6 @@ func TestAgentPlugin_ArchiveSessionBusyWhileSuspended(t *testing.T) {
 func TestAgentPlugin_ArchiveSessionUnregistered(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "ok"})
 	id := makeSideSession(t, p, "", "不在册的会话") // 落盘即 CloseSession：不在册
-
 
 	if err := p.ArchiveSession(id, "conn-A"); err != nil {
 		t.Fatalf("ArchiveSession(unregistered) = %v, want nil", err)

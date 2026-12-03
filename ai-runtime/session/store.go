@@ -944,8 +944,8 @@ func replaySecurityState(recs []Record) (SecurityState, bool) {
 				rule := ScopedRule{
 					ID: rec.Rule.RuleID, ToolID: rec.Rule.ToolID,
 					Scope: append(json.RawMessage(nil), rec.Rule.Scope...),
-					Risk: rec.Rule.Risk, Effects: append([]string(nil), rec.Rule.Effects...),
-						Origin: rec.Rule.Origin, SourceRuleID: rec.Rule.SourceRuleID,
+					Risk:  rec.Rule.Risk, Effects: append([]string(nil), rec.Rule.Effects...),
+					Origin: rec.Rule.Origin, SourceRuleID: rec.Rule.SourceRuleID,
 					CreatedAt: rec.Rule.CreatedAt,
 				}
 				if validateScopedRule(rule) != nil {

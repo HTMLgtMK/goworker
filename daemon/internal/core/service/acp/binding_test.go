@@ -21,7 +21,6 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-
 // bindingGateProvider 是闸门 Provider:Chat 进入即 close(started),阻塞到
 // release 关闭(或 ctx 取消——run/cancel 的取消语义经 runCtx 传导至此)。
 type bindingGateProvider struct {

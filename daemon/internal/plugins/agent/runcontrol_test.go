@@ -19,7 +19,6 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-
 // waitForRunStatus 轮询 RunStatus 直至 want 状态或超时(P5-6 的 RunStatus 是
 // 唯一跨包可用的状态观测面;StartRun 返回的 RunHandle 归 supervisor,daemon
 // 侧不持句柄)。
@@ -305,7 +304,6 @@ func TestEnsureHubSeedErrorPropagates(t *testing.T) {
 	if res.Subscription != nil {
 		t.Fatalf("SubscribeEvents returned subscription %+v, want nil", res.Subscription)
 	}
-
 
 	runID, _, err := p.StartRun(sid, "conn-A", "hello", "req-i3-seed", model.RunToolOptions{})
 	if err == nil {
@@ -612,7 +610,6 @@ func TestCrossSessionRunControl(t *testing.T) {
 	sidA := p.CurrentSessionID()
 	p.BindConnectionSessionReference("conn-A", sidA)
 
-
 	// A 的后台 run 提交并等它真实开工(started 关闭 ⇒ run.started 事件已发布)。
 	runA, _, err := p.StartRun(sidA, "conn-A", "hello-A", "req-cross-A", model.RunToolOptions{})
 	if err != nil {
@@ -673,7 +670,6 @@ func TestCrossSessionRunControl(t *testing.T) {
 	if _, _, _, err := p.RunStatus(sidB, runA); err == nil {
 		t.Fatal("RunStatus(B, runA) must not find session A's run")
 	}
-
 
 	runB, _, err := p.StartRun(sidB, "conn-B", "world-B", "req-cross-B", model.RunToolOptions{})
 	if err != nil {
@@ -865,7 +861,6 @@ func TestActiveRunNonCurrentSession(t *testing.T) {
 		t.Fatal("ActiveRun(A) after the run completed = ok=true, want false (active cleared)")
 	}
 }
-
 
 // gatedRunJournal 是 RunStateJournal 的闸门包装，挂在生产真实的 journal 写点上：
 // 首个 AppendState（StartRun 同步段的 queued durable-first 记录）挂起在 release
