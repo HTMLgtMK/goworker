@@ -141,6 +141,13 @@ var (
 
 type frontendSessionLifecycle struct{ handler *FrontendHandler }
 
+func (a *frontendSessionLifecycle) SessionCreatorCapabilities() []protocol.Capability {
+	if _, ok := a.handler.multi.(model.DraftTransactionalBoundSessionCreator); ok {
+		return []protocol.Capability{xgwprotocol.XSessionCreateCapability{}}
+	}
+	return nil
+}
+
 func (a *frontendSessionLifecycle) CreateSession(ctx context.Context, req protocol.NewSessionRequest, reporter aiacp.Reporter) (aisession.ID, error) {
 	return a.handler.CreateManagedSession(ctx, req, reporter)
 }
@@ -544,9 +551,15 @@ func (h *FrontendHandler) CreateManagedSession(ctx context.Context, req protocol
 	var rollback func() error
 	var responseAbort func() error
 	var err error
-	if creator, ok := h.multi.(model.ConnectionScopedTransactionalBoundSessionCreator); ok {
-		id, rollback, err = creator.CreateBoundSessionWithRollbackForConnection(req.Cwd, h.connectionID)
+	draft, hasDraft, err := sessionCreateDraft(req)
+	if err != nil {
+		return "", err
+	}
+	if creator, ok := h.multi.(model.DraftTransactionalBoundSessionCreator); ok {
+		id, rollback, err = creator.CreateBoundSessionWithRollbackFromDraft(req.Cwd, h.connectionID, draft)
 		responseAbort = rollback
+	} else if hasDraft {
+		return "", &protocol.RPCError{Code: -32000, Message: "acp frontend: initial session options not supported"}
 	} else {
 		creator, ok := h.multi.(model.TransactionalBoundSessionCreator)
 		if !ok {

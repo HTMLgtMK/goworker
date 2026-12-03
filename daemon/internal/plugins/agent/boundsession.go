@@ -257,16 +257,18 @@ func (p *AgentPlugin) CreateBoundSessionWithRollback(cwd string) (string, func()
 	return p.createBoundSessionWithResources(cwd, p.currentResources())
 }
 
-var _ model.ConnectionScopedTransactionalBoundSessionCreator = (*AgentPlugin)(nil)
+var _ model.DraftTransactionalBoundSessionCreator = (*AgentPlugin)(nil)
 
-// CreateBoundSessionWithRollbackForConnection scopes rollback to the ACP connection that
-// requested creation. The handler adds the lifecycle reference after committing its route;
-// rollback removes only that connection's reference and capability registration.
-func (p *AgentPlugin) CreateBoundSessionWithRollbackForConnection(cwd, connectionID string) (string, func() error, error) {
+// CreateBoundSessionWithRollbackFromDraft initializes the draft before publishing the runtime.
+func (p *AgentPlugin) CreateBoundSessionWithRollbackFromDraft(cwd, connectionID string, draft agentcontrol.SessionDraft) (string, func() error, error) {
 	if connectionID == "" {
 		return "", nil, fmt.Errorf("agent: connection ID is required for scoped session creation")
 	}
-	return p.createBoundSessionWithConnection(cwd, p.currentResources(), connectionID, false)
+	mode, err := p.initialApprovalMode(draft.ApprovalMode)
+	if err != nil {
+		return "", nil, err
+	}
+	return p.createBoundSessionWithMode(cwd, p.currentResources(), connectionID, false, mode)
 }
 
 func (p *AgentPlugin) createBoundSessionWithResources(cwd string, resources *sessionResources) (string, func() error, error) {

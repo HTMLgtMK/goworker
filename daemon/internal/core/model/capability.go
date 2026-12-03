@@ -221,14 +221,12 @@ type TransactionalBoundSessionCreator interface {
 	CreateBoundSessionWithRollback(cwd string) (sessionID string, rollback func() error, err error)
 }
 
-// ConnectionScopedTransactionalBoundSessionCreator extends transactional creation with an
-// abort that owns this connection's provisional lifecycle reference. The abort must remove
-// only that reference and connection-scoped session capabilities, and refuse deletion while
-// another reference or active run exists. Callers invoke it only after the protocol layer
-// confirms that the creation response sent zero bytes; a partial or unknown write must leave
-// the session intact.
-type ConnectionScopedTransactionalBoundSessionCreator interface {
-	CreateBoundSessionWithRollbackForConnection(cwd, connectionID string) (sessionID string, rollback func() error, err error)
+// DraftTransactionalBoundSessionCreator applies draft options before publishing a session.
+// An empty draft uses current defaults. Rollback removes only the creator's provisional
+// lifecycle reference and capabilities, and refuses deletion if another reference or run
+// exists. After response writing starts, it is safe only if zero bytes were sent.
+type DraftTransactionalBoundSessionCreator interface {
+	CreateBoundSessionWithRollbackFromDraft(cwd, connectionID string, draft agentcontrol.SessionDraft) (sessionID string, rollback func() error, err error)
 }
 
 // SessionConsolidator checkpoints a specific session without changing its selection.

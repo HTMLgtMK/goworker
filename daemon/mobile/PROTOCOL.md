@@ -30,7 +30,7 @@ ZCode dispatcher 共享同一套协议语义（`ai-dispatch/protocol`），区�
 | 方法 | 说明 |
 |---|---|
 | `initialize` | 能力协商，首条必发；params 带 `clientCapabilities`（见下节），响应含 `agentCapabilities`（loadSession 等） |
-| `session/new` | **真新建**会话，params `{cwd, mcpServers}`；响应 `{sessionId, modes?}`。返回的 `sessionId` 是 `ai-session.SessionManager` 的 canonical ID，同时用于持久化、runtime、标准 ACP 和扩展协议；新会话只新增本连接的绑定，不影响既有会话或其他连接 |
+| `session/new` | **真新建**会话，params `{cwd, mcpServers, _meta?}`；响应 `{sessionId, modes?}`。草稿审批模式可通过能力门控的 `_meta` 扩展指定，见「客户端草稿的审批模式」；不传则使用创建时的全局默认值。返回的 `sessionId` 是 `ai-session.SessionManager` 的 canonical ID，同时用于持久化、runtime、标准 ACP 和扩展协议；新会话只新增本连接的绑定，不影响既有会话或其他连接 |
 | `session/load` | 按请求中的 canonical `sessionId` 恢复/重开历史会话，响应可带 `{modes?}`；归档会话只读重放；仅当 agentCapabilities 声明 `loadSession` 时可用 |
 | `session/list` | 会话清单（全仓并集扫描，`updatedAt` 降序，条目含三态 `state`，见下） |
 | `session/prompt` | 提交一轮对话，阻塞到回合结束返回 stop reason |
@@ -206,7 +206,24 @@ Auto 审查命令时发送完整命令，审查其他工具时发送工具名、
 - 客户端先检查 initialize 的 `agentCapabilities.x-goworker.version`，再读
   `x-goworker/capabilities.methods`；只有方法清单包含 `x-goworker/commands/list` 时才调用。
   方法未列出时，不要探测调用。
-- **`/auto` 和 `/manual`** 切换当前 session 的审批模式，沿用 security revision，成功后对下一轮 Run 生效。ACP 不需要先 attach。ACP 草稿没有 session，不能通过 `session/prompt` 执行命令；客户端可在创建 session 后设置模式。CLI 草稿执行命令只设置草稿字段，不创建 session；首条真实 prompt 创建 session 时应用该选择，失败则保留草稿并且不提交 prompt。`/new` 重置草稿选择。`/security take-control` 和 `/security release` 仅为兼容保留，均不改变任何权限或订阅。
+- **`/auto` 和 `/manual`** 切换当前 session 的审批模式，沿用 security revision，成功后对下一轮 Run 生效。ACP 不需要先 attach。ACP 草稿没有 session，不能通过 `session/prompt` 执行命令；客户端使用下述 `session/new` 扩展提交草稿选择。CLI 草稿执行命令只设置草稿字段，不创建 session；首条真实 prompt 创建 session 时应用该选择，失败则保留草稿并且不提交 prompt。`/new` 重置草稿选择。`/security take-control` 和 `/security release` 仅为兼容保留，均不改变任何权限或订阅。
+
+### 客户端草稿的审批模式
+
+客户端的草稿保存在客户端，不需要先创建服务端 session。显式选择 `manual` 或 `auto` 时，检查 initialize 响应的 `agentCapabilities["x-goworker.session-create"].version == 1`，然后在标准 `session/new` 的 `_meta` 中传入：
+
+```json
+← {"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"x-goworker.session-create":{"version":1}}}}
+→ {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace","mcpServers":[],"_meta":{"x-goworker.session-create":{"version":1,"approvalMode":"auto"}}}}
+← {"jsonrpc":"2.0","id":2,"result":{"sessionId":"实际服务端返回的ID"}}
+```
+
+服务端在发布 runtime、接纳首轮 Run 之前初始化该模式；有持久化时随 session 保存，重载不重新套用默认值。此扩展只控制本次创建，不改变全局默认值。客户端未指定时省略整个 `x-goworker.session-create` 项，服务端在创建时读取当前全局默认；之前 `defaults/get` 的结果可能已经过期。扩展项一旦提供，`version` 和 `approvalMode` 必须齐全且有效；null、空值、未知版本和 `accept_edits` 均报错，不会创建 session。其他 `_meta` 扩展不受影响。
+
+`x-goworker.session-create` 是 initialize 的 agent capability，不需要客户端在 `clientCapabilities` 中声明；它不是独立 JSON-RPC 方法，也不会出现在 `x-goworker/capabilities.methods` 中。
+
+旧服务端可能忽略未知 `_meta`，因此客户端**必须先检查 capability 和版本**。服务端未声明支持时，不能发送显式选择后假定生效；应保留草稿并提示不支持，不能在创建后再 set 冒充等价方案——其他连接可能抢先启动 Run。旧客户端不发送扩展时保持原有默认行为。创建成功后要更改已有 session，仍使用 revision-fenced `session/security/set`，只影响后续 Run。
+
 - **`x-goworker/session/defaults/get`** 返回查询时新 session 的全局默认审批模式，无需创建 session 或持有 lease。客户端先通过 `x-goworker/capabilities.methods` 检查方法是否存在；无该方法时不应假设服务端默认值。配置省略时服务端明确返回 `manual`。该结果不是已有 session 的模式，也不会覆盖草稿的显式选择；配置可能在创建前变化，需要最新值时重新查询。当前没有全局默认值变更通知。
 
 ```json
@@ -218,7 +235,7 @@ Auto 审查命令时发送完整命令，审查其他工具时发送工具名、
 
 - **`x-goworker/session/defaults/set`** 原子保存全局配置 `session.default_approval_mode`，只接受 `manual` 或 `auto`；缺失、空值、`accept_edits` 和其他值均拒绝。保存失败不会发布新默认值。无需 session 或 control lease，但需要与 provider 写入相同的 connection-level 全局配置写授权。私有 Unix socket 默认信任本地连接；Mobile Host 对自己创建的进程内管道显式授权；其他注入连接默认拒绝。未授权或没有可写配置后端时方法不会注册或出现在动态清单中。并发写入按服务端提交顺序 last-writer-wins，不使用 revision。成功响应是本次写入的值，之后可能被其他写入覆盖；需要最新值时重新 `get`。当前没有全局默认值变更通知。
 
-- 新 session 默认使用配置 `session.default_approval_mode`（`manual` 或 `auto`；省略为 `manual`）。CLI 草稿显式指定的模式优先。默认值在创建时确定，之后修改配置不影响已有 session；加载旧 session 也不会重新套用当前默认值。无持久化时模式仅保存在该内存 session 中。
+- 新 session 默认使用配置 `session.default_approval_mode`（`manual` 或 `auto`；省略为 `manual`）。CLI 或客户端草稿显式指定的模式优先。默认值在创建时确定，之后修改配置不影响已有 session；加载旧 session 也不会重新套用当前默认值。无持久化时模式仅保存在该内存 session 中。
 
 - **`state` 取值**：`queued` / `running` / `waiting_input`（HITL 等审批）/
   `waiting_capability`（设备工具等重绑）/ `completed` / `failed` /
@@ -413,7 +430,7 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
    }}
 ← {"jsonrpc":"2.0","id":1,"result":{
      "protocolVersion":1,
-     "agentCapabilities":{"loadSession":true,"x-goworker":{"version":1},"x-goworker.session-security":{"version":1}}
+     "agentCapabilities":{"loadSession":true,"x-goworker":{"version":1},"x-goworker.session-security":{"version":1},"x-goworker.session-create":{"version":1}}
    }}
 ```
 
@@ -453,6 +470,7 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
 - 客户端**必须保存** initialize 响应并据此降级，不要对能力面做硬编码假设：
   - `loadSession` 缺失 → 藏掉/禁用「恢复历史会话」入口，别发 `session/load`
     吃 -32000。
+  - `x-goworker.session-create` 的版本为 1 → 可在 `session/new` 携带草稿审批模式；缺失或版本不匹配时，不要假定显式选择生效。
   - 两条 Go 路径的能力面不同（ServeACPWorker 无 load/list；app-service 全有），
     客户端同一份代码要能对着任意一份 AAR 跑。（当前 mobile Host 已切 app-service
     路径；ServeACPWorker 仅剩 stdio worker 形态在用 —— ZCode dispatcher spawn
@@ -676,6 +694,7 @@ daemon 侧已全部实现并有协议级集成测试覆盖（`xgw_integration_te
    按 session 维护 revision，展示规则 scope 并明确选择导入；
    将标准 ACP 的 `reject_once + content` 或后台 Run 的 `respond + message` 作为
    未执行工具的反馈，不解释为批准。旧后端缺少能力时显示不支持，不假报成功。
+6. **草稿审批模式**：在客户端草稿中保存可选的 `approvalMode`；未选择时省略创建扩展，显式选择时先确认 `agentCapabilities["x-goworker.session-create"].version == 1`，再随 `session/new` 发送。创建失败或服务端不支持时保留草稿，不提交首轮 prompt。
 
 ## 演进规则
 

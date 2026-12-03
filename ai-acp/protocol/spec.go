@@ -131,8 +131,9 @@ type ListSessionsResponse struct {
 // ---- session/new ----
 
 type NewSessionRequest struct {
-	Cwd        string           `json:"cwd"`
-	McpServers []map[string]any `json:"mcpServers"`
+	Cwd        string                     `json:"cwd"`
+	McpServers []map[string]any           `json:"mcpServers"`
+	Meta       map[string]json.RawMessage `json:"_meta,omitempty"`
 }
 
 type NewSessionResponse struct {

@@ -134,6 +134,12 @@ func WithSessionModesProvider(modes SessionModesProvider) ServerOption {
 	}
 }
 
+// SessionCreatorCapabilities advertises capabilities belonging to the selected creator.
+// Replacing or disabling that creator also removes its advertised capabilities.
+type SessionCreatorCapabilities interface {
+	SessionCreatorCapabilities() []protocol.Capability
+}
+
 // Server is the ACP Agent role. The application-facing handler only receives
 // protocol session data; task routing stays outside this package.
 type Server struct {
@@ -187,6 +193,9 @@ func NewServer(rwc io.ReadWriteCloser, handler SessionHandler, options ...Server
 		if creator, ok := handler.(SessionCreator); ok {
 			config.creator = creator
 		}
+	}
+	if provider, ok := config.creator.(SessionCreatorCapabilities); ok {
+		config.capabilities = append(config.capabilities, provider.SessionCreatorCapabilities()...)
 	}
 	if !config.modesSet {
 		if modes, ok := handler.(SessionModesProvider); ok {

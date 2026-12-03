@@ -49,6 +49,26 @@ const (
 // Version is the version advertised by the x-goworker initialize capability.
 const Version = 1
 
+// SessionCreateCapabilityKey identifies the versioned session/new metadata extension.
+const SessionCreateCapabilityKey = "x-goworker.session-create"
+const SessionCreateVersion = 1
+
+// SessionCreateOptions are supplied in session/new _meta under SessionCreateCapabilityKey.
+type SessionCreateOptions struct {
+	Version      int    `json:"version"`
+	ApprovalMode string `json:"approvalMode"`
+}
+
+// XSessionCreateCapability advertises support for initial session options.
+type XSessionCreateCapability struct{}
+
+func (XSessionCreateCapability) Key() string { return SessionCreateCapabilityKey }
+func (XSessionCreateCapability) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Version int `json:"version"`
+	}{Version: SessionCreateVersion})
+}
+
 // SessionSecurityVersion versions the session-scoped security API independently
 // from x-goworker's general extension protocol. ACP agents advertise it as
 // x-goworker.session-security; requests also carry this version in their payload.

@@ -1242,9 +1242,9 @@ func TestCreateBoundSessionRollbackDoesNotDeleteDuringActiveRun(t *testing.T) {
 	provider := &blockingTestProvider{started: make(chan struct{}), release: make(chan struct{})}
 	p.deps.NewProvider = func(*runtimeconfig.Config) (core.Provider, error) { return provider, nil }
 
-	sessionID, rollback, err := p.CreateBoundSessionWithRollbackForConnection(t.TempDir(), "creator-connection")
+	sessionID, rollback, err := p.CreateBoundSessionWithRollbackFromDraft(t.TempDir(), "creator-connection", agentcontrol.SessionDraft{})
 	if err != nil {
-		t.Fatalf("CreateBoundSessionWithRollbackForConnection: %v", err)
+		t.Fatalf("CreateBoundSessionWithRollbackFromDraft: %v", err)
 	}
 	if got := p.control.SessionBindings(sessionID); len(got) != 1 || got[0] != "creator-connection" {
 		t.Fatalf("created session references = %v, want creator connection", got)
@@ -1292,9 +1292,9 @@ func TestCreateBoundSessionRollbackIsConnectionScoped(t *testing.T) {
 
 	workspace := t.TempDir()
 	const creator, other = "creator-connection", "other-connection"
-	sessionID, rollback, err := p.CreateBoundSessionWithRollbackForConnection(workspace, creator)
+	sessionID, rollback, err := p.CreateBoundSessionWithRollbackFromDraft(workspace, creator, agentcontrol.SessionDraft{})
 	if err != nil {
-		t.Fatalf("CreateBoundSessionWithRollbackForConnection: %v", err)
+		t.Fatalf("CreateBoundSessionWithRollbackFromDraft: %v", err)
 	}
 	if sessionID == "" || rollback == nil {
 		t.Fatalf("creator returned sessionID=%q rollback=%v", sessionID, rollback != nil)

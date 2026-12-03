@@ -80,6 +80,50 @@ func TestNewSessionApprovalDefaultAndDraftOverride(t *testing.T) {
 	}
 }
 
+func TestTransactionalDraftModePersistenceAndRollback(t *testing.T) {
+	cfg := &runtimeconfig.Config{Session: runtimeconfig.SessionConfig{Enabled: true, Dir: t.TempDir(), DefaultApprovalMode: "manual"}}
+	p := NewPlugin(cfg, runtimeconfig.Paths{})
+	p.startSession()
+	id, _, err := p.CreateBoundSessionWithRollbackFromDraft("", "creator", agentcontrol.SessionDraft{ApprovalMode: session.ApprovalModeAuto})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.RouteSession(id).Session().SecurityState().ApprovalMode; got != session.ApprovalModeAuto {
+		t.Fatalf("initial mode = %q", got)
+	}
+	rolledID, rollback, err := p.CreateBoundSessionWithRollbackFromDraft("", "creator", agentcontrol.SessionDraft{ApprovalMode: session.ApprovalModeAuto})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if p.RouteSession(rolledID) != nil {
+		t.Fatal("rolled-back session still routable")
+	}
+	if _, _, err := p.CreateBoundSessionWithRollbackFromDraft("", "creator", agentcontrol.SessionDraft{ApprovalMode: "invalid"}); err == nil {
+		t.Fatal("invalid draft accepted")
+	}
+	if _, _, err := p.CreateBoundSessionWithRollbackFromDraft("", "", agentcontrol.SessionDraft{}); err == nil {
+		t.Fatal("missing connection accepted")
+	}
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	restored := NewPlugin(cfg, runtimeconfig.Paths{})
+	restored.startSession()
+	t.Cleanup(func() { _ = restored.Stop() })
+	if err := restored.LoadBoundSession(id, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.RouteSession(id).Session().SecurityState().ApprovalMode; got != session.ApprovalModeAuto {
+		t.Fatalf("restored mode = %q", got)
+	}
+	if err := restored.LoadBoundSession(rolledID, ""); err == nil {
+		t.Fatal("rolled-back session persisted")
+	}
+}
+
 func TestDefaultApprovalPersistsAcrossReload(t *testing.T) {
 	cfg := &runtimeconfig.Config{Session: runtimeconfig.SessionConfig{Enabled: true, Dir: t.TempDir(), DefaultApprovalMode: "auto"}}
 	p := NewPlugin(cfg, runtimeconfig.Paths{})
