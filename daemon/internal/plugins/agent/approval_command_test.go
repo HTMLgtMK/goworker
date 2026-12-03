@@ -43,14 +43,10 @@ func TestApprovalCommandsDraftAndSession(t *testing.T) {
 	if got := store.SecurityState().ApprovalMode; got != session.ApprovalModeAuto {
 		t.Fatalf("mode = %q", got)
 	}
-	p.AcquireControl("one", "other")
-	if err := invoke(session.ApprovalModeManual); err == nil {
-		t.Fatal("command stole another client's lease")
+
+	if err := invoke(session.ApprovalModeManual); err != nil {
+		t.Fatalf("shared CLI control: %v", err)
 	}
-	if got := store.SecurityState().ApprovalMode; got != session.ApprovalModeAuto {
-		t.Fatalf("mode changed: %q", got)
-	}
-	p.ReleaseControl("one", "other")
 	if err := invoke(session.ApprovalModeManual); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +77,7 @@ func TestApprovalCommandsMemorySession(t *testing.T) {
 	}
 }
 
-func TestApprovalCommandACPRequiresRealConnectionLease(t *testing.T) {
+func TestApprovalCommandACPWithoutAttach(t *testing.T) {
 	manager := runtimeagent.NewSessionManager()
 	defer manager.Close()
 	store, err := session.Open(t.TempDir())
@@ -104,25 +100,17 @@ func TestApprovalCommandACPRequiresRealConnectionLease(t *testing.T) {
 	invoke := func(mode session.ApprovalMode) error {
 		return p.handleApprovalMode(model.NewContext(ctx, func(string) {}, nil, nil), mode)
 	}
-	if err := invoke(session.ApprovalModeAuto); err == nil {
-		t.Fatal("uncontrolled ACP command succeeded")
-	}
-	p.AcquireControl("one", "request-local")
-	if err := invoke(session.ApprovalModeAuto); err == nil {
-		t.Fatal("request-local identity granted control")
-	}
-	p.AcquireControl("one", "real-connection")
 	if err := invoke(session.ApprovalModeAuto); err != nil {
 		t.Fatal(err)
 	}
 	if got := store.SecurityState().ApprovalMode; got != session.ApprovalModeAuto {
 		t.Fatalf("mode = %q", got)
 	}
-	p.AcquireControl("one", "other")
-	if err := invoke(session.ApprovalModeManual); err == nil {
-		t.Fatal("command stole control")
+
+	if err := invoke(session.ApprovalModeManual); err != nil {
+		t.Fatalf("shared ACP control: %v", err)
 	}
-	if got := store.SecurityState().ApprovalMode; got != session.ApprovalModeAuto {
+	if got := store.SecurityState().ApprovalMode; got != session.ApprovalModeManual {
 		t.Fatalf("mode = %q", got)
 	}
 }

@@ -739,7 +739,7 @@ func TestSameIDReplacementDoesNotWaitForeverAfterStartRunReservationFailure(t *t
 	}
 }
 
-func TestReservationFailureRechecksSuspendedReleaseWithoutLeaseLifecycleDeadlock(t *testing.T) {
+func TestReservationFailureRechecksSuspendedRelease(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "unused"})
 	rt := p.currentSession()
 	if rt == nil {
@@ -766,7 +766,6 @@ func TestReservationFailureRechecksSuspendedReleaseWithoutLeaseLifecycleDeadlock
 	if _, ok := p.repo.Peek(sessionID); !ok {
 		t.Fatal("setup: persistent session store is not open")
 	}
-	p.control.AcquireControl(sessionID, connectionID)
 
 	startResult := make(chan error, 1)
 	go func() {
@@ -789,21 +788,11 @@ func TestReservationFailureRechecksSuspendedReleaseWithoutLeaseLifecycleDeadlock
 		t.Fatal("session release was not suspended for the active reservation")
 	}
 
-	// Recreate the production lock inversion deterministically: disconnect owns lifecycleMu
-	// and blocks acquiring the lease held by StartRun's WithControl callback.
 	releaseConnectionDone := make(chan struct{})
 	go func() {
 		p.ReleaseConnection(connectionID)
 		close(releaseConnectionDone)
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for p.lifecycleMu.TryLock() {
-		p.lifecycleMu.Unlock()
-		if time.Now().After(deadline) {
-			t.Fatal("ReleaseConnection did not acquire lifecycleMu")
-		}
-		time.Sleep(time.Millisecond)
-	}
 
 	close(stateJournal.release)
 	select {
@@ -812,12 +801,12 @@ func TestReservationFailureRechecksSuspendedReleaseWithoutLeaseLifecycleDeadlock
 			t.Fatalf("StartRun error = %v, want injected failure", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("StartRun rollback waited for lifecycleMu while holding the control lease")
+		t.Fatal("StartRun rollback blocked waiting for lifecycle cleanup")
 	}
 	select {
 	case <-releaseConnectionDone:
 	case <-time.After(5 * time.Second):
-		t.Fatal("ReleaseConnection remained blocked after StartRun released the lease")
+		t.Fatal("ReleaseConnection remained blocked after rollback")
 	}
 
 	select {

@@ -32,7 +32,7 @@ func TestTitleVersionSurvivesOutOfOrderPublication(t *testing.T) {
 	p, store := newTitleTestPlugin(t)
 	wireTitleControl(t, p, store)
 	id := store.SessionID()
-	p.AcquireControl(id, "client")
+
 	listener, stop, err := p.sessionEvents.subscribe(id)
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +128,7 @@ func TestTitleSnapshotFallbackAndLastWins(t *testing.T) {
 	if err != nil || snapshot.Title != "What is the answer?" || snapshot.TitleVersion != 0 {
 		t.Fatalf("fallback = %+v, %v", snapshot, err)
 	}
-	p.AcquireControl(id, "client")
+
 	if err := p.SetSessionTitle(id, "client", "manual"); err != nil {
 		t.Fatal(err)
 	}

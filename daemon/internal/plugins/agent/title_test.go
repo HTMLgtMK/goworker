@@ -118,7 +118,7 @@ func (*blockingTitleProvider) ChatStream(context.Context, *core.ChatRequest) (<-
 func TestGenerateSessionTitleUsesSharedGenerator(t *testing.T) {
 	p, store := newTitleTestPlugin(t)
 	wireTitleControl(t, p, store)
-	p.AcquireControl(store.SessionID(), "client-1")
+
 	provider := &titleTestProvider{response: &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Content: " Generated title "}}}}}
 	p.cfg = runtimeconfig.Default()
 	p.providerFactory = func(*runtimeconfig.Config) (core.Provider, error) { return provider, nil }
@@ -134,7 +134,7 @@ func TestGenerateSessionTitleUsesSharedGenerator(t *testing.T) {
 func TestGenerateSessionTitleIgnoresConcurrentSessionDeps(t *testing.T) {
 	p, store := newTitleTestPlugin(t)
 	wireTitleControl(t, p, store)
-	p.AcquireControl(store.SessionID(), "client-1")
+
 	p.cfg = runtimeconfig.Default()
 	provider := &titleTestProvider{response: &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Content: "stable title"}}}}}
 	p.providerFactory = func(*runtimeconfig.Config) (core.Provider, error) { return provider, nil }
@@ -160,7 +160,7 @@ func TestGenerateSessionTitleDuringSessionRebuild(t *testing.T) {
 	p, store := newTitleTestPlugin(t)
 	wireTitleControl(t, p, store)
 	defer p.manager.Close()
-	p.AcquireControl(store.SessionID(), "client-1")
+
 	p.cfg = runtimeconfig.Default()
 	p.cfg.Memory.Enabled = false
 	p.current.Store(runtimeagent.NewSessionRuntime("current", nil))
@@ -189,7 +189,7 @@ func TestGenerateSessionTitleDuringSessionRebuild(t *testing.T) {
 func TestGenerateSessionTitleUsesOneConfigSnapshot(t *testing.T) {
 	p, store := newTitleTestPlugin(t)
 	wireTitleControl(t, p, store)
-	p.AcquireControl(store.SessionID(), "client-1")
+
 	first, second := runtimeconfig.Default(), runtimeconfig.Default()
 	first.LLM.Current.Model, second.LLM.Current.Model = "before", "after"
 	var current atomic.Pointer[runtimeconfig.Config]
@@ -244,10 +244,10 @@ func (*snapshotTitleProvider) ChatStream(context.Context, *core.ChatRequest) (<-
 	return nil, errors.New("streaming is not used for title generation")
 }
 
-func TestGenerateSessionTitleRechecksLeaseAfterGeneration(t *testing.T) {
+func TestGenerateSessionTitleRechecksArchiveAfterGeneration(t *testing.T) {
 	p, store := newTitleTestPlugin(t)
 	wireTitleControl(t, p, store)
-	p.AcquireControl(store.SessionID(), "client-1")
+
 	p.cfg = runtimeconfig.Default()
 	provider := &snapshotTitleProvider{model: make(chan string, 1), release: make(chan struct{})}
 	t.Cleanup(func() {
@@ -268,29 +268,29 @@ func TestGenerateSessionTitleRechecksLeaseAfterGeneration(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("provider was not called")
 	}
-	p.AcquireControl(store.SessionID(), "client-2")
+
+	if err := store.MarkArchived(); err != nil {
+		t.Fatal(err)
+	}
 	close(provider.release)
-	if err := <-result; !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("GenerateSessionTitle error = %v, want lease lost", err)
+	if err := <-result; err == nil {
+		t.Fatal("GenerateSessionTitle succeeded after archive")
 	}
 	if got := store.Title().Title; got != "" {
-		t.Fatalf("title after losing lease = %q, want empty", got)
+		t.Fatalf("title after archive = %q, want empty", got)
 	}
 }
 
-func TestTitleLeaseAndValidation(t *testing.T) {
+func TestTitleValidation(t *testing.T) {
 	p, store := newTitleTestPlugin(t)
 	wireTitleControl(t, p, store)
-	if err := p.SetSessionTitle(store.SessionID(), "stale", "No"); err == nil {
-		t.Fatal("stale lease accepted")
-	}
 	if err := p.SetSessionTitle(store.SessionID(), "client-1", "  "); err == nil {
 		t.Fatal("empty title accepted")
 	}
 	if err := p.SetSessionTitle(store.SessionID(), "client-1", strings.Repeat("界", 81)); err == nil {
 		t.Fatal("oversized title accepted")
 	}
-	p.AcquireControl(store.SessionID(), "client-1")
+
 	if err := p.SetSessionTitle(store.SessionID(), "client-1", " Manual title "); err != nil {
 		t.Fatal(err)
 	}
@@ -299,13 +299,9 @@ func TestTitleLeaseAndValidation(t *testing.T) {
 	}
 }
 
-func TestGenerateSessionTitleRequiresLeaseAndMaterial(t *testing.T) {
+func TestGenerateSessionTitleRequiresMaterial(t *testing.T) {
 	p, store := newTitleTestPlugin(t)
 	wireTitleControl(t, p, store)
-	if _, err := p.GenerateSessionTitle(store.SessionID(), "stale"); err == nil {
-		t.Fatal("generate without lease succeeded")
-	}
-	p.AcquireControl(store.SessionID(), "client-1")
 	providerCalled := false
 	p.cfg = runtimeconfig.Default()
 	p.providerFactory = func(*runtimeconfig.Config) (core.Provider, error) {
@@ -316,7 +312,7 @@ func TestGenerateSessionTitleRequiresLeaseAndMaterial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.AcquireControl(empty.SessionID(), "client-1")
+
 	if _, err := p.GenerateSessionTitle(empty.SessionID(), "client-1"); err == nil {
 		t.Fatal("generate without material succeeded")
 	}

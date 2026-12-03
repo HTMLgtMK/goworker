@@ -14,7 +14,7 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-func TestSecurityCommandSessionLeaseAndRules(t *testing.T) {
+func TestSecurityCommandSessionRules(t *testing.T) {
 	manager := runtimeagent.NewSessionManager()
 	defer manager.Close()
 	for _, id := range []string{"one", "two"} {
@@ -37,18 +37,11 @@ func TestSecurityCommandSessionLeaseAndRules(t *testing.T) {
 		ctx = agentcontrol.WithCLISecurityClientID(ctx, id)
 		return p.handleSecurity(model.NewContext(ctx, func(s string) { output.WriteString(s) }, nil, args))
 	}
-	if err := invoke("cli", "status"); err == nil {
-		t.Fatal("status without control succeeded")
-	}
-	p.AcquireControl("one", "other")
-	if err := invoke("cli", "mode", "auto", "0"); err == nil || !p.HoldControl("one", "other") {
-		t.Fatalf("mode implicitly took control: %v", err)
+	if err := invoke("cli", "status"); err != nil {
+		t.Fatal(err)
 	}
 	if err := invoke("cli", "take-control"); err != nil {
 		t.Fatal(err)
-	}
-	if !p.HoldControl("one", "cli") {
-		t.Fatal("explicit takeover failed")
 	}
 	if err := invoke("cli", "status"); err != nil {
 		t.Fatal(err)
@@ -92,8 +85,8 @@ func TestSecurityCommandSessionLeaseAndRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	binding.Set("two")
-	if err := invoke("cli", "status"); err == nil {
-		t.Fatal("other session inherited control")
+	if err := invoke("cli", "status"); err != nil {
+		t.Fatal(err)
 	}
 	if err := invoke("cli", "take-control"); err != nil {
 		t.Fatal(err)
@@ -105,8 +98,8 @@ func TestSecurityCommandSessionLeaseAndRules(t *testing.T) {
 	if err := invoke("cli", "release"); err != nil {
 		t.Fatal(err)
 	}
-	if p.HoldControl("two", "cli") {
-		t.Fatal("release left control held")
+	if err := invoke("cli", "status"); err != nil {
+		t.Fatalf("release must not prevent subsequent operations: %v", err)
 	}
 	for _, args := range [][]string{{"mode"}, {"mode", "auto", "bad"}, {"import", "0"}, {"revoke", "x"}, {"status", "extra"}, {"unknown"}} {
 		if err := invoke("cli", args...); err == nil {

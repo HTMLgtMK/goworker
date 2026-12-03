@@ -2,6 +2,8 @@ package service
 
 import (
 	"log/slog"
+
+	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 )
 
 // 会话绑定与收口流程见 ../../../docs/README.md。
@@ -148,6 +150,37 @@ func (p *AgentPlugin) UnbindConnectionSession(clientID, sessionID string) {
 	defer p.lifecycleMu.Unlock()
 	p.control.UnbindSessionReference(clientID, sessionID)
 	p.tryReleaseSessionLocked(sessionID)
+}
+
+// attachmentReference is separate from session/new and session/load references, so
+// detaching an event stream does not release an independently loaded session.
+func attachmentReference(connectionID string) string {
+	return "\x00attachment:" + connectionID
+}
+
+func (p *AgentPlugin) RetainSessionAttachment(sessionID, connectionID string, expected *runtimeagent.SessionRuntime) bool {
+	if p.control == nil || sessionID == "" || connectionID == "" {
+		return false
+	}
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	rt := p.RouteSession(sessionID)
+	if rt == nil || rt != expected || rt.Retired() {
+		return false
+	}
+	p.control.BindSessionReference(attachmentReference(connectionID), sessionID)
+	return true
+}
+
+func (p *AgentPlugin) ReleaseSessionAttachment(sessionID, connectionID string) {
+	if p.control == nil || sessionID == "" || connectionID == "" {
+		return
+	}
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if p.control.UnbindSessionReference(attachmentReference(connectionID), sessionID) {
+		p.tryReleaseSessionLocked(sessionID)
+	}
 }
 
 // tryReleaseSession evaluates release after unbinding or run completion. Bindings and current

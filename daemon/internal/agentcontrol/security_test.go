@@ -18,9 +18,6 @@ func TestSecurityControlFencesReadsAndMutations(t *testing.T) {
 	store := newControlSecurityStore()
 	store.state.Rules = []session.ScopedRule{controlRule("rule-a")}
 	service, runtime := newSecurityTestService(t, "session-a", store, nil)
-	if service.AcquireControl(runtime.ID, "client-a") {
-		t.Fatal("fresh acquire must not report takeover")
-	}
 
 	state, err := service.GetSecurityState(runtime.ID, "client-a")
 	if err != nil {
@@ -54,30 +51,17 @@ func TestSecurityControlFencesReadsAndMutations(t *testing.T) {
 		t.Fatalf("state after updates = %+v, err=%v", stored, err)
 	}
 
-	operations := map[string]func() error{
-		"read":   func() error { _, err := service.GetSecurityState(runtime.ID, "client-old"); return err },
-		"write":  func() error { return service.SetApprovalMode(runtime.ID, "client-old", session.ApprovalModeManual) },
-		"revoke": func() error { return service.RevokeScopedRule(runtime.ID, "client-old", "rule-a") },
+	if _, err := service.GetSecurityState(runtime.ID, "client-other"); err != nil {
+		t.Fatalf("other connection could not read security state: %v", err)
 	}
-	if !service.AcquireControl(runtime.ID, "client-new") {
-		t.Fatal("expected control takeover")
-	}
-	for name, operation := range operations {
-		t.Run(name+" after takeover", func(t *testing.T) {
-			if err := operation(); !errors.Is(err, ErrControlLeaseLost) {
-				t.Fatalf("operation error = %v, want ErrControlLeaseLost", err)
-			}
-		})
-	}
-	if got := store.SecurityState(); got.ApprovalMode != session.ApprovalModeAuto || len(got.Rules) != 0 {
-		t.Fatalf("stale holder changed security state: %+v", got)
+	if err := service.SetApprovalMode(runtime.ID, "client-other", session.ApprovalModeManual); err != nil {
+		t.Fatalf("other connection could not update security state: %v", err)
 	}
 }
 
 func TestSecurityControlRejectsAcceptEditsWithoutWriting(t *testing.T) {
 	store := newControlSecurityStore()
 	service, runtime := newSecurityTestService(t, "session-a", store, nil)
-	service.AcquireControl(runtime.ID, "client-a")
 
 	_, err := service.SetApprovalModeAtRevision(runtime.ID, "client-a", 0, session.ApprovalModeAcceptEdits)
 	if !errors.Is(err, ErrApprovalModeNotSupported) {
@@ -96,7 +80,6 @@ func TestSecurityControlFencesConcurrentTakeover(t *testing.T) {
 	store.writeStarted = make(chan struct{})
 	store.writeRelease = make(chan struct{})
 	service, runtime := newSecurityTestService(t, "session-a", store, nil)
-	service.AcquireControl(runtime.ID, "client-a")
 
 	updateResult := make(chan error, 1)
 	go func() {
@@ -108,22 +91,26 @@ func TestSecurityControlFencesConcurrentTakeover(t *testing.T) {
 		t.Fatal("security write did not reach persistence")
 	}
 
-	takeoverResult := make(chan bool, 1)
-	go func() { takeoverResult <- service.AcquireControl(runtime.ID, "client-b") }()
+	readResult := make(chan error, 1)
+	go func() { _, err := service.GetSecurityState(runtime.ID, "client-b"); readResult <- err }()
 	select {
-	case <-takeoverResult:
-		t.Fatal("control takeover interleaved with fenced persistence commit")
+	case <-readResult:
+		t.Fatal("security read interleaved with persistence commit")
 	case <-time.After(20 * time.Millisecond):
 	}
 	close(store.writeRelease)
 	if err := <-updateResult; err != nil {
 		t.Fatalf("SetApprovalMode: %v", err)
 	}
-	if !<-takeoverResult {
-		t.Fatal("takeover did not acquire control after commit")
+	if err := <-readResult; err != nil {
+		t.Fatal(err)
 	}
-	if err := service.SetApprovalMode(runtime.ID, "client-a", session.ApprovalModeManual); !errors.Is(err, ErrControlLeaseLost) {
-		t.Fatalf("former holder SetApprovalMode = %v, want ErrControlLeaseLost", err)
+	store.writeStarted, store.writeRelease = nil, nil
+	if err := service.SetApprovalMode(runtime.ID, "client-a", session.ApprovalModeManual); err != nil {
+		t.Fatalf("existing controller SetApprovalMode: %v", err)
+	}
+	if err := service.SetApprovalMode(runtime.ID, "client-b", session.ApprovalModeAuto); err != nil {
+		t.Fatalf("new controller SetApprovalMode: %v", err)
 	}
 }
 
@@ -134,8 +121,6 @@ func TestSecurityControlIsSessionIsolated(t *testing.T) {
 		"session-a": storeA,
 		"session-b": storeB,
 	})
-	service.AcquireControl("session-a", "client-a")
-	service.AcquireControl("session-b", "client-b")
 
 	if err := service.SetApprovalMode("session-a", "client-a", session.ApprovalModeAuto); err != nil {
 		t.Fatalf("SetApprovalMode(session-a): %v", err)
@@ -150,7 +135,7 @@ func TestSecurityControlIsSessionIsolated(t *testing.T) {
 
 func TestSecurityControlMemoryModeAndFailedPersistence(t *testing.T) {
 	service, runtime := newSecurityTestService(t, "session-a", nil, nil)
-	service.AcquireControl(runtime.ID, "client-a")
+
 	if err := service.SetApprovalMode(runtime.ID, "client-a", session.ApprovalModeAuto); err != nil {
 		t.Fatalf("SetApprovalMode without store = %v", err)
 	}
@@ -166,7 +151,7 @@ func TestSecurityControlMemoryModeAndFailedPersistence(t *testing.T) {
 	writeErr := errors.New("disk full")
 	store.writeErr = writeErr
 	service, runtime = newSecurityTestService(t, "session-b", store, nil)
-	service.AcquireControl(runtime.ID, "client-b")
+
 	if err := service.SetApprovalMode(runtime.ID, "client-b", session.ApprovalModeAuto); !errors.Is(err, writeErr) {
 		t.Fatalf("SetApprovalMode persistence error = %v, want disk error", err)
 	}
@@ -178,7 +163,7 @@ func TestSecurityControlMemoryModeAndFailedPersistence(t *testing.T) {
 func TestSecurityControlArchiveFencesAndRollsBackFailedArchive(t *testing.T) {
 	store := newControlSecurityStore()
 	service, runtime := newSecurityTestService(t, "session-a", store, nil)
-	service.AcquireControl(runtime.ID, "client-a")
+
 	archiveErr := errors.New("archive write failed")
 	if err := runtime.Archive(func() error { return archiveErr }); !errors.Is(err, archiveErr) {
 		t.Fatalf("Archive error = %v, want archive write error", err)
@@ -219,7 +204,6 @@ func TestSecurityModeChangeDoesNotAlterActiveRunSnapshot(t *testing.T) {
 	}}
 	store := newControlSecurityStore()
 	service, runtime := newSecurityTestService(t, "session-a", store, provider)
-	service.AcquireControl(runtime.ID, "client-a")
 
 	if _, _, err := service.StartRun(runtime.ID, "client-a", "req-1", runtimeagent.RunRequest{Input: "first"}, runtimeagent.RunCallbacks{}); err != nil {
 		t.Fatalf("StartRun first: %v", err)

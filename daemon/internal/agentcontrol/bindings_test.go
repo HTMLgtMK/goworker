@@ -89,8 +89,6 @@ func TestServiceReleaseConnectionClearsBinding(t *testing.T) {
 	s.BindSession("conn-A", "sess-1")
 	s.BindSession("conn-B", "sess-1")
 	s.BindSession("conn-C", "sess-2")
-	s.AcquireControl("sess-1", "conn-B")
-	s.AcquireControl("sess-2", "conn-C")
 
 	if prev := s.ReleaseConnection("conn-B"); prev != "sess-1" {
 		t.Fatalf("ReleaseConnection session = %q, want sess-1", prev)
@@ -98,11 +96,8 @@ func TestServiceReleaseConnectionClearsBinding(t *testing.T) {
 	if got := s.SessionBindings("sess-1"); !reflect.DeepEqual(got, []string{"conn-A"}) {
 		t.Fatalf("SessionBindings(sess-1) after disconnect = %v, want [conn-A]", got)
 	}
-	if s.HoldControl("sess-1", "conn-B") {
-		t.Fatal("ReleaseConnection must clear the connection's control leases too")
-	}
-	if !s.HoldControl("sess-2", "conn-C") || !reflect.DeepEqual(s.SessionBindings("sess-2"), []string{"conn-C"}) {
-		t.Fatal("other connections' leases and bindings must be untouched")
+	if !reflect.DeepEqual(s.SessionBindings("sess-2"), []string{"conn-C"}) {
+		t.Fatal("other connections' bindings must be untouched")
 	}
 
 	// 未登记连接的断连:幂等空操作,prev 为空。

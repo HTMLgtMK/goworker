@@ -327,7 +327,7 @@ func (p *AgentPlugin) handleNew(ctx *model.Context) error {
 			}
 		}
 
-		// /new clears only the initiating connection's selection. It does not cancel runs or release the control lease.
+		// /new clears only the initiating connection's selection; it does not cancel runs.
 		if b := agentcontrol.BindingFromCtx(runCtx); b != nil {
 			b.Set("")
 		}

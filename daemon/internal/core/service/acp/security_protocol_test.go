@@ -88,9 +88,13 @@ func TestSessionSecurityInvalidationUsesAttachedSessionSubscription(t *testing.T
 	sink := securityNotificationSink{notifications: notifications}
 	handler := &FrontendHandler{securityNotifications: true}
 	handler.InitializeReady(context.Background(), &capsReporter{caps: decodeCaps(t, `{"x-goworker.session-security-notifications":{"version":1}}`)})
-	sub := &xgwSubscription{sub: nil, done: make(chan struct{})}
-	defer close(sub.done)
-	go handler.pumpSessionEvents(sessionID, sub, events, sink)
+	sub := &xgwSubscription{sub: &trackedEventSubscription{events: events}, done: make(chan struct{})}
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		handler.pumpSessionEvents(sessionID, sub, events, sink)
+	}()
+	defer func() { sub.stop(); <-pumpDone }()
 
 	events <- session.SessionEvent{
 		SessionID: sessionID,
@@ -528,7 +532,6 @@ func TestSessionSecurityGetDoesNotClaimPersistenceForMemorySession(t *testing.T)
 		t.Fatalf("Register: %v", err)
 	}
 	control := agentcontrol.NewService(manager, protocolSecurityRouter{runtime: runtime}, nil)
-	control.AcquireControl(sessionID, "conn-test")
 	h := &FrontendHandler{connectionID: "conn-test", security: control}
 	req := XSessionSecurityGetParams{Version: xgwprotocol.SessionSecurityVersion, SessionID: sessionID}
 

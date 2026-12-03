@@ -79,7 +79,7 @@ func TestPreviewLegacyRulesIsStableReadOnlyAndFailClosed(t *testing.T) {
 	}
 }
 
-func TestPreviewLegacyRulesFencesTakeoverUntilConfigSnapshotCompletes(t *testing.T) {
+func TestPreviewLegacyRulesSerializesSessionCommit(t *testing.T) {
 	cfg := runtimeconfig.Default()
 	hub, _ := testHub(cfg)
 	manager := runtimeagent.NewSessionManager()
@@ -93,10 +93,6 @@ func TestPreviewLegacyRulesFencesTakeoverUntilConfigSnapshotCompletes(t *testing
 	p.control = agentcontrol.NewService(manager, p, p)
 	sessionID := rt.ID
 	const originalClient = "preview-client"
-	const nextClient = "takeover-client"
-	if p.control.AcquireControl(sessionID, originalClient) {
-		t.Fatal("initial acquire unexpectedly took over a lease")
-	}
 
 	snapshotEntered := make(chan struct{})
 	releaseSnapshot := make(chan struct{})
@@ -121,13 +117,13 @@ func TestPreviewLegacyRulesFencesTakeoverUntilConfigSnapshotCompletes(t *testing
 	takeoverDone := make(chan struct{})
 	go func() {
 		close(takeoverStarted)
-		p.control.AcquireControl(sessionID, nextClient)
+		_ = p.control.WithSessionGuard(sessionID, func() error { return nil })
 		close(takeoverDone)
 	}()
 	<-takeoverStarted
 	select {
 	case <-takeoverDone:
-		t.Fatal("takeover completed while preview still held its lease")
+		t.Fatal("session commit completed while preview held the guard")
 	case <-time.After(50 * time.Millisecond):
 	}
 
@@ -143,10 +139,7 @@ func TestPreviewLegacyRulesFencesTakeoverUntilConfigSnapshotCompletes(t *testing
 	select {
 	case <-takeoverDone:
 	case <-time.After(time.Second):
-		t.Fatal("takeover did not complete after preview released its lease")
-	}
-	if _, err := p.PreviewLegacyRules(sessionID, originalClient); err == nil {
-		t.Fatal("preview succeeded for the former lease holder")
+		t.Fatal("session commit did not complete after preview released the guard")
 	}
 }
 
@@ -195,9 +188,6 @@ func TestImportLegacyRulesPersistsOnlySelectedRuleAndDeduplicates(t *testing.T) 
 	p := &AgentPlugin{cfg: cfg, manager: manager}
 	p.control = agentcontrol.NewService(manager, p, p)
 	const clientID = "legacy-import-client"
-	if p.control.AcquireControl(sessionID, clientID) {
-		t.Fatal("initial control acquisition unexpectedly took over a lease")
-	}
 
 	candidates, err := p.PreviewLegacyRules(sessionID, clientID)
 	if err != nil {

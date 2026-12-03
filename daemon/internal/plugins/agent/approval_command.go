@@ -29,10 +29,6 @@ func (p *AgentPlugin) handleApprovalMode(ctx *model.Context, mode session.Approv
 	if p.control == nil || p.RouteSession(id) == nil {
 		return fmt.Errorf("approval mode: selected session is unavailable")
 	}
-	// A local CLI may claim a free lease but never silently takes over another client.
-	if agentcontrol.ClientIDFromCtx(ctx.Ctx) == "" && !p.control.AcquireControlIfFree(id, clientID) {
-		return fmt.Errorf("approval mode: control lease held by another connection; use /security take-control to take over")
-	}
 	state, err := p.GetSecurityState(id, clientID)
 	if err != nil {
 		return fmt.Errorf("approval mode: %w", err)

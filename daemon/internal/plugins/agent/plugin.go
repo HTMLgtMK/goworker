@@ -92,9 +92,7 @@ type AgentPlugin struct {
 	// 回落守卫已删除,写入点只剩 SetSession(接口兑现面),字段随接口保留。
 	activeTransportSession string
 
-	// control 是应用内唯一的 agentcontrol.Service。run 控制能力委托给它；本插件
-	// 提供当前会话路由和 journal。锁序为 lease.mu → registry.mu → manager，
-	// 跨层路径的 h.mu → session lease 也保持单向。
+	// control coordinates run admission, session routing, and short session commits.
 	control         *agentcontrol.Service
 	providerControl *providercontrol.Service
 	sessionEvents   sessionEventHub
@@ -145,7 +143,7 @@ func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *AgentPlugi
 		runtimeagent.WithRunDoneHook(p.onSessionRunDone),
 	)
 	// Assemble the shared application control plane used by both plugin and ACP; separate
-	// lease or request registries are forbidden. A nil current runtime is valid before a
+	// request registries must remain shared. A nil current runtime is valid before a
 	// frontend explicitly creates or selects its first session.
 	p.control = agentcontrol.NewService(p.manager, p, p)
 	return p

@@ -8,19 +8,11 @@ import (
 	"time"
 
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
-	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-// archive_test.go 验证会话归档的 fencing、运行中拒绝、持久终态、清单更新和
-// prompt/run/维护写入只读策略。
 
-// TestAgentPlugin_ArchiveSessionFencingAndTerminalState 验证 fencing 与终态：
-//   - 未知会话诚实未知（ErrSessionUnknown 契约，handler 映射 -32000）；
-//   - 未持本会话 control lease → ErrControlLeaseLost（fencing 先于任何突变）；
-//   - 持照归档成功：store.Archived() 为真（持久事实）、ListSessions 立即反映
-//     state=archived（xgw 响应前可见）、重复归档幂等 no-op。
-func TestAgentPlugin_ArchiveSessionFencingAndTerminalState(t *testing.T) {
+func TestAgentPlugin_ArchiveSessionTerminalState(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "ok"})
 	sid := p.CurrentSessionID()
 
@@ -29,16 +21,8 @@ func TestAgentPlugin_ArchiveSessionFencingAndTerminalState(t *testing.T) {
 		t.Fatalf("ArchiveSession(unknown) = %v, want ErrSessionUnknown", err)
 	}
 
-	// 未持照：fencing 拒绝，store 未被标记。
-	if err := p.ArchiveSession(sid, "conn-A"); !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("ArchiveSession(without lease) = %v, want ErrControlLeaseLost", err)
-	}
-	if st := p.currentStore(); st != nil && st.Archived() {
-		t.Fatal("store marked archived by a lease-lost call, want untouched")
-	}
-
 	// 持照归档：终态落盘 + 清单立即反映 + 幂等。
-	p.AcquireControl(sid, "conn-A")
+
 	if err := p.ArchiveSession(sid, "conn-A"); err != nil {
 		t.Fatalf("ArchiveSession: %v", err)
 	}
@@ -60,7 +44,6 @@ func TestAgentPlugin_ArchiveSessionBusyWhileRunInFlight(t *testing.T) {
 	gated := &gatedProvider{started: make(chan struct{}), release: make(chan struct{})}
 	p := newPersistedPlugin(t, gated)
 	sid := p.CurrentSessionID()
-	p.AcquireControl(sid, "conn-A")
 
 	out := make(chan runtimeagent.RunHandle, 1)
 	go func() {
@@ -107,7 +90,6 @@ func TestArchiveConcurrentWithStartRun(t *testing.T) {
 	gated := &gatedProvider{started: make(chan struct{}), release: make(chan struct{})}
 	p := newPersistedPlugin(t, gated)
 	sid := p.CurrentSessionID()
-	p.AcquireControl(sid, "conn-A")
 
 	start := make(chan struct{})
 	runResult := make(chan struct {
@@ -155,7 +137,6 @@ func TestArchiveConcurrentWithStartRun(t *testing.T) {
 func TestAgentPlugin_ArchiveSessionBusyWhileSuspended(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "ok"})
 	sid := p.CurrentSessionID()
-	p.AcquireControl(sid, "conn-A")
 
 	p.markSuspendedRelease(sid)
 	if err := p.ArchiveSession(sid, "conn-A"); err == nil || !strings.Contains(err.Error(), "busy") {
@@ -172,21 +153,11 @@ func TestAgentPlugin_ArchiveSessionBusyWhileSuspended(t *testing.T) {
 	}
 }
 
-// TestAgentPlugin_ArchiveSessionUnregistered 验证不在册会话的 repo 路径归档：
-// 已收口（引用归零注销）的会话仍可归档——repo.Open 打开落标记、用后即释
-// （CloseSession 逐出探测缓存，flock 不残留）；lease 残留有效（LeaseRegistry
-// 条目只增不删，曾 attach 的连接 fencing 照常）。
 func TestAgentPlugin_ArchiveSessionUnregistered(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "ok"})
 	id := makeSideSession(t, p, "", "不在册的会话") // 落盘即 CloseSession：不在册
 
-	// 未持照的不在册会话同样被 fencing 拒（lease 判定不区分在册与否）。
-	if err := p.ArchiveSession(id, "conn-A"); !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("ArchiveSession(unregistered, no lease) = %v, want ErrControlLeaseLost", err)
-	}
 
-	// lease 残留 + 归档：repo 路径落标记。
-	p.AcquireControl(id, "conn-A")
 	if err := p.ArchiveSession(id, "conn-A"); err != nil {
 		t.Fatalf("ArchiveSession(unregistered) = %v, want nil", err)
 	}
@@ -230,7 +201,7 @@ func TestHandleAgentArchivedSessionReadOnly(t *testing.T) {
 func TestStartRunArchivedSessionRejected(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "ok"})
 	sid := p.CurrentSessionID()
-	p.AcquireControl(sid, "conn-A")
+
 	if err := p.ArchiveSession(sid, "conn-A"); err != nil {
 		t.Fatalf("ArchiveSession: %v", err)
 	}
@@ -275,7 +246,7 @@ func TestArchivedSessionMaintenanceWritesRejected(t *testing.T) {
 	if err := st.Checkpoint("before archive"); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
-	p.AcquireControl(sid, "conn-A")
+
 	if err := p.ArchiveSession(sid, "conn-A"); err != nil {
 		t.Fatalf("ArchiveSession: %v", err)
 	}

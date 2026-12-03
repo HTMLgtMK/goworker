@@ -744,8 +744,6 @@ func (p *AgentPlugin) resolveReopenCWD(sessionID, stored, client string) (string
 	return stored, true
 }
 
-// ArchiveSession runs under the caller's SessionGate and lifecycleMu. It fences the
-// archive with the control lease; runtime admission prevents new runs before persistence.
 func (p *AgentPlugin) ArchiveSession(sessionID, clientID string) error {
 	if p.repo == nil {
 		return fmt.Errorf("agent: session persistence disabled")
@@ -779,10 +777,7 @@ func (p *AgentPlugin) ArchiveSession(sessionID, clientID string) error {
 		}
 		st = opened
 	}
-	// ②-④ fencing 临界区：lease 校验、Runtime admission 与 store 归档在同一生命周期
-	// 临界区内完成。Runtime 先进入只读状态，任何后续 Run 提交都会被拒绝；store
-	// 写失败则回滚 admission，避免出现内存只读但持久化未归档的半状态。
-	err := p.control.WithControl(sessionID, clientID, func() error {
+	err := p.control.WithSessionGuard(sessionID, func() error {
 		if rt != nil {
 			if reason := rt.ReadOnlyReason(); reason != nil {
 				return fmt.Errorf("agent: session %q is read-only: %w", sessionID, reason)

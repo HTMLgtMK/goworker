@@ -25,7 +25,7 @@ func TestPluginStopClosesManager(t *testing.T) {
 
 	// 在飞后台 Run：提交后等真实开工（started 关闭 ⇒ run.started 已发布），
 	// 不释放闸门——Stop 的 manager.Close 依赖 runCtx 取消收敛它。
-	p.AcquireControl(sid, "conn-stop")
+
 	runID, _, err := p.StartRun(sid, "conn-stop", "hello", "req-stop", model.RunToolOptions{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
@@ -177,7 +177,7 @@ func TestStopClosesMaintenanceAdmissionBeforeManagerClose(t *testing.T) {
 	releaseRun := sync.OnceFunc(func() { close(provider.release) })
 	t.Cleanup(releaseRun)
 	sid := p.CurrentSessionID()
-	p.AcquireControl(sid, "conn-stop-admission")
+
 	if _, _, err := p.StartRun(sid, "conn-stop-admission", "hello", "req-stop-admission", model.RunToolOptions{}); err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -249,7 +249,7 @@ func TestStopDrainsMaintenanceWaitingBehindRunGate(t *testing.T) {
 	gated := &gatedProvider{started: make(chan struct{}), release: make(chan struct{})}
 	p := newPersistedPlugin(t, gated)
 	sid := p.CurrentSessionID()
-	p.AcquireControl(sid, "conn-gate-drain")
+
 	if _, _, err := p.StartRun(sid, "conn-gate-drain", "hello", "req-gate-drain", model.RunToolOptions{}); err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}

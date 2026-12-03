@@ -21,10 +21,6 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-// TestACPConnectionBinding routes standard prompts through each connection's Binding and
-// x-goworker calls through explicit session IDs. It uses real lease, session, and event-hub
-// services with a mock provider; the dual-runtime fixture differs from the single-runtime
-// x-goworker fixture by explicitly switching its current-session pointer.
 
 // bindingGateProvider 是闸门 Provider:Chat 进入即 close(started),阻塞到
 // release 关闭(或 ctx 取消——run/cancel 的取消语义经 runCtx 传导至此)。
@@ -69,9 +65,6 @@ func (p bindingFixedProvider) ChatStream(context.Context, *core.ChatRequest) (<-
 	return nil, errors.New("not implemented")
 }
 
-// pr2DualControl is a dual-runtime test shim. It delegates lease, idempotency, and
-// subscriptions to the real agentcontrol.Service; CreateBoundSession creates runtimes from
-// a deterministic queue without changing current, which tests switch explicitly.
 type pr2DualControl struct {
 	mu      sync.Mutex
 	current string // 当前 runtime id(测试显式驱动;创建不动,A2b1 语义)
@@ -193,9 +186,6 @@ func (f *pr2DualControl) SessionHistory(sessionID string) ([]model.SessionUpdate
 // LoadBoundSession 分流,与生产 SessionArchived 的降级语义一致)。
 func (f *pr2DualControl) SessionArchived(sessionID string) bool { return false }
 
-// ArchiveSession 纯内存 shim:镜像生产「已注册可归档(纯内存无标记可落,no-op)、
-// 未注册诚实未知」的分支;lease fencing(run/cancel 同款)在 plugin 实现侧,
-// shim 不模拟(真插件链路的 fencing 验收在 plugins/agent 的 archive 集成测试)。
 func (f *pr2DualControl) ArchiveSession(sessionID, clientID string) error {
 	if f.m.Get(sessionID) == nil {
 		return fmt.Errorf("acp shim: session %q: %w", sessionID, model.ErrSessionUnknown)
@@ -254,18 +244,6 @@ func (f *pr2DualControl) RunStatus(sessionID, runID string) (string, uint64, str
 
 func (f *pr2DualControl) ResolveApproval(sessionID, connectionID, requestID string, decision hitl.Decision) error {
 	return f.control.ResolveApproval(sessionID, connectionID, requestID, decision)
-}
-
-func (f *pr2DualControl) AcquireControl(sessionID, connectionID string) bool {
-	return f.control.AcquireControl(sessionID, connectionID)
-}
-
-func (f *pr2DualControl) ReleaseControl(sessionID, connectionID string) {
-	f.control.ReleaseControl(sessionID, connectionID)
-}
-
-func (f *pr2DualControl) HoldControl(sessionID, connectionID string) bool {
-	return f.control.HoldControl(sessionID, connectionID)
 }
 
 func (f *pr2DualControl) ReleaseConnection(connectionID string) {
@@ -333,8 +311,6 @@ func newPR2DualControl(t *testing.T, providers map[string]core.Provider, ids ...
 		queue = append(queue, pr2CreateSpec{id: id, pv: providers[id]})
 	}
 	f := &pr2DualControl{m: m, createQueue: queue, cfg: cfg}
-	// 真实 Application Control Plane(per-session lease + 幂等 single-flight);
-	// journals=nil → RunStatus 走纯内存分支(与 xgwLiveControl 同形)。
 	f.control = agentcontrol.NewService(m, f, nil)
 	return f
 }
@@ -540,15 +516,11 @@ func TestPR2TwoConnectionsEachOperateOwnSession(t *testing.T) {
 		t.Fatalf("conn2 prompt routed via binding %q (ok=%v), want B", got, ok)
 	}
 
-	// 各自 attach(mode=control):per-session lease,两连接各控各会话、零接管。
 	if res := pr2Attach(t, client1, "A"); res.TookOver {
 		t.Fatal("conn1 attach(A) tookOver = true, want fresh lease")
 	}
 	if res := pr2Attach(t, client2, "B"); res.TookOver {
 		t.Fatal("conn2 attach(B) tookOver = true, want fresh lease")
-	}
-	if !ctrl.HoldControl("A", handler1.connectionID) || !ctrl.HoldControl("B", handler2.connectionID) {
-		t.Fatal("per-session leases not held by their own connections")
 	}
 
 	// 各自 run/start:两会话并行在途(闸门 provider 阻塞),互不阻塞。
@@ -622,13 +594,8 @@ func TestPR2LoadSwitchDoesNotDisturbOtherConnection(t *testing.T) {
 		t.Fatalf("conn1 LoadSession(B): %v", err)
 	}
 
-	// 连接 2 的会话选择、在途 run 与 control lease 全部不受影响(§6.2:load/重选
-	// 不取消后台 Run、不动他人 Binding、不夺 control lease)。
 	if got := handler2.binding.Get(); got != "A" {
 		t.Fatalf("conn2 binding after conn1's load = %q, want A (unchanged)", got)
-	}
-	if !ctrl.HoldControl("A", handler2.connectionID) {
-		t.Fatal("conn2 lost its control lease on A by conn1's load-current")
 	}
 	if st := pr2RunGet(t, client2, "A", runA).State; st != string(runtimeagent.RunRunning) {
 		t.Fatalf("runA state after conn1's load = %q, want still running", st)
@@ -648,7 +615,6 @@ func TestPR2LoadSwitchDoesNotDisturbOtherConnection(t *testing.T) {
 		t.Fatalf("conn2 prompt routed via binding %q (ok=%v), want A", got, ok)
 	}
 
-	// 收尾:连接 2 cancel 自己的 run(仍持 lease,fencing 通过)并收敛。
 	if !pr2RunCancel(t, client2, "A", runA) {
 		t.Fatal("conn2 cancel(runA) not accepted after conn1's load")
 	}

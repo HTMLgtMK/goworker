@@ -22,11 +22,10 @@ import (
 
 // RunControlSource 编译期断言:AgentPlugin 提供唯一的连接级后台 Run 提交入口。
 var _ model.RunControlSource = (*AgentPlugin)(nil)
+var _ model.SessionAttachmentLifecycle = (*AgentPlugin)(nil)
 var _ model.SessionTitleSource = (*AgentPlugin)(nil)
 var _ model.SessionSecuritySource = (*AgentPlugin)(nil)
 
-// InternalRunner 编译期断言：AgentPlugin 实现受限的同步宿主入口。该接口只隔离静态方法集，
-// 不构成运行时授权边界；协议控制仍由 Service 的 lease fencing 保护。
 var _ agentcontrol.InternalRunner = (*AgentPlugin)(nil)
 
 // ClientToolBinder 编译期断言:AgentPlugin 同时满足设备工具的能力代理面,
@@ -138,9 +137,6 @@ func (p *AgentPlugin) runJournalStore() *session.RunJournalStore {
 	return nil
 }
 
-// RunControlSource methods. Control orchestration, lease fencing, idempotency, and
-// approval ownership live in agentcontrol.Service; this plugin supplies runtime access.
-
 // SessionSecurityNotificationsAvailable reports whether the revision-fenced ACP approval-mode
 // and scoped-rule revocation methods publish invalidations after successful updates.
 func (p *AgentPlugin) SessionSecurityNotificationsAvailable() bool { return true }
@@ -150,7 +146,6 @@ func (p *AgentPlugin) SecurityPersistenceAvailable(sessionID string) bool {
 	return p.control.SecurityPersistenceAvailable(sessionID)
 }
 
-// Session security control methods remain session-scoped and delegate lease fencing to agentcontrol.
 func (p *AgentPlugin) GetSecurityState(sessionID, connectionID string) (session.SecurityState, error) {
 	return p.control.GetSecurityState(sessionID, connectionID)
 }
@@ -193,8 +188,6 @@ func (p *AgentPlugin) StartRun(sessionID, connectionID, input, requestID string,
 	return runID, state, err
 }
 
-// StartRunSync submits an internal synchronous run without connection fencing or
-// idempotency. Run admission, quotas, journal writes, and finalization remain in the manager.
 func (p *AgentPlugin) StartRunSync(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error) {
 	if err := p.requireWritableSessionWorkspace(sessionID); err != nil {
 		return runtimeagent.RunHandle{}, err
@@ -213,10 +206,6 @@ func (p *AgentPlugin) CancelRunSync(sessionID, runID string) error {
 	return p.control.CancelRunSync(sessionID, runID)
 }
 
-// CancelRun 实现 RunControlSource(薄委托):多会话路由 → fencing 校验与取消
-// 提交原子 → 直转 manager。manager 的拒绝语义原样上抛(未知 run →
-// ErrRunNotFound;daemon 全部入口的 Run 均经 manager.StartRun 提交、均可取消,
-// ErrRunNotCancellable 仅剩 RecordRun 记账形态)。
 func (p *AgentPlugin) CancelRun(sessionID, connectionID, runID string) error {
 	return p.control.CancelRun(sessionID, connectionID, runID)
 }
@@ -229,39 +218,10 @@ func (p *AgentPlugin) RunStatus(sessionID, runID string) (string, uint64, string
 	return p.control.RunStatus(sessionID, runID)
 }
 
-// ResolveApproval 实现 RunControlSource(归属三段校验 + fencing,薄委托):
-// lease 校验、归属校验与 Resolve 提交三步在同一会话
-// lease 临界区内原子完成——「服务端记录为准,不信客户端声明」;未持有该会话
-// lease 的连接(含被接管的旧持有者)在提交前即被拒绝;匹配才投递,首个有效
-// 决策获胜,迟到/重复决策返回错误。
 func (p *AgentPlugin) ResolveApproval(sessionID, connectionID, requestID string, decision hitl.Decision) error {
 	return p.control.ResolveApproval(sessionID, connectionID, requestID, decision)
 }
 
-// AcquireControl 实现 RunControlSource 的 per-session control lease(薄委托):
-// 该会话空闲 → 占用并返回 false;他人持有 → 显式接管(置新
-// holder,返回 true 并 slog.Info 审计);同持有者重复 acquire → false。空
-// connectionID 拒绝。sessionID 允许空串(纯内存降级的合法租约键)。
-func (p *AgentPlugin) AcquireControl(sessionID, connectionID string) bool {
-	return p.control.AcquireControl(sessionID, connectionID)
-}
-
-// ReleaseControl 实现 RunControlSource(按会话释放,薄委托):仅该
-// 会话的持有者本人有效,他人调用为空操作。
-func (p *AgentPlugin) ReleaseControl(sessionID, connectionID string) {
-	p.control.ReleaseControl(sessionID, connectionID)
-}
-
-// HoldControl 实现 RunControlSource(按会话判定,薄委托):
-// connectionID 当前是否持有 sessionID 的 control lease。与 fenced 控制操作的
-// WithControl 校验共用同一判定,保证守卫语义与守卫执行点永不漂移。
-func (p *AgentPlugin) HoldControl(sessionID, connectionID string) bool {
-	return p.control.HoldControl(sessionID, connectionID)
-}
-
-// ReleaseConnection releases every lease and binding owned by the connection, then rechecks
-// every affected session after the agentcontrol ledger locks are released. Active runs suspend
-// their own release until the terminal-run callback rechecks them.
 func (p *AgentPlugin) ReleaseConnection(connectionID string) {
 	if p.control == nil {
 		return
@@ -301,8 +261,6 @@ func flattenPendingApprovals(pending []runtimeagent.PendingApproval) []model.Pen
 	return out
 }
 
-// SubscribeEvents subscribes to the routed session's event hub after afterSeq. It does
-// not acquire a lease; attach orchestration handles subscription and control separately.
 func (p *AgentPlugin) SubscribeEvents(sessionID string, afterSeq uint64) (agentcontrol.AttachResult, error) {
 	live, stop, err := p.sessionEvents.subscribe(sessionID)
 	if err != nil {

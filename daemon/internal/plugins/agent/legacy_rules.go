@@ -49,7 +49,7 @@ func (p *AgentPlugin) ImportLegacyRules(sessionID, clientID string, expectedRevi
 
 	var state session.SecurityState
 	imported := make([]xgwprotocol.XLegacyRuleImportResult, 0, len(ruleIDs))
-	err := p.control.WithControl(sessionID, clientID, func() error {
+	err := p.control.WithSessionGuard(sessionID, func() error {
 		rt := p.RouteSession(sessionID)
 		if rt == nil || rt.ID != sessionID {
 			return fmt.Errorf("agent: session %q is unavailable", sessionID)

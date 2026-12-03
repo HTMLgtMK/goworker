@@ -6,7 +6,6 @@ import (
 	"errors"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,8 +19,6 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-// runcontrol_test.go 验证 AgentPlugin 对 RunControlSource 的委托，包括 lease fencing、
-// request id 幂等、会话隔离、审批授权和并发接管。使用模拟 provider，不调用真实 LLM。
 
 // waitForRunStatus 轮询 RunStatus 直至 want 状态或超时(P5-6 的 RunStatus 是
 // 唯一跨包可用的状态观测面;StartRun 返回的 RunHandle 归 supervisor,daemon
@@ -44,11 +41,6 @@ func waitForRunStatus(t *testing.T, p *AgentPlugin, sid, runID, want string) (st
 	}
 }
 
-// TestStartRunThroughPlugin(P5-6):经插件 StartRun 提交后台 Run → 轮询
-// RunStatus 至 completed(与持有 RunHandle.Wait 等价的完成观测);未持 lease 的
-// 连接 → agentcontrol.ErrControlLeaseLost(第三轮评审 I4 fencing);未注册的 sessionID →
-// 明确错误(C3 后按 sessionRuntime 多会话路由,任意未注册 id 在路由层诚实失败,
-// ErrSessionNotFound 语义——路由先于 lease 校验)。
 func TestStartRunThroughPlugin(t *testing.T) {
 	cfg := runtimeconfig.Default()
 	cfg.Session.Enabled = false
@@ -56,14 +48,6 @@ func TestStartRunThroughPlugin(t *testing.T) {
 	hub, _ := testHub(cfg)
 	p := newAgentPluginP(hub, fixedProvider{content: "bg-done"})
 	sid := p.CurrentSessionID() // 纯内存形态为空串,经 RouteSession 的 current 回退寻址当前会话
-
-	// fencing(第三轮评审 I4):未持有 lease 的连接一律拒绝。
-	if _, _, err := p.StartRun(sid, "conn-other", "hello", "req-fenced", model.RunToolOptions{}); !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("StartRun without lease err = %v, want agentcontrol.ErrControlLeaseLost", err)
-	}
-	if p.AcquireControl(sid, "conn-A") {
-		t.Fatal("test setup: fresh acquire must not report takeover")
-	}
 
 	runID, state, err := p.StartRun(sid, "conn-A", "hello", "req-start-1", model.RunToolOptions{})
 	if err != nil {
@@ -86,8 +70,6 @@ func TestStartRunThroughPlugin(t *testing.T) {
 	}
 	waitForRunStatus(t, p, sid, runID, string(runtimeagent.RunCompleted))
 
-	// 未注册的 sessionID → 明确错误(非 current-only 拒绝:同 id 或空串仍可达;
-	// 路由先于 lease 校验,ErrSessionNotFound 语义不受 fencing 影响)。
 	if _, _, err := p.StartRun("not-a-registered-session", "conn-A", "x", "req-start-2", model.RunToolOptions{}); !errors.Is(err, runtimeagent.ErrSessionNotFound) {
 		t.Fatalf("StartRun with unknown sessionID err = %v, want ErrSessionNotFound", err)
 	}
@@ -125,7 +107,6 @@ func TestRequestIdempotency(t *testing.T) {
 	hub, _ := testHub(cfg)
 	p := newAgentPluginP(hub, fixedProvider{content: "idem"})
 	sid := p.CurrentSessionID()
-	p.AcquireControl(sid, "conn-A") // fencing(第三轮评审 I4):控制操作须持 lease
 
 	id1, st1, err := p.StartRun(sid, "conn-A", "q", "req-dup", model.RunToolOptions{})
 	if err != nil {
@@ -160,124 +141,6 @@ func TestRequestIdempotency(t *testing.T) {
 		t.Fatal("different requestID reused the original runID")
 	}
 	waitForRunStatus(t, p, sid, id3, string(runtimeagent.RunCompleted))
-}
-
-// TestControlLeaseTakeover(P5-6,拍板②;I3 后按会话记账):A 占会话 X → B 对
-// 同一会话显式接管(tookOver=true)→ A 的 Hold(X) 失效;非持有者 Release 无
-// 操作;持有者 Release 后该会话归还空闲。
-func TestControlLeaseTakeover(t *testing.T) {
-	cfg := runtimeconfig.Default()
-	cfg.Session.Enabled = false
-	cfg.Memory.Enabled = false
-	hub, _ := testHub(cfg)
-	p := newAgentPluginP(hub, fixedProvider{content: "lease"})
-	sid := p.CurrentSessionID() // 纯内存形态为空串,是合法租约键(见 AcquireControl 注释)
-
-	if p.AcquireControl(sid, "conn-A") {
-		t.Fatal("first acquire on an idle lease must not report takeover")
-	}
-	if !p.HoldControl(sid, "conn-A") {
-		t.Fatal("conn-A should hold the lease after acquiring")
-	}
-	if p.AcquireControl(sid, "conn-A") {
-		t.Fatal("re-acquire by the same holder must not report takeover")
-	}
-	if !p.AcquireControl(sid, "conn-B") {
-		t.Fatal("second holder must explicitly take over (tookOver=true)")
-	}
-	if p.HoldControl(sid, "conn-A") {
-		t.Fatal("previous holder must lose the lease after takeover")
-	}
-	if !p.HoldControl(sid, "conn-B") {
-		t.Fatal("new holder should hold the lease after takeover")
-	}
-	p.ReleaseControl(sid, "conn-A") // 非持有者:无操作
-	if !p.HoldControl(sid, "conn-B") {
-		t.Fatal("release by a non-holder must not clear the lease")
-	}
-	p.ReleaseControl(sid, "conn-B")
-	if p.HoldControl(sid, "conn-B") {
-		t.Fatal("lease should be idle after the holder releases it")
-	}
-}
-
-// TestControlLeasePerSession(I3 修复验收,拍板②原文「每会话至多一个 control
-// 持有者」):两连接分别控制两会话互不影响(I3 修复前全局单字符串,B 的
-// acquire 会顶掉 A);B 接管 A 的会话 X 后 A 的 Hold(X)==false 且 B 在其他
-// 会话的持有不受牵连;ReleaseConnection 只清该连接自己的全部租约;空
-// connectionID 一律拒绝。
-func TestControlLeasePerSession(t *testing.T) {
-	p := newPersistedPlugin(t, fixedProvider{content: "lease-A"})
-	sidA := p.CurrentSessionID()
-	sidB := newPersistedSession(t, p, fixedProvider{content: "lease-B"})
-
-	// 两连接分别控制两会话:均空闲获取,互不影响。
-	if p.AcquireControl(sidA, "conn-A") {
-		t.Fatal("acquire on idle session A must not report takeover")
-	}
-	if p.AcquireControl(sidB, "conn-B") {
-		t.Fatal("acquire on idle session B must not report takeover (A's lease is on session A)")
-	}
-	if !p.HoldControl(sidA, "conn-A") || !p.HoldControl(sidB, "conn-B") {
-		t.Fatal("each connection must hold its own session's lease")
-	}
-	if p.HoldControl(sidA, "conn-B") || p.HoldControl(sidB, "conn-A") {
-		t.Fatal("per-session lease must not leak across sessions")
-	}
-
-	// B 接管 A 的会话 X=sidA:tookOver=true;A 的 Hold(X)==false;B 在 sidB
-	// 的持有不受牵连;A 在 sidB 本就无持有。
-	if !p.AcquireControl(sidA, "conn-B") {
-		t.Fatal("takeover of a held lease must report tookOver=true")
-	}
-	if p.HoldControl(sidA, "conn-A") {
-		t.Fatal("evicted holder must lose the lease on the taken-over session")
-	}
-	if !p.HoldControl(sidA, "conn-B") {
-		t.Fatal("taker must hold the lease on the taken-over session")
-	}
-	if !p.HoldControl(sidB, "conn-B") {
-		t.Fatal("takeover on session A must not disturb the taker's lease on session B")
-	}
-
-	// 释放语义:非持有者按会话释放无操作;持有者按会话释放只清该会话。
-	p.ReleaseControl(sidA, "conn-A") // 已被接管,无操作
-	if !p.HoldControl(sidA, "conn-B") {
-		t.Fatal("release by the evicted holder must not clear the new holder's lease")
-	}
-	p.ReleaseControl(sidB, "conn-B")
-	if p.HoldControl(sidB, "conn-B") || p.HoldControl(sidB, "conn-A") {
-		t.Fatal("holder's per-session release must clear exactly that session")
-	}
-	if !p.HoldControl(sidA, "conn-B") {
-		t.Fatal("per-session release on B must not disturb the lease on A")
-	}
-
-	// ReleaseConnection:conn-B 重新占住 sidB(空闲重取,非接管)后,一次调用
-	// 清掉 B 的全部租约(sidA + sidB),A(本测试中未持有)不受影响。
-	if p.AcquireControl(sidB, "conn-B") {
-		t.Fatal("re-acquire on released session B must be a fresh acquire (tookOver=false)")
-	}
-	p.ReleaseConnection("conn-B")
-	if p.HoldControl(sidA, "conn-B") || p.HoldControl(sidB, "conn-B") {
-		t.Fatal("ReleaseConnection must clear every lease held by the connection")
-	}
-	if p.AcquireControl(sidA, "conn-A") {
-		t.Fatal("session A must be idle again after conn-B's leases were released (fresh acquire, no takeover)")
-	}
-
-	// 空 connectionID:Acquire/Hold/Release/ReleaseConnection 一律拒绝或无操作。
-	if p.AcquireControl(sidA, "") {
-		t.Fatal("empty connectionID acquire must be rejected")
-	}
-	if p.HoldControl(sidA, "") {
-		t.Fatal("empty connectionID must never hold a lease")
-	}
-	p.ReleaseControl(sidA, "")
-	p.ReleaseConnection("")
-	if !p.HoldControl(sidA, "conn-A") {
-		t.Fatal("empty connectionID calls must not disturb existing leases")
-	}
 }
 
 // TestAttachEnsureHubAndJournalStatus 验证持久化变体下的 P5-6 行为：① attach
@@ -331,7 +194,7 @@ func TestAttachEnsureHubAndJournalStatus(t *testing.T) {
 	}
 
 	// ② 后台 Run 完成 → RunStatus 经 journal 路径返回 completed + latestSeq>0。
-	p.AcquireControl(sid, "conn-A") // fencing(第三轮评审 I4):控制操作须持 lease
+
 	runID, _, err := p.StartRun(sid, "conn-A", "hello", "req-journal", model.RunToolOptions{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
@@ -443,9 +306,7 @@ func TestEnsureHubSeedErrorPropagates(t *testing.T) {
 		t.Fatalf("SubscribeEvents returned subscription %+v, want nil", res.Subscription)
 	}
 
-	// StartRun:lease 照常(fencing 校验与播种无关),manager.StartRun ⑥ 接线
-	// 失败 → 拒绝 + 空 runID。
-	p.AcquireControl(sid, "conn-A")
+
 	runID, _, err := p.StartRun(sid, "conn-A", "hello", "req-i3-seed", model.RunToolOptions{})
 	if err == nil {
 		t.Fatal("StartRun with failing SeqRange = nil error, want error(I3)")
@@ -589,7 +450,6 @@ func TestSessionSecurityMutationsPublishOnlyPersistedSessionScopedInvalidations(
 	}
 	defer stopB()
 
-	p.AcquireControl(sessionA, "security-client")
 	state, err := p.SetApprovalModeAtRevision(sessionA, "security-client", 0, session.ApprovalModeAuto)
 	if err != nil {
 		t.Fatalf("set approval mode: %v", err)
@@ -629,7 +489,6 @@ func TestSessionSecurityMutationsPublishOnlyPersistedSessionScopedInvalidations(
 	default:
 	}
 
-	p.AcquireControl(sessionA, "security-client")
 	if _, err := p.SetApprovalModeAtRevision(sessionA, "security-client", 0, session.ApprovalModeManual); !errors.Is(err, session.ErrSecurityRevisionConflict) {
 		t.Fatalf("stale mutation error = %v, want revision conflict", err)
 	}
@@ -753,8 +612,6 @@ func TestCrossSessionRunControl(t *testing.T) {
 	sidA := p.CurrentSessionID()
 	p.BindConnectionSessionReference("conn-A", sidA)
 
-	// fencing(第三轮评审 I4):两连接各持各会话的 lease。
-	p.AcquireControl(sidA, "conn-A")
 
 	// A 的后台 run 提交并等它真实开工(started 关闭 ⇒ run.started 事件已发布)。
 	runA, _, err := p.StartRun(sidA, "conn-A", "hello-A", "req-cross-A", model.RunToolOptions{})
@@ -817,8 +674,7 @@ func TestCrossSessionRunControl(t *testing.T) {
 		t.Fatal("RunStatus(B, runA) must not find session A's run")
 	}
 
-	// B 的控制面不受影响:B 正常起跑并完成(持自己的 lease)。
-	p.AcquireControl(sidB, "conn-B")
+
 	runB, _, err := p.StartRun(sidB, "conn-B", "world-B", "req-cross-B", model.RunToolOptions{})
 	if err != nil {
 		t.Fatalf("StartRun(B): %v", err)
@@ -834,7 +690,6 @@ func TestCrossSessionRequestIdempotency(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "idem-A"})
 	sidA := p.CurrentSessionID()
 	p.BindConnectionSessionReference("conn-A", sidA)
-	p.AcquireControl(sidA, "conn-A") // fencing(第三轮评审 I4):控制操作须持 lease
 
 	// A 用 req-x 提交并等终态:后续判定不被 queued/running 时序干扰。
 	runA, _, err := p.StartRun(sidA, "conn-A", "payload-A", "req-x", model.RunToolOptions{})
@@ -848,7 +703,7 @@ func TestCrossSessionRequestIdempotency(t *testing.T) {
 
 	// 第二轮评审 I5:B 用同 requestId、不同 Input → 独立起跑成功(幂等作用域
 	// 是会话),拿到自己的新 run,绝不误返 A 的 run。
-	p.AcquireControl(sidB, "conn-B")
+
 	runB, _, err := p.StartRun(sidB, "conn-B", "payload-B", "req-x", model.RunToolOptions{})
 	if err != nil {
 		t.Fatalf("StartRun(B, same requestID, different input): %v", err)
@@ -888,10 +743,6 @@ func TestCrossSessionApprovalOwnership(t *testing.T) {
 	sidA := p.CurrentSessionID()
 	p.BindConnectionSessionReference("conn-A", sidA)
 	sidB := newPersistedSession(t, p, fixedProvider{content: "approval-B"})
-	// fencing(第三轮评审 I4):两连接各持各会话的 lease(① 声明 sidA、②③④⑤
-	// 声明 sidB 的调用形,均以持照连接发起)。
-	p.AcquireControl(sidA, "conn-A")
-	p.AcquireControl(sidB, "conn-B")
 
 	// 会话 B 的待决审批:直接经 SDK 审批管理面注册(归属 sidB),模拟 B 的
 	// run 命中 HITL(decideFunc → ApprovalManager.Wait 的落账形态)。
@@ -953,8 +804,6 @@ func TestCrossSessionApprovalOwnership(t *testing.T) {
 		t.Fatalf("late ResolveApproval err = %v, want ErrApprovalResolved", err)
 	}
 
-	// ⑤ 未知会话 → 路由层 ErrSessionNotFound(在 lease/归属校验之前诚实失败;
-	// fencing 的路由序见 StartRun/ResolveApproval 注释)。
 	if err := p.ResolveApproval("bogus-session", "conn-B", "req-b-1", hitl.Decision{Type: hitl.DecisionApprove}); !errors.Is(err, runtimeagent.ErrSessionNotFound) {
 		t.Fatalf("ResolveApproval(unknown session) err = %v, want ErrSessionNotFound", err)
 	}
@@ -970,7 +819,6 @@ func TestActiveRunNonCurrentSession(t *testing.T) {
 	p := newPersistedPlugin(t, gated)
 	sidA := p.CurrentSessionID()
 	p.BindConnectionSessionReference("conn-A", sidA)
-	p.AcquireControl(sidA, "conn-A") // fencing(第三轮评审 I4):控制操作须持 lease
 
 	// A 的后台 run 提交并等它真实开工(started 关闭 ⇒ run 已 running)。
 	runA, _, err := p.StartRun(sidA, "conn-A", "hello-A", "req-active-A", model.RunToolOptions{})
@@ -1018,209 +866,6 @@ func TestActiveRunNonCurrentSession(t *testing.T) {
 	}
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 第三轮评审 I4 修复验收(fencing):lease 校验与控制操作提交的原子性——校验
-// 内移 source、与提交同处本会话 guard.mu 临界区(接管 AcquireControl 同锁;
-// DE2-I1 后锁粒度=会话,跨会话互不阻塞)。
-// ─────────────────────────────────────────────────────────────────────────────
-
-// TestControlFencingTakeoverStorm 验证第三轮评审 I4 的 fencing：A 持 lease 时，
-// A 的 ResolveApproval/StartRun/CancelRun 与 B 的 AcquireControl 并发竞争；
-// 一旦操作开始时已观察到接管，操作必须返回 ErrControlLeaseLost，风暴落定后 A
-// 的所有控制操作同样被拒。接管前基线提交的审批决策恰好送达一次；风暴期应答
-// 要么在接管前成功送达一次，要么被 fencing 拒绝，绝不产生第二条决策。
-func TestControlFencingTakeoverStorm(t *testing.T) {
-	gated := &gatedProvider{started: make(chan struct{}), release: make(chan struct{})}
-	p := newPersistedPlugin(t, gated)
-	sid := p.CurrentSessionID()
-
-	// 预置两笔待决审批(归属 sid,建模 run 命中 HITL 的 ApprovalManager.Wait
-	// 落账形态):req-storm-1 由接管前基线消费(「接管前已提交的审批恰好一次」),
-	// req-storm-2 供风暴期 A 反复应答(接管后必须全被 fencing 拒绝)。
-	mgr := p.manager.Approvals()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	decided1 := make(chan hitl.Decision, 1)
-	decided2 := make(chan hitl.Decision, 1)
-	mkReq := func(id string) *hitl.InterruptRequest {
-		return &hitl.InterruptRequest{
-			ID:        id,
-			ToolName:  "bash",
-			Command:   `{"cmd":"ls"}`,
-			CreatedAt: time.Now(),
-			ExpiresAt: time.Now().Add(30 * time.Second),
-		}
-	}
-	go func() { decided1 <- mgr.Wait(ctx, sid, "run-storm", mkReq("req-storm-1")) }()
-	go func() { decided2 <- mgr.Wait(ctx, sid, "run-storm", mkReq("req-storm-2")) }()
-	waitApproval := func(id string) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			if _, ok := p.manager.ApprovalOwner(id); ok {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("approval %s never registered with the manager", id)
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-	}
-	waitApproval("req-storm-1")
-	waitApproval("req-storm-2")
-
-	// A 持 lease(空闲获取)。
-	if p.AcquireControl(sid, "conn-A") {
-		t.Fatal("test setup: fresh acquire must not report takeover")
-	}
-
-	// —— 接管前基线:三类控制操作各成功一次,审批决策恰好送达一次 ——
-	runID, _, err := p.StartRun(sid, "conn-A", "storm", "req-storm-run", model.RunToolOptions{})
-	if err != nil {
-		t.Fatalf("pre-takeover StartRun: %v", err)
-	}
-	select {
-	case <-gated.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("background run did not start in time")
-	}
-	if err := p.ResolveApproval(sid, "conn-A", "req-storm-1", hitl.Decision{Type: hitl.DecisionApprove}); err != nil {
-		t.Fatalf("pre-takeover ResolveApproval: %v", err)
-	}
-	select {
-	case d := <-decided1:
-		if d.Type != hitl.DecisionApprove || d.InterruptID != "req-storm-1" {
-			t.Fatalf("delivered decision = %+v, want approve for req-storm-1", d)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("approval decision not delivered")
-	}
-	if err := p.CancelRun(sid, "conn-A", runID); err != nil {
-		t.Fatalf("pre-takeover CancelRun: %v", err)
-	}
-	close(gated.release) // 已取消,兜底放行(provider 的 ctx.Done 分支先命中)
-
-	// —— 接管风暴:B 反复接管+释放(制造「conn-B 持有 / 空闲」翻转,A 永非
-	// 持有者);A 并发反复三类控制操作。A 每个操作前快照接管标志:已观察到接管
-	// (B 的 tookOver=true 已返回 ⇒ 本会话 guard 内 A 的租约已被夺走)→ 操作必返回
-	// agentcontrol.ErrControlLeaseLost;未观察到的窗口内成功/业务错误(ErrApprovalResolved、
-	// ErrRunNotFound)/并发接管皆可,由落定后的终态断言收束。
-	var takenOver atomic.Bool
-	const iters = 100
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { // B:接管风暴
-		defer wg.Done()
-		for i := 0; i < iters; i++ {
-			if p.AcquireControl(sid, "conn-B") {
-				takenOver.Store(true)
-			}
-			p.ReleaseControl(sid, "conn-B")
-		}
-	}()
-	go func() { // A:控制操作轰炸
-		defer wg.Done()
-		assertFenced := func(op string, observedOver bool, err error) {
-			if !observedOver {
-				return // 接管未观察到的窗口:交由终态断言收束
-			}
-			if !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-				t.Errorf("%s after observed takeover err = %v, want agentcontrol.ErrControlLeaseLost (fencing)", op, err)
-			}
-		}
-		for i := 0; i < iters; i++ {
-			over := takenOver.Load()
-			_, _, errS := p.StartRun(sid, "conn-A", "storm", "req-storm-run", model.RunToolOptions{})
-			assertFenced("StartRun", over, errS)
-
-			over = takenOver.Load()
-			errR := p.ResolveApproval(sid, "conn-A", "req-storm-2", hitl.Decision{Type: hitl.DecisionApprove})
-			assertFenced("ResolveApproval", over, errR)
-
-			over = takenOver.Load()
-			errC := p.CancelRun(sid, "conn-A", runID)
-			assertFenced("CancelRun", over, errC)
-		}
-	}()
-	wg.Wait()
-
-	// —— 终态断言(风暴落定,B 的末次操作是释放 ⇒ lease 空闲,A 非持有者):
-	// fencing 的确定性收束,A 的全部控制操作一律明确错误 ——
-	if _, _, err := p.StartRun(sid, "conn-A", "storm", "req-storm-run", model.RunToolOptions{}); !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("post-storm StartRun err = %v, want agentcontrol.ErrControlLeaseLost", err)
-	}
-	if err := p.ResolveApproval(sid, "conn-A", "req-storm-2", hitl.Decision{Type: hitl.DecisionApprove}); !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("post-storm ResolveApproval err = %v, want agentcontrol.ErrControlLeaseLost", err)
-	}
-	if err := p.CancelRun(sid, "conn-A", runID); !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("post-storm CancelRun err = %v, want agentcontrol.ErrControlLeaseLost", err)
-	}
-
-	// 接管前已提交的审批恰好一次:req-storm-1 的决策已在基线送达;风暴期 A 对
-	// req-storm-2 的应答要么接管前成功(决策随 Resolve 内联进缓冲通道,至多
-	// 一条——Manager 单次投递),要么被 fencing 拒绝(零送达)。wg.Wait 后
-	// 非阻塞取数即终态,无需宽限等待。
-	select {
-	case d := <-decided2:
-		if d.Type != hitl.DecisionApprove {
-			t.Fatalf("storm-period delivered decision = %+v, want approve", d)
-		}
-	default: // 零送达:A 的风暴应答全部发生在接管后(fencing 拒绝)——同样合法
-	}
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 第四轮评审 DE2-I1/DE2-M1 修复验收:per-session fencing guard——①确定性
-// fencing(无竞态依赖,接管后旧持有者的三类控制操作必被拒);②跨会话独立
-// (某会话 StartRun 同步段的 journal fsync 挂起不再阻塞其他会话的控制面)。
-// ─────────────────────────────────────────────────────────────────────────────
-
-// TestControlFencingDeterministicTakeover 是 DE2-M1 的确定性 fencing 断言：纯
-// 顺序、零 goroutine，把风暴测试依赖调度的「接管先于操作」钉死——A 空闲获取
-// lease，未释放时 B 接管，随后 A 的 StartRun/ResolveApproval/CancelRun 全部
-// 返回 ErrControlLeaseLost。fencing 校验先于幂等表、审批归属与 manager 存在性
-// 判定，因此被拒的 StartRun 不得写入幂等表。
-func TestControlFencingDeterministicTakeover(t *testing.T) {
-	cfg := runtimeconfig.Default()
-	cfg.Session.Enabled = false
-	cfg.Memory.Enabled = false
-	hub, _ := testHub(cfg)
-	p := newAgentPluginP(hub, fixedProvider{content: "fence-det"})
-	sid := p.CurrentSessionID() // 纯内存形态为空串,是合法租约键(见 AcquireControl 注释)
-
-	// ① A 空闲获取:非接管。
-	if p.AcquireControl(sid, "conn-A") {
-		t.Fatal("fresh acquire must not report takeover")
-	}
-
-	// ② A 未释放时 B 接管:tookOver=true,持有权从 A 移到 B。
-	if !p.AcquireControl(sid, "conn-B") {
-		t.Fatal("acquire while conn-A holds the lease must report tookOver=true")
-	}
-	if p.HoldControl(sid, "conn-A") {
-		t.Fatal("previous holder must lose the lease after the deterministic takeover")
-	}
-	if !p.HoldControl(sid, "conn-B") {
-		t.Fatal("taker must hold the lease after the deterministic takeover")
-	}
-
-	// ③ A 的三类控制操作全部 agentcontrol.ErrControlLeaseLost:守卫拒绝先于一切提交判定。
-	if _, _, err := p.StartRun(sid, "conn-A", "fenced", "req-det", model.RunToolOptions{}); !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("fenced StartRun err = %v, want agentcontrol.ErrControlLeaseLost", err)
-	}
-	if err := p.ResolveApproval(sid, "conn-A", "req-det-approval", hitl.Decision{Type: hitl.DecisionApprove}); !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("fenced ResolveApproval err = %v, want agentcontrol.ErrControlLeaseLost", err)
-	}
-	if err := p.CancelRun(sid, "conn-A", "run-det"); !errors.Is(err, agentcontrol.ErrControlLeaseLost) {
-		t.Fatalf("fenced CancelRun err = %v, want agentcontrol.ErrControlLeaseLost", err)
-	}
-
-	// ④ 被拒的 StartRun 不得入幂等表(fencing 拒绝发生在幂等查表之前;断言经
-	// Service.TrackedRequest,原 reqMu/runRequests 内部字段随迁 agentcontrol)。
-	if _, tracked := p.control.TrackedRequest(p.RouteSession(sid).ID, "req-det"); tracked {
-		t.Fatal("fenced StartRun recorded an idempotency entry (拒绝路径不得入表)")
-	}
-}
 
 // gatedRunJournal 是 RunStateJournal 的闸门包装，挂在生产真实的 journal 写点上：
 // 首个 AppendState（StartRun 同步段的 queued durable-first 记录）挂起在 release
@@ -1276,10 +921,6 @@ func TestCrossSessionStartRunNotBlockedByFsync(t *testing.T) {
 	}
 	p.BindConnectionSessionReference("conn-A", sidA)
 
-	if p.AcquireControl(sidA, "conn-A") {
-		t.Fatal("test setup: fresh acquire must not report takeover")
-	}
-
 	// A 的 StartRun 提交后停在同步段写点(guard 持有中)。
 	startedA := make(chan struct{}, 1)
 	var startErrA error
@@ -1299,28 +940,21 @@ func TestCrossSessionStartRunNotBlockedByFsync(t *testing.T) {
 
 	// ① 跨会话独立:A 挂起期间,B 的控制面照常(先建会话 B 再获取/提交)。
 	sidB := newPersistedSession(t, p, fixedProvider{content: "fast-B"})
-	if p.AcquireControl(sidB, "conn-B") {
-		t.Fatal("acquire on idle session B must not report takeover (A 的慢 fsync 不得牵连 B)")
-	}
+
 	runB, _, err := p.StartRun(sidB, "conn-B", "fast-B", "req-fsync-B", model.RunToolOptions{})
 	if err != nil {
 		t.Fatalf("StartRun(B) while A's fsync is stuck: %v (跨会话控制操作被串行化,DE2-I1 回归)", err)
 	}
 
-	// ② fencing 线性化(确定性):A 持 guard 提交期间,B 对会话 A 的接管无法
-	// 插入。接管 goroutine 在放行前不得完成——若完成即 fencing 破洞(校验与
-	// 提交不在同一临界区)。
-	takeover := make(chan bool, 1)
-	go func() { takeover <- p.AcquireControl(sidA, "conn-B") }()
+	// A second short commit on session A must wait for the first commit.
+	commit := make(chan error, 1)
+	go func() { commit <- p.control.WithSessionGuard(sidA, func() error { return nil }) }()
 	select {
-	case <-takeover:
-		t.Fatal("takeover of session A completed while conn-A's fenced commit is still in flight (guard 未覆盖提交段)")
+	case <-commit:
+		t.Fatal("same-session commit interleaved with run admission")
 	case <-time.After(100 * time.Millisecond):
-		// 仍在等待 A 的 guard:线性化语义成立(接管被挡在提交临界区外)。
 	}
 
-	// ③ 放行 A 的 fsync:A 的提交完成,接管随后发生;DE2-I2:接管只影响后续
-	// 控制操作,不撤销已成功提交的后台 Run。
 	close(gated.release)
 	select {
 	case <-startedA:
@@ -1331,15 +965,12 @@ func TestCrossSessionStartRunNotBlockedByFsync(t *testing.T) {
 		t.Fatal("StartRun(A) did not return after the fsync gate was released")
 	}
 	select {
-	case took := <-takeover:
-		if !took {
-			t.Fatal("takeover after conn-A's commit completed must report tookOver=true")
+	case err := <-commit:
+		if err != nil {
+			t.Fatal(err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("takeover of session A did not complete after the fenced commit finished")
-	}
-	if p.HoldControl(sidA, "conn-A") {
-		t.Fatal("conn-A must lose session A's lease after the takeover")
+		t.Fatal("same-session commit did not complete")
 	}
 
 	// 收束:A 的 run 不受接管影响继续完成;B 的 run 正常完成(两会话事件面/

@@ -70,13 +70,11 @@ type FrontendHandler struct {
 	// titleGenerator is optional: only backends that can create a title advertise title/generate.
 	titleGenerator model.SessionTitleGeneratorSource
 
-	// connectionID 是本连接的稳定句柄(工厂内 crypto/rand 生成):x-goworker
-	// control lease 的持有者寻址面,连接退出时经 Close 归还(订阅泵清理与能力
-	// 解绑同钩子)。仅在本连接内自洽,跨连接无意义。
+	// connectionID identifies this connection for bindings and cleanup.
 	connectionID string
 	// providerWriteAllowed governs global config writes for this connection,
 	// including provider management and the default approval mode. It never follows
-	// from session lease ownership/revision.
+	// from session access or revision.
 	providerWriteAllowed bool
 	// runs 是 x-goworker 扩展协议的消费面(model.RunControlSource,工厂内
 	// 对 sessions type-assert 获得)。nil = 后端无 run control 能力(纯
@@ -100,14 +98,10 @@ type FrontendHandler struct {
 
 	// subs 保存本连接每个会话的当前订阅。替换、detach 和 Close 都在 h.mu 下
 	// 更新表；泵退出按句柄身份清理，避免旧泵删除新订阅。
-	// 锁序：attach/detach/Close 可在持有 h.mu 时获取 source 的会话 guard，方向
-	// 仅为 h.mu → session guard。source 不回调 handler、不获取 h.mu，避免锁环。
+	// attach/detach commit under h.mu and may acquire the source lifecycle lock.
 	subs map[string]*xgwSubscription
 
-	// closed 是连接生命周期屏障:Close 在 h.mu 内置位,此后 attach 的提交
-	// 段一律拒绝——Close 返回之后不会再发生新的订阅提交或 control lease 获取
-	// (不复活订阅与 lease;Close/Attach 竞态:attach 的提交段与
-	// Close 的「closed 置位 + 清表」同以 h.mu 串行,二者必有一个全序)。
+	// closed prevents subscriptions from being committed after connection cleanup.
 	closed           bool
 	closedForBinding atomic.Bool
 
@@ -155,6 +149,7 @@ func (a *frontendSessionLifecycle) LoadSession(ctx context.Context, id aisession
 	return a.handler.loadCanonicalSession(ctx, id, req, reporter)
 }
 
+// NewFrontendHandlerFactory constructs a handler per connection. Sessions and commands may be
 // nil (session capabilities degrade honestly; command completion is omitted); evaluate and the
 // shared SessionGate are required. Each handler gets a connection ID and optional RunControlSource
 // capability; nil session sources skip the assertion. Provider writes are denied unless an
@@ -186,8 +181,6 @@ func NewFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Comma
 			if importer, ok := sessions.(legacyRulesImportSource); ok {
 				handler.legacyRuleImporter = importer
 			}
-			// RunControlSource deliberately excludes host-only synchronous methods, so ACP
-			// run/start and run/cancel cannot bypass the connection-lease fencing path.
 			if security, ok := sessions.(model.SessionSecuritySource); ok {
 				handler.security = security
 			}

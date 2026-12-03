@@ -232,10 +232,7 @@ func (s *Service) accept(conn io.ReadWriteCloser) {
 
 	server.Start()
 	<-server.Done()
-	// 连接退出钩子(P5-7):server 读循环已结束,断开即释放本连接在 daemon 侧的
-	// 状态(control lease 归还;addPeer 失败的提前 return 不经过此路径——该
-	// handler 从未服务,Close 钩子的幂等语义也不受影响)。仅对实现钩子的
-	// handler 调用(测试桩/简化壳零感知)。
+	// Release the connection’s subscriptions, session references, and capabilities.
 	if closer, ok := handler.(connectionCloser); ok {
 		closer.Close()
 	}

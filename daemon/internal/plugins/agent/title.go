@@ -88,7 +88,7 @@ func (p *AgentPlugin) GenerateSessionTitle(sessionID, clientID string) (string, 
 	}
 	var firstUser, assistant string
 	p.lifecycleMu.Lock()
-	err := p.control.WithControl(sessionID, clientID, func() error {
+	err := p.control.WithSessionGuard(sessionID, func() error {
 		store, release, err := p.titleStoreFor(sessionID)
 		if err != nil {
 			return err
@@ -245,7 +245,7 @@ func (p *AgentPlugin) SetSessionTitle(sessionID, clientID, title string) error {
 		return fmt.Errorf("agent: session %q is read-only: %w", sessionID, reason)
 	}
 	var state session.TitleState
-	if err := p.control.WithControl(sessionID, clientID, func() error {
+	if err := p.control.WithSessionGuard(sessionID, func() error {
 		var err error
 		state, err = st.AppendTitle(title)
 		return err

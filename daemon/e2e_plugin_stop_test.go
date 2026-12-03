@@ -83,7 +83,7 @@ func TestE2E_PluginStopConvergesInFlightRunAndReleasesHandles(t *testing.T) {
 
 	// 在飞后台 Run：持 lease 提交（fencing），等 run 真实开工（RunStatus 的
 	// active 分支报 running）。
-	p.AcquireControl(sid, "conn-e2e")
+
 	runID, _, err := p.StartRun(sid, "conn-e2e", "hello", "req-e2e-stop", model.RunToolOptions{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)

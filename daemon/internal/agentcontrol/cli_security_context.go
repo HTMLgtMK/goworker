@@ -5,7 +5,7 @@ import "context"
 type cliSecurityClientIDKey struct{}
 type securityClientIDKey struct{}
 
-// WithSecurityClientID carries the real connection identity for lease-fenced commands.
+// WithSecurityClientID carries the real connection identity for session security commands.
 func WithSecurityClientID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, securityClientIDKey{}, id)
 }

@@ -31,19 +31,11 @@ func (p *AgentPlugin) handleSecurity(ctx *model.Context) error {
 	}
 	a := ctx.Args
 	switch a[0] {
-	case "take-control":
+	case "take-control", "release":
 		if len(a) != 1 {
 			return fmt.Errorf("%s", securityUsage)
 		}
-		taken := p.AcquireControl(id, clientID)
-		ctx.Writer(fmt.Sprintf("session %s: control acquired (takeover=%t)\n", id, taken))
-		return nil
-	case "release":
-		if len(a) != 1 {
-			return fmt.Errorf("%s", securityUsage)
-		}
-		p.ReleaseControl(id, clientID)
-		ctx.Writer(fmt.Sprintf("session %s: control released if held\n", id))
+		ctx.Writer("session control is available without acquiring a lease\n")
 		return nil
 	case "status", "rules":
 		if len(a) != 1 {

@@ -40,7 +40,7 @@ ZCode dispatcher 共享同一套协议语义（`ai-dispatch/protocol`），区�
 **会话三态（session/list 条目的 `state` 字段，Plan A3）**：
 
 - `active` = 后端仍视为 live：有连接绑定、有在飞 run/待完成的延迟收口，或是
-  当前 session。`x-goworker/session/attach` 的 control lease 本身不构成清单活跃引用。
+  当前 session。成功的事件 attach 也持有独立生命周期引用。
   字段 omitempty 兼容旧客户端（不识别的实现按无字段组收下）。
 - `idle` = 无引用无在飞（收口前后过渡态）。
 - `archived` = 显式归档终态（见 x-goworker/session/archive），只读保留。
@@ -92,25 +92,25 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 | 方法 | 方向 | 入参 | 响应 | 权限边界 |
 |---|---|---|---|---|
 | `x-goworker/capabilities` | 请求 | `{}` | `{methods: [...], notifications: [...]}` | 不需要（只读发现面） |
-| `x-goworker/run/start` | 请求 | `{sessionId, input, requestId}` | `{runId, state}` | control lease |
+| `x-goworker/run/start` | 请求 | `{sessionId, input, requestId}` | `{runId, state}` | 可路由 session；无需 attach |
 | `x-goworker/run/get` | 请求 | `{sessionId, runId}` | `{state, result?, latestSeq, replayIntegrity}` | 不需要（只读观察面） |
-| `x-goworker/run/cancel` | 请求 | `{sessionId, runId}` | `{accepted}` | control lease |
-| `x-goworker/session/attach` | 请求 | `{sessionId, afterSeq, mode?}` | `{currentRun, latestSeq, replayIntegrity, tookOver?}` | `mode:"control"` 获取/接管；observe 不动 lease |
-| `x-goworker/session/detach` | 请求 | `{sessionId, mode?}` | `{detached}` | `mode:"control"` 归还（仅持有者本人有效） |
-| `x-goworker/session/archive` | 请求 | `{sessionId}` | `{archived}` | control lease（声明的 `sessionId` 的 lease） |
+| `x-goworker/run/cancel` | 请求 | `{sessionId, runId}` | `{accepted}` | 可路由 session；无需 attach |
+| `x-goworker/session/attach` | 请求 | `{sessionId, afterSeq, mode?}` | `{currentRun, latestSeq, replayIntegrity, tookOver?}` | 建立事件订阅和独立生命周期引用；mode 不影响操作权限 |
+| `x-goworker/session/detach` | 请求 | `{sessionId, mode?}` | `{detached}` | 移除本连接的订阅及其独立引用；mode 不影响操作权限 |
+| `x-goworker/session/archive` | 请求 | `{sessionId}` | `{archived}` | 可路由 session，无需 attach |
 | `x-goworker/session/title/get` | 请求 | `{sessionId}` | `{title, titleVersion}` | 不需要（只读，支持清单 50 条之外的会话） |
-| `x-goworker/session/title/set` | 请求 | `{sessionId, title}` | `{updated}` | control lease（声明的 `sessionId` 的 lease）；标题去除首尾空白，1–80 个 Unicode 字符 |
-| `x-goworker/session/title/generate` | 请求 | `{sessionId}` | `{title, source}` | control lease（声明的 `sessionId` 的 lease）；按需用会话首个 user/assistant 轮生成并追加标题，标题为纯 last-wins，手动与自动生成不设优先级 |
-| `x-goworker/approval/respond` | 请求 | `{sessionId, requestId, decision}` | `{accepted}` | control lease（声明的 `sessionId` 的 lease） |
+| `x-goworker/session/title/set` | 请求 | `{sessionId, title}` | `{updated}` | 可路由 session，无需 attach；标题去除首尾空白，1–80 个 Unicode 字符 |
+| `x-goworker/session/title/generate` | 请求 | `{sessionId}` | `{title, source}` | 可路由 session，无需 attach；按需用会话首个 user/assistant 轮生成并追加标题，标题为纯 last-wins，手动与自动生成不设优先级 |
+| `x-goworker/approval/respond` | 请求 | `{sessionId, requestId, decision}` | `{accepted}` | 可路由 session，无需 attach |
 | `x-goworker/session/modes` | 请求 | `{}` | `{currentModeId, availableModes}` | 不需要（只读展示面） |
 | `x-goworker/session/defaults/get` | 请求 | `{}` | `{approvalMode}` | 不需要（全局只读；无需 session 或 control lease） |
 | `x-goworker/session/defaults/set` | 请求 | `{approvalMode}` | `{approvalMode}` | connection-level 全局配置写授权（与 provider 写入相同）；无需 session 或 lease |
-| `x-goworker/session/security/get` | 请求 | `{version, sessionId}` | `{version, sessionId, approvalMode, revision, persistenceAvailable, rules}` | session control lease；只读查询当前 session 安全状态 |
-| `x-goworker/session/security/set` | 请求 | `{version, sessionId, expectedRevision, approvalMode}` | `{version, sessionId, approvalMode, revision}` | session control lease；revision CAS；模式更新对下一轮生效 |
-| `x-goworker/session/security/rules/list` | 请求 | `{version, sessionId}` | `{version, sessionId, revision, rules}` | session control lease；只读查询当前 session 规则 |
-| `x-goworker/session/security/rules/revoke` | 请求 | `{version, sessionId, ruleId, expectedRevision}` | `{version, sessionId, ruleId, revision}` | session control lease；revision CAS |
-| `x-goworker/session/security/legacy/preview` | 请求 | `{version, sessionId}` | `{version, sessionId, candidates}` | session control lease；只读预览，不授予权限 |
-| `x-goworker/session/security/legacy/import` | 请求 | `{version, sessionId, expectedRevision, ruleIds}` | `{version, sessionId, revision, imported}` | session control lease；只导入所选规则到该 session，revision CAS |
+| `x-goworker/session/security/get` | 请求 | `{version, sessionId}` | `{version, sessionId, approvalMode, revision, persistenceAvailable, rules}` | 可路由 session；只读查询当前 session 安全状态 |
+| `x-goworker/session/security/set` | 请求 | `{version, sessionId, expectedRevision, approvalMode}` | `{version, sessionId, approvalMode, revision}` | 可路由 session；revision CAS；模式更新对下一轮生效 |
+| `x-goworker/session/security/rules/list` | 请求 | `{version, sessionId}` | `{version, sessionId, revision, rules}` | 可路由 session；只读查询当前 session 规则 |
+| `x-goworker/session/security/rules/revoke` | 请求 | `{version, sessionId, ruleId, expectedRevision}` | `{version, sessionId, ruleId, revision}` | 可路由 session；revision CAS |
+| `x-goworker/session/security/legacy/preview` | 请求 | `{version, sessionId}` | `{version, sessionId, candidates}` | 可路由 session；只读预览，不授予权限 |
+| `x-goworker/session/security/legacy/import` | 请求 | `{version, sessionId, expectedRevision, ruleIds}` | `{version, sessionId, revision, imported}` | 可路由 session；只导入所选规则到该 session，revision CAS |
 | `x-goworker/commands/list` | 请求 | `{}` | `{commands: [{name, description, source}]}` | 不需要（全局只读清单；无需 session） |
 | `x-goworker/providers` | 请求 | `{}` | `{revision, current, providers}` | 不需要（只读） |
 | `x-goworker/provider/detail` | 请求 | `{name}` | `{revision, current, provider}` | 不需要（只读） |
@@ -121,8 +121,8 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 | `x-goworker/session/events` | **服务端通知** | `SessionEvent`（原样 JSON，蛇形键；逐事件投递；标题更新为 `seq:0` 的 live-only 通知，不进入回放） | — | attach 建立订阅后下行；observe/control 均可收 |
 | `x-goworker/session/security/updated` | **服务端通知** | `{version, sessionId, revision}` | — | client 在 initialize 声明匹配版本的通知能力，且已 attach 订阅该 session 时下行 |
 
-- `x-goworker/session/security/updated` 是 security 状态的**失效提示**，不是状态快照或授权凭证。payload 为 `{"version":1,"sessionId":"session-A","revision":9}`；收到后按 `sessionId` 标记状态过期；只有持有该 session control lease 的连接才能重新读取安全状态，不要把通知当作当前状态。通知只在服务端后端声明支持、客户端在 initialize 明确协商支持且该连接已通过 `x-goworker/session/attach` 订阅对应 session 时发送；attach 的 observe/control 模式均可订阅。当前可依赖的通知触发操作仅包括成功的 revision-fenced approval-mode 更新和持久化 scoped-rule 撤销。命令 Allow always 和其他 security mutation 的通知目前不保证发布；客户端在自己完成授权或导入后应主动刷新，不得只依赖通知。
-- session-security API 版本独立于通用 `x-goworker` 发现协议版本，当前为 `version: 1`。服务端仅在该连接具备安全状态后端时，在 initialize 的 `agentCapabilities` 中声明 `x-goworker.session-security: {"version":1}`，并把可用请求方法加入 `x-goworker/capabilities.methods`。客户端必须同时检查 initialize capability 和动态方法清单；后端缺少 legacy preview/import 等可选能力时，对应方法不会注册或列出。所有这些请求的 `sessionId` 都是 canonical session ID，服务端以请求中的 ID 路由，并要求调用连接持有该 session 的 control lease；revision 只用于并发冲突检测，不能代替 lease。归档 session 只读，变更会被拒绝。写请求携带 `expectedRevision`，成功响应返回新 revision；revision 冲突时客户端应重新读取状态再决定是否重试。当前 ACP `session/security/set` 支持 `manual` 和 `auto`；`accept_edits` 虽是协议枚举值，目前服务端拒绝设置。
+- `x-goworker/session/security/updated` 是 security 状态的**失效提示**，不是状态快照或授权凭证。payload 为 `{"version":1,"sessionId":"session-A","revision":9}`；收到后按 `sessionId` 标记状态过期；可路由该 session 的连接可重新读取安全状态，不要把通知当作当前状态。通知只在服务端后端声明支持、客户端在 initialize 明确协商支持且该连接已通过 `x-goworker/session/attach` 订阅对应 session 时发送；attach 的 observe/control 模式均可订阅。当前可依赖的通知触发操作仅包括成功的 revision-fenced approval-mode 更新和持久化 scoped-rule 撤销。命令 Allow always 和其他 security mutation 的通知目前不保证发布；客户端在自己完成授权或导入后应主动刷新，不得只依赖通知。
+- session-security API 版本独立于通用 `x-goworker` 发现协议版本，当前为 `version: 1`。服务端仅在该连接具备安全状态后端时，在 initialize 的 `agentCapabilities` 中声明 `x-goworker.session-security: {"version":1}`，并把可用请求方法加入 `x-goworker/capabilities.methods`。客户端必须同时检查 initialize capability 和动态方法清单；后端缺少 legacy preview/import 等可选能力时，对应方法不会注册或列出。所有这些请求的 `sessionId` 都是 canonical session ID，服务端以请求中的 ID 路由，无需先 attach；revision 用于并发冲突检测，不是授权凭证。归档 session 只读，变更会被拒绝。写请求携带 `expectedRevision`，成功响应返回新 revision；revision 冲突时客户端应重新读取状态再决定是否重试。当前 ACP `session/security/set` 支持 `manual` 和 `auto`；`accept_edits` 虽是协议枚举值，目前服务端拒绝设置。
 - 旧客户端忽略未知 initialize capability 即可继续使用标准 ACP；不支持或未声明 security API 的客户端不得调用这些扩展方法。服务端缺少安全后端时不会广告 capability 或方法，调用未注册方法得到 method-not-found。通知是另一项独立的客户端 opt-in：旧客户端未在 initialize 声明通知能力时不会收到通知，且 `x-goworker/capabilities.notifications` 不会列出它。客户端不要仅凭本地协议目录推断当前连接支持；必须查动态能力清单。
 
 调用顺序示例（省略 initialize 报文；只有动态方法清单包含目标方法时才调用）：
@@ -185,9 +185,9 @@ Auto 审查命令时发送完整命令，审查其他工具时发送工具名、
 - `persistenceAvailable` 是服务端返回的持久化能力字段，不是客户端自行推断的状态。为 `false` 时审批模式及 revision 只保存在该内存 session 中，重启后不会恢复；切换模式仍可用，但持久化规则的添加、导入和撤销不可用。
 - `legacy/preview` 的 candidate 包含 `id`、`source`（`sandbox.allow_rules` 或 `sandbox.tool_allow_rules`）、`importable`，还可能有 `commandPrefix`、`toolId`、`scope`、`risk`、`effects`、`reason`。展示原因及完整范围；`importable:false` 不可选择。导入时服务端重新验证；旧命令前缀仅在可安全表达时收窄为精确 token 序列，旧工具 key 当前不可导入。预览不授予权限。
 - `legacy/import` 的 `ruleIds` 接受 1–256 个不重复 ID，使用最近一次读取到的 `expectedRevision`。响应中 `imported` 的每项含 `sourceRuleId`、新 session `ruleId`，重复导入时可能带 `deduplicated:true`。多条导入不是全有或全无：校验后的逐条持久化过程中仍可能部分成功；发生错误后重新 `get` / `rules/list` 和 preview，再决定是否重试。跨 session 的规则不会自动复制。
-- revision 和 control lease 不是同一回事。查询也需持有目标 session 的 lease；切换当前 UI session、连接重建或被接管后，重新 attach 并获取目标 session 的 control，再查询状态。归档或无运行时/持久存储的会话可能拒绝安全状态操作；不要承诺归档后仍能通过此 API 读取规则。
+- 查询和修改无需 attach；revision 用于并发冲突检测。归档或无运行时/持久存储的会话可能拒绝安全状态操作；不要承诺归档后仍能通过此 API 读取规则。
 
-规则预览、导入和撤销示例（ID 仅作示意；前提是方法均在本连接的动态清单中，且已取得 session-A 的 control lease）：
+规则预览、导入和撤销示例（ID 仅作示意；前提是方法均在本连接的动态清单中，且 session-A 可路由）：
 
 ```json
 → {"jsonrpc":"2.0","id":6,"method":"x-goworker/session/security/legacy/preview","params":{"version":1,"sessionId":"session-A"}}
@@ -206,7 +206,7 @@ Auto 审查命令时发送完整命令，审查其他工具时发送工具名、
 - 客户端先检查 initialize 的 `agentCapabilities.x-goworker.version`，再读
   `x-goworker/capabilities.methods`；只有方法清单包含 `x-goworker/commands/list` 时才调用。
   方法未列出时，不要探测调用。
-- **`/auto` 和 `/manual`** 切换当前 session 的审批模式，沿用 security revision 和 control lease，成功后对下一轮 Run 生效。ACP 需先对该 session attach 为 control；不会通过命令隐式获取或抢占控制权。ACP 草稿没有 session，不能通过 `session/prompt` 执行命令；客户端可在创建 session 后设置模式。CLI 草稿执行命令只设置草稿字段，不创建 session；首条真实 prompt 创建 session 时应用该选择，失败则保留草稿并且不提交 prompt。`/new` 重置草稿选择。CLI 操作已存在的 session 时可获取空闲控制权，但不会抢占其他连接；需要接管时显式使用 `/security take-control`。
+- **`/auto` 和 `/manual`** 切换当前 session 的审批模式，沿用 security revision，成功后对下一轮 Run 生效。ACP 不需要先 attach。ACP 草稿没有 session，不能通过 `session/prompt` 执行命令；客户端可在创建 session 后设置模式。CLI 草稿执行命令只设置草稿字段，不创建 session；首条真实 prompt 创建 session 时应用该选择，失败则保留草稿并且不提交 prompt。`/new` 重置草稿选择。`/security take-control` 和 `/security release` 仅为兼容保留，均不改变任何权限或订阅。
 - **`x-goworker/session/defaults/get`** 返回查询时新 session 的全局默认审批模式，无需创建 session 或持有 lease。客户端先通过 `x-goworker/capabilities.methods` 检查方法是否存在；无该方法时不应假设服务端默认值。配置省略时服务端明确返回 `manual`。该结果不是已有 session 的模式，也不会覆盖草稿的显式选择；配置可能在创建前变化，需要最新值时重新查询。当前没有全局默认值变更通知。
 
 ```json
@@ -238,51 +238,21 @@ Auto 审查命令时发送完整命令，审查其他工具时发送工具名、
     run/start 一律拒绝（写提交面同源执法，-32000，文案含 `archived`/
     `read-only`），无论该连接此前是否 load 过它；run/cancel、run/get、attach
     等只读/终态管理面照常可用（只读保留 ≠ 下线不可触达）。
-  - fencing 双保险：调用方必须持有该会话的 control lease（run/cancel 同款——
-    lease 校验与落盘同一受保护临界区，接管后旧持有者一律拒绝）；且归档是管理
-    操作，受全局管理门禁（满即 -32000 "session busy"）。
+  - 归档与同会话短提交串行化；归档也是管理操作，受全局管理门禁（满即 -32000 "session busy"）。
   - run 在飞 → -32000 busy（文案含 `busy`）：在飞 run 即事实活跃，等 run 终态
     后重试；终态与在飞 run 并存会让只读执法与事件流失真。
   - 绑定中的会话**允许**归档：绑定保留、prompt 转只读拒绝、引用归零后由
     daemon 正常收口（数据保留）。
-- **错误约定**：沿用 -32000 + 明确文案（不新增标准错误码）。无 control
-  lease → 文案含 `control lease`（lease 校验与操作提交在 daemon 侧同一
-  受保护临界区内原子完成——接管后旧持有者的 run/start|cancel、
-  approval/respond 一律拒绝，不存在「校验通过后被接管仍落地」的窗口）；
-  游标超前 → 文案含 `cursor expired`；未知 run → 文案含 `not found`。
+- **错误约定**：沿用 -32000 + 明确文案（不新增标准错误码）。游标超前 → 文案含 `cursor expired`；未知 run → 文案含 `not found`。
 
-### Observe / Control（多客户端控制权限）
+### 事件订阅与多客户端操作
 
-control lease **按会话记账**（拍板②原文「每会话至多一个 control 持有者」）：
-同一会话可有多个观察者、至多一个 control 持有者；两连接各控各会话互不影响，
-接管只发生在同一会话上：
+session control lease 已移除。合法连接可以直接操作可路由的 session，不必先 attach；多个连接可同时操作同一 session。`attach` 只建立事件回放与实时订阅，并持有独立的 session 生命周期引用。
 
-- `attach` 不带 `mode` 或 `mode:"observe"` = **只读观察**：收事件流，不碰
-  lease；run/start|cancel 与 approval/respond 一律 -32000。
-- `attach` `mode:"control"` = **获取该会话的 control lease**：该会话空闲时
-  获取（响应不含 `tookOver`）；他人持有该会话时**显式接管**（响应
-  `tookOver:true`，daemon 侧记 slog 审计日志）。attach 的准备阶段
-  （会话/游标校验与订阅建立）失败时 lease 与既有订阅原样保持——接管只在
-  订阅建立成功后提交。
-- run/start|cancel 与 approval/respond 守卫**被操作会话**：请求 `sessionId`
-  的 lease 持有者才被授权（持有其他会话的 lease 不构成授权）。approval/respond
-  的 `sessionId` 声明审批归属会话，daemon 再按服务端记录的审批归属（审批注册
-  时落账的会话）校验两者一致——**服务端记录为准，不信客户端声明**：声明别的
-  会话（即便持有其 lease）应答本会话审批 → -32000 越权拒绝，审批不被消费。
-- **接管只影响后续控制操作，不撤销已成功启动的后台 AgentRun**（DE2-I2）：control
-  lease 授权的是**控制操作的提交时刻**，不是 Run 的持续所有权——旧控制者已成功
-  启动的 run 继续执行至终态，不随接管自动取消；新控制者作为当前 lease 持有者经
-  run/get 观察、attach 订阅其事件流、run/cancel 接管管理（是否取消由新控制者
-  **显式决定**，前端不得假设接管即停旧 Run）。测试佐证：
-  `TestControlFencingTakeoverStorm` 与 `TestCrossSessionStartRunNotBlockedByFsync`
-  （daemon/internal/plugins/agent/runcontrol_test.go——前者钉死接管后旧持有者的
-  StartRun/ResolveApproval/CancelRun 一律拒绝；后者断言已提交的后台 Run 在接管后
-  继续收敛 completed、不被撤销）。
-- V1 的本机信任授权（单用户 daemon，无账号体系）仅描述 Session control lease 的
-  宿主策略；Provider 写权限另由上文的连接级 authorizer 决定。Session lease 不做过期
-  与授权协商；**断开连接即释放该连接全部会话的 lease**（审批不悬死在已死
-  连接上）；`detach` `mode:"control"` 按会话主动归还。权限检查全部在 daemon
-  侧完成，不依赖客户端 UI 自律。
+- `mode:"control"`、`mode:"observe"` 和省略 mode 仅为 wire 兼容，行为相同。**observe 不代表只读，也不限制 run、审批或安全状态操作。** `tookOver` 不再为 true，通常省略。
+- detach 或连接关闭只释放该连接的订阅引用，不影响其他连接，也不释放本连接通过 `session/new` / `session/load` 持有的独立引用。已接受的后台 Run 不因断连取消。
+- 审批以服务端记录的归属为准，跨 session、重复和迟到的应答被拒绝；首个有效决策生效。安全状态更新仍受 revision CAS 约束；同 session 只允许一个活动 Run，幂等键按 `(sessionId, requestId)` 生效。
+- 这是单用户 daemon 的信任模型，不提供基于身份的 session 只读或多用户授权。Provider 和全局配置写入仍由独立的连接级 authorizer 控制。
 
 ### attach：原子 Replay+Live 与 latestSeq 语义
 
@@ -309,7 +279,7 @@ control lease **按会话记账**（拍板②原文「每会话至多一个 cont
   才能按逐事件 `seq` 推进本地 cursor。
 - 游标超前保留窗口 → -32000（文案含 `cursor expired`），订阅不建立；客户端
   修正游标（或按 0 全量重放）后重新 attach。attach 失败（会话/游标校验）时
-  该连接的既有订阅与 control lease **原样保持**——换代只在订阅建立成功后
+  该连接的既有订阅与生命周期引用 **原样保持**——换代只在订阅建立成功后
   提交。
 - **run/start|status|cancel 与 attach 按 sessionId 寻址**（C3 修正，不再限当
   前会话）——**多 Session 路由**：x-goworker 方法寻址**任意已注册会话**
@@ -371,7 +341,7 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
 
 ```json
 → {"jsonrpc":"2.0","id":2,"method":"x-goworker/session/attach","params":{"sessionId":"session-A","afterSeq":120,"mode":"control"}}
-← {"jsonrpc":"2.0","id":2,"result":{"currentRun":{"runId":"run-001","state":"waiting_input"},"latestSeq":145,"replayIntegrity":"unknown","tookOver":true}}
+← {"jsonrpc":"2.0","id":2,"result":{"currentRun":{"runId":"run-001","state":"waiting_input"},"latestSeq":145,"replayIntegrity":"unknown"}}
 → {"jsonrpc":"2.0","id":3,"method":"x-goworker/approval/respond","params":{"sessionId":"session-A","requestId":"req-7","decision":{"interrupt_id":"req-7","type":"approve"}}}
 ← {"jsonrpc":"2.0","id":3,"result":{"accepted":true}}
 ```
@@ -382,12 +352,11 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
   全局 Provider 注册表与 `current {provider, model}`；模型属性
   （`name`（可选展示名；客户端可在缺省时显示模型 ID）/`contextWindow`/`thinking`/`maxTokens`）
   挂在每个 model 条目下，models 的 JSON key 是模型 ID（身份）。
-  **写权限独立于 session control lease**：每条 ACP 连接由服务端注入的
+  **写权限由独立的连接级授权决定**：每条 ACP 连接由服务端注入的
   `ProviderWriteAuthorizer(connectionID)` 单独授权；未授权连接的
   `provider/current/set`、`provider/upsert`、`provider/remove` 不注册，也不会出现在
   该连接的 `x-goworker/capabilities` 方法清单中。调用未注册方法得到 method-not-found。
-  revision 只做并发冲突检测，绝不是授权凭证；即使持有某个 Session 的 control
-  lease 或拿到最新 revision，也不会因此获得 Provider 写权。读取方法仍可单独发现与调用。
+  revision 只做并发冲突检测，绝不是授权凭证；即使能操作某个 session 或拿到最新 revision，也不会因此获得 Provider 写权。读取方法仍可单独发现与调用。
   默认信任路径是 daemon 自己创建的 Unix socket（socket mode 0600；新建父目录 0700，
   按单用户本机信任模型视为本地可信）；经 `WithACPConnection` 注入的 pipe/其他来源
   缺少可验证的 peer identity，默认拒绝 Provider 写操作。仓库内 Android `mobile.Host`
@@ -420,8 +389,7 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
    返回**本连接实际可用**的方法与通知清单——清单来自连接级注册表，与真实
    注册同源：后端接口缺失或授权缺失的方法不注册、不列出（如无 RunControlSource 时无
    run/* 方法，无 ProviderControl 时无 provider 方法；Provider 写授权缺失时只省略
-   provider 写方法）。客户端按发现结果启用功能，发现清单不构成授权——Session 控制
-   lease 与 Provider 写授权仍分别在服务端执行。
+   provider 写方法）。客户端按发现结果启用功能，发现清单不构成授权；Provider 写授权仍在服务端执行。
 3. **降级路径**：initialize 未声明 x-goworker 时，旧客户端可保留试探性 attach
    （吃 `-32601` 即回退纯标准面：prompt 阻塞语义 + session/update 流）；新实现以
    握手通告为准，不做方法级试探。对于无 `x-goworker/commands/list` 的旧 daemon / 较早
@@ -449,7 +417,7 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
    }}
 ```
 
-`x-goworker.session-security` 只会在当前连接的安全状态后端可用时出现。initialize 响应后仍须调用 `x-goworker/capabilities` 并检查实际注册的方法；此 capability 不授予 session 控制权，写操作仍需该 session 的 control lease。
+`x-goworker.session-security` 只会在当前连接的安全状态后端可用时出现。initialize 响应后仍须调用 `x-goworker/capabilities` 并检查实际注册的方法；此 capability 只表示后端支持，不是授权凭证。
 
 **clientCapabilities（client 声明）**
 
@@ -467,8 +435,7 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
   `{"version":1}`；缺失或版本不匹配时，服务端不会发送该通知，也不会在
   `x-goworker/capabilities.notifications` 中广告。声明此能力不自动订阅任何会话：
   客户端仍须对目标 `sessionId` 成功调用 `x-goworker/session/attach`，detach 或
-  连接关闭后不再收到该 session 的通知。通知只携带 revision 失效提示；持有该
-  session control lease 的连接收到后应重新查询状态，observe 连接不能直接查询。
+  连接关闭后不再收到该 session 的通知。通知只携带 revision 失效提示；收到后可重新查询该 session 的状态，observe 和 control 连接均可查询。
   旧客户端无需改动，行为保持兼容。
 - 声明 `x-device` 等同于承诺完整实现 `x-device/tools` 和当前版本的 `x-device/call`
   （含 `sessionId` / `runId` 必填字段及不确定结果不重试语义）。只支持旧
@@ -526,7 +493,7 @@ Android UI 尚未接入反馈输入。
 
 例如 `toolCall` 可以是 `{"toolCallId":"req-1","title":"bash","name":"bash","rawInput":{"command":"ls"},"_meta":{"goworker":{"riskReason":"review","riskLevel":"high"}}}`。客户端应使用结构化字段展示参数和风险信息；没有匹配工具 schema 时展示原始参数。仅显示 `title` 的旧客户端无法展示参数及风险原因。`sys_` 仅针对已知设备工具的 schema 查找做前缀映射，不修改原始名称。标准 ACP 审批支持上述可选反馈，但不支持通过该响应编辑命令。
 
-**后台 Run 的反馈是另一种报文**：从 `permission.requested` 事件取审批 ID，持有对应 session 的 control lease 后，可经 `x-goworker/approval/respond` 发送 `decision.type: "respond"` 和 `message`。它同样中止工具并将消息返回模型，不是批准，也不创建授权：
+**后台 Run 的反馈是另一种报文**：从 `permission.requested` 事件取审批 ID，可经 `x-goworker/approval/respond` 发送 `decision.type: "respond"` 和 `message`。它同样中止工具并将消息返回模型，不是批准，也不创建授权：
 
 ```json
 → {"jsonrpc":"2.0","id":10,"method":"x-goworker/approval/respond","params":{"sessionId":"session-A","requestId":"req-7","decision":{"interrupt_id":"req-7","type":"respond","message":"请先解释这一步的影响"}}}
@@ -696,8 +663,7 @@ daemon 侧已全部实现并有协议级集成测试覆盖（`xgw_integration_te
    游标, mode}` 原子续传，吃 `-32601` 回退纯标准面。
 2. **后台 Run 与审批应答（`run/start` / `approval/respond`）**：run/start 携带
    客户端生成的 `requestId`（幂等键，重试复用同一值）；HITL 决策可从
-   `permission.requested` 事件取 `id` 经 `approval/respond` 应答（attach
-   `mode:"control"` 后；请求须带 `sessionId` = 审批归属会话，见「x-goworker
+   `permission.requested` 事件取 `id` 经 `approval/respond` 应答（请求须带 `sessionId` = 审批归属会话，见「x-goworker
    扩展协议」节方法表），或继续走标准 `session/request_permission` 同步应答
    ——两条路都在，按 UI 形态选。
 3. **断连等待文案**：设备工具断连后 run 会停在 `waiting_capability` 等待重绑
@@ -707,7 +673,7 @@ daemon 侧已全部实现并有协议级集成测试覆盖（`xgw_integration_te
    `waiting_capability` 等待期依赖 Android 侧 RuntimeService（进程内形态会被
    进程死亡截断）——需要后台 Run 在断连后继续跑的话，属 Android 侧独立工程项。
 5. **Session security 与反馈**：按 initialize capability 和动态方法清单逐项启用；
-   按 session 持有 control lease、维护 revision，展示规则 scope 并明确选择导入；
+   按 session 维护 revision，展示规则 scope 并明确选择导入；
    将标准 ACP 的 `reject_once + content` 或后台 Run 的 `respond + message` 作为
    未执行工具的反馈，不解释为批准。旧后端缺少能力时显示不支持，不假报成功。
 

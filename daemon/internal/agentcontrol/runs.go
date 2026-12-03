@@ -6,10 +6,6 @@ import (
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 )
 
-// 控制操作的路由、fencing 和幂等流程见 ../../docs/README.md。
-
-// InternalRunner 是受信任的本地宿主入口，不执行连接 lease 校验。
-// 接口分离仅限制静态方法集，不构成运行时授权边界；协议控制操作必须走 fencing。
 type InternalRunner interface {
 	StartRunSync(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error)
 	CancelRunSync(sessionID, runID string) error
@@ -32,9 +28,8 @@ func (s *Service) ensureRegistered(rt *runtimeagent.SessionRuntime) {
 	_ = s.sessions.Register(rt)
 }
 
-// StartRun submits one background request through the session lease. A non-empty request ID
-// deduplicates within the session; conflicting input returns ErrRequestConflict and retries
-// reuse the original request's callbacks and execution options.
+// StartRun deduplicates requests per session; conflicting input is rejected and retries
+// reuse the original run and execution options. The guard covers submission, not execution.
 func (s *Service) StartRun(sessionID, clientID, requestID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (string, string, error) {
 	rt := s.route(sessionID)
 	if rt == nil {
@@ -46,7 +41,7 @@ func (s *Service) StartRun(sessionID, clientID, requestID string, req runtimeage
 	}
 
 	var runID, state string
-	err := s.leases.WithControl(sessionID, clientID, func() error {
+	err := s.WithSessionGuard(sessionID, func() error {
 		h, fresh, submitErr := s.requests.Submit(key, req.Input, func() (runtimeagent.RunHandle, error) {
 			s.ensureRegistered(rt)
 			return s.sessions.StartRun(rt.ID, req, cb)
@@ -69,9 +64,6 @@ func (s *Service) StartRun(sessionID, clientID, requestID string, req runtimeage
 	return runID, state, nil
 }
 
-// StartRunSync submits an internal synchronous run without connection fencing or
-// idempotency. It routes the session, restores registration, and delegates all run
-// admission, quotas, journaling, events, and finalization to SessionManager.
 func (s *Service) StartRunSync(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error) {
 	rt := s.route(sessionID)
 	if rt == nil {
@@ -81,8 +73,6 @@ func (s *Service) StartRunSync(sessionID string, req runtimeagent.RunRequest, cb
 	return s.sessions.StartRun(rt.ID, req, cb)
 }
 
-// CancelRunSync cancels an internal synchronous run without connection fencing.
-// A missing or already-finished run is reported by SessionManager unchanged.
 func (s *Service) CancelRunSync(sessionID, runID string) error {
 	rt := s.route(sessionID)
 	if rt == nil {
@@ -92,21 +82,17 @@ func (s *Service) CancelRunSync(sessionID, runID string) error {
 	return s.sessions.CancelRun(rt.ID, runID)
 }
 
-// CancelRun routes by session and atomically fences cancellation with the lease
-// check, so a former holder cannot submit after takeover.
 func (s *Service) CancelRun(sessionID, clientID, runID string) error {
 	rt := s.route(sessionID)
 	if rt == nil {
 		return sessionNotFoundErr(sessionID)
 	}
-	return s.leases.WithControl(sessionID, clientID, func() error {
+	return s.WithSessionGuard(sessionID, func() error {
 		s.ensureRegistered(rt)
 		return s.sessions.CancelRun(rt.ID, runID)
 	})
 }
 
-// RunStatus observes the routed session without requiring a control lease. It
-// prefers the active run, then that session's journal, then the in-memory registry.
 func (s *Service) RunStatus(sessionID, runID string) (string, uint64, string, error) {
 	rt := s.route(sessionID)
 	if rt == nil {
