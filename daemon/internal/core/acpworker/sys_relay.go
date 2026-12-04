@@ -27,7 +27,7 @@ const (
 	sysToolPrefix = "sys_"
 
 	// maxDeviceTools 兜底限制客户端声明的工具数，防止撑爆 system prompt。
-	maxDeviceTools = 32
+	maxDeviceTools = 256
 	// ProbeTimeout 探测往返的上限；超时按无能力处理。
 	ProbeTimeout = 2 * time.Second
 
@@ -102,7 +102,7 @@ func normalizeDeviceToolDescriptor(d DeviceToolDescriptor) DeviceToolDescriptor 
 		d.permissionPolicy = "mode"
 	case "always":
 		d.RiskLevel = sandbox.RiskCritical.String()
-		d.permissionPolicy = "always_hitl"
+		d.permissionPolicy = "mode"
 	default:
 		if _, err := sandbox.ParseRiskLevel(d.RiskLevel); err != nil {
 			d.RiskLevel = sandbox.RiskUnclassified.String()
@@ -122,7 +122,9 @@ func clientToolMetadata(d DeviceToolDescriptor) map[string]string {
 	metadata := map[string]string{"risk_level": d.RiskLevel}
 	if d.permissionPolicy != "allow" {
 		metadata["requires_permission"] = "true"
-		metadata["allow_always_key"] = sysToolPrefix + d.Name
+		if d.permissionPolicy != "always_hitl" {
+			metadata["allow_always_key"] = sysToolPrefix + d.Name
+		}
 	}
 	if d.permissionPolicy == "always_hitl" {
 		metadata["permission_policy"] = "always_hitl"

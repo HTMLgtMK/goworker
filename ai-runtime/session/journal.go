@@ -70,7 +70,7 @@ type SessionEvent struct {
 	Payload   json.RawMessage `json:"payload"`
 }
 
-// 关键事件类型（契约表的 9 类 key 事件）：必须持久化且 durable-first
+// 关键事件类型：必须持久化且 durable-first
 // （journal fsync 成功后才广播；失败不广播）。tool_call/tool_result/
 // permission.*/assistant.message_finalized 由 teeRunCallbacks 从
 // RunCallbacks 三入口产出（源自 streamTokens 实际流 session.go:213-249）；
@@ -80,6 +80,7 @@ const (
 	EventToolResult                = "tool_result"
 	EventPermissionRequested       = "permission.requested"
 	EventPermissionResolved        = "permission.resolved"
+	EventAutoDecision              = "security.auto_decision"
 	EventAssistantMessageFinalized = "assistant.message_finalized"
 	EventRunStarted                = "run.started"
 	EventRunStateChanged           = "run.state_changed"
@@ -87,6 +88,15 @@ const (
 	EventRunError                  = "run.error"
 	EventSessionTitleUpdated       = "session.title.updated"
 )
+
+// AutoDecisionEvent describes a pre-execution Auto decision without operation contents.
+type AutoDecisionEvent struct {
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	ToolName   string `json:"tool_name,omitempty"`
+	Decision   string `json:"decision"`
+	Source     string `json:"source"`
+	ReasonCode string `json:"reason_code"`
+}
 
 // 高频 delta 事件类型（契约表的 3 类）：进合并缓冲，50ms/4KB 窗合并为
 // 一条批次记录（FromSeq..Seq 范围声明 + DeltaBatch payload）落盘；
@@ -98,14 +108,14 @@ const (
 	EventUsageProgress = "usage.progress"
 )
 
-// IsKeyEvent 判定事件类型是否为关键事件（durable-first 落盘的 9 类）；false 即
+// IsKeyEvent 判定事件类型是否为关键事件（durable-first 落盘）；false 即
 // delta 类（合并落盘，落盘失败可降级——重放缺 delta 段可接受，
 // assistant.message_finalized 兜底定稿）。未知类型按非 key 处理（保守：宁缺
 // 记录勿阻塞广播；产生方只用上述常量）。
 func IsKeyEvent(typ string) bool {
 	switch typ {
 	case EventToolCall, EventToolResult,
-		EventPermissionRequested, EventPermissionResolved,
+		EventPermissionRequested, EventPermissionResolved, EventAutoDecision,
 		EventAssistantMessageFinalized,
 		EventRunStarted, EventRunStateChanged, EventRunFinished, EventRunError:
 		return true

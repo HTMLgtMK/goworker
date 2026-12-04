@@ -93,10 +93,7 @@ func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (*core.ChatR
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		if detail := provider.UpstreamErrorDetail(resp, p.Name()); detail != "" {
-			return nil, fmt.Errorf("API %d: %s", resp.StatusCode, detail)
-		}
-		return nil, fmt.Errorf("API %d", resp.StatusCode)
+		return nil, &provider.APIError{StatusCode: resp.StatusCode, Detail: provider.UpstreamErrorDetail(resp, p.Name())}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAnthropicResponseSize+1))
 	if err != nil {

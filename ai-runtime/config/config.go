@@ -12,6 +12,7 @@ import (
 )
 
 const defaultContextWindow = 256000
+const maxReviewerTimeoutSeconds = int64((1<<63 - 1) / 1_000_000_000)
 
 // DefaultLLM 返回默认 LLM 配置（不含 APIKey）。
 func DefaultLLM() LLMConfig {
@@ -74,6 +75,139 @@ func (c LLMConfig) Clone() LLMConfig {
 		clone.Providers[name] = provider
 	}
 	return clone
+}
+
+// ReviewerLimits contains the resource limits for an independent review request.
+type ReviewerLimits struct {
+	TimeoutSeconds int
+	MaxInputBytes  int
+	MaxOutputBytes int
+	MaxConcurrent  int
+}
+
+// EffectiveLimits supplies defaults for omitted or registry-based configurations.
+func (c ReviewerConfig) EffectiveLimits() ReviewerLimits {
+	limits := ReviewerLimits{c.TimeoutSeconds, c.MaxInputBytes, c.MaxOutputBytes, c.MaxConcurrent}
+	if !c.hasInlineProvider() && limits == (ReviewerLimits{}) {
+		return ReviewerLimits{TimeoutSeconds: 15, MaxInputBytes: 4096, MaxOutputBytes: 1024, MaxConcurrent: 2}
+	}
+	return limits
+}
+
+func (c ReviewerConfig) hasInlineProvider() bool {
+	return c.Provider.Type != "" || c.Provider.Endpoint != "" || c.Provider.APIKey != "" ||
+		c.Provider.AuthType != "" || len(c.Provider.Models) != 0
+}
+
+// Configured reports whether a reviewer provider/model selection was supplied.
+func (c ReviewerConfig) Configured() bool {
+	return c.hasInlineProvider() || c.ProviderName != "" || c.Model != ""
+}
+
+// Clone returns a reviewer config with an independent model registry.
+func (c ReviewerConfig) Clone() ReviewerConfig {
+	clone := c
+	clone.Provider.Models = make(map[string]ModelConfig, len(c.Provider.Models))
+	for modelID, model := range c.Provider.Models {
+		clone.Provider.Models[modelID] = model
+	}
+	return clone
+}
+
+// WithDefaults returns a reviewer config with OpenAI-compatible model defaults applied.
+func (c ReviewerConfig) WithDefaults() ReviewerConfig {
+	clone := c.Clone()
+	if clone.Provider.Type == ProviderTypeOpenAI {
+		for modelID, model := range clone.Provider.Models {
+			if model.ContextWindow == 0 {
+				model.ContextWindow = defaultContextWindow
+			}
+			if model.Thinking.RequestMode == "" {
+				model.Thinking.RequestMode = ThinkingRequestAuto
+			}
+			if model.Thinking.Effort == "" {
+				model.Thinking.Effort = ThinkingEffortMedium
+			}
+			clone.Provider.Models[modelID] = model
+		}
+	}
+	return clone
+}
+
+// Resolve returns the configured reviewer connection and selected model without
+// consulting the primary LLM selection.
+func (c ReviewerConfig) Resolve() (ProviderConfig, ModelConfig, error) {
+	if !c.Configured() {
+		return ProviderConfig{}, ModelConfig{}, fmt.Errorf("reviewer provider is not configured")
+	}
+	if c.ProviderName != "" {
+		return ProviderConfig{}, ModelConfig{}, fmt.Errorf("reviewer provider_name requires the LLM provider registry")
+	}
+	c = c.WithDefaults()
+	if err := c.Validate(); err != nil {
+		return ProviderConfig{}, ModelConfig{}, err
+	}
+	return c.Provider, c.Provider.Models[c.Model], nil
+}
+
+// Validate accepts an entirely omitted reviewer config for legacy files. A partial
+// configuration is rejected rather than borrowing the primary LLM provider/model.
+func (c ReviewerConfig) Validate() error {
+	c = c.WithDefaults()
+	if !c.Configured() {
+		if c.TimeoutSeconds != 0 || c.MaxInputBytes != 0 || c.MaxOutputBytes != 0 || c.MaxConcurrent != 0 {
+			return fmt.Errorf("reviewer.provider is required when reviewer limits are configured")
+		}
+		return nil
+	}
+	if c.ProviderName != "" && c.hasInlineProvider() {
+		return fmt.Errorf("reviewer.provider_name and reviewer.provider cannot be combined")
+	}
+	if c.Model == "" {
+		return fmt.Errorf("reviewer.model is required")
+	}
+	if c.ProviderName == "" && !c.hasInlineProvider() {
+		return fmt.Errorf("reviewer.provider_name is required with reviewer.model")
+	}
+	limits := c.EffectiveLimits()
+	if limits.TimeoutSeconds <= 0 || int64(limits.TimeoutSeconds) > maxReviewerTimeoutSeconds {
+		return fmt.Errorf("reviewer.timeout_seconds must be between 1 and %d", maxReviewerTimeoutSeconds)
+	}
+	if limits.MaxInputBytes <= 0 {
+		return fmt.Errorf("reviewer.max_input_bytes must be positive")
+	}
+	if limits.MaxOutputBytes <= 0 {
+		return fmt.Errorf("reviewer.max_output_bytes must be positive")
+	}
+	if limits.MaxConcurrent <= 0 {
+		return fmt.Errorf("reviewer.max_concurrent must be positive")
+	}
+	if c.ProviderName != "" {
+		return nil
+	}
+	model, ok := c.Provider.Models[c.Model]
+	if !ok {
+		return fmt.Errorf("reviewer.provider model %q does not exist", c.Model)
+	}
+	if err := validateProvider("reviewer", c.Provider, c.Model, model); err != nil {
+		return fmt.Errorf("reviewer: %w", err)
+	}
+	return nil
+}
+
+// ValidateWithLLM also checks references to the shared provider registry.
+func (c ReviewerConfig) ValidateWithLLM(llm LLMConfig) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if c.ProviderName == "" {
+		return nil
+	}
+	llm.Current = CurrentConfig{Provider: c.ProviderName, Model: c.Model}
+	if _, _, err := llm.ResolveCurrent(); err != nil {
+		return fmt.Errorf("reviewer: %w", err)
+	}
+	return nil
 }
 
 // ResolveCurrent 返回当前选择对应的 Provider 连接配置和模型属性。
@@ -223,6 +357,16 @@ func DefaultMemory() MemoryConfig {
 		InjectBudgetRatio: 0.15,
 		UserMaxChars:      1500,
 		AgentsMaxChars:    4096,
+	}
+}
+
+// ValidateDefaultApprovalMode rejects unsupported defaults instead of silently changing policy.
+func (c SessionConfig) ValidateDefaultApprovalMode() error {
+	switch c.DefaultApprovalMode {
+	case "", "manual", "auto":
+		return nil
+	default:
+		return fmt.Errorf("session.default_approval_mode must be manual or auto, got %q", c.DefaultApprovalMode)
 	}
 }
 

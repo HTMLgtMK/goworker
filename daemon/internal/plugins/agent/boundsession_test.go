@@ -15,6 +15,7 @@ import (
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	aisession "github.com/tinguo/goworker/ai-session"
+	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	acpservice "github.com/tinguo/goworker/daemon/internal/core/service/acp"
 )
@@ -788,14 +789,14 @@ func TestACPManagementOpsConcurrentCreateSerializes(t *testing.T) {
 
 func TestConnectionScopedSessionRollbackPreservesOtherReferences(t *testing.T) {
 	p := newPersistedPlugin(t, fixedProvider{content: "ack"})
-	creator, ok := any(p).(model.ConnectionScopedTransactionalBoundSessionCreator)
+	creator, ok := any(p).(model.DraftTransactionalBoundSessionCreator)
 	if !ok {
 		t.Fatal("AgentPlugin does not implement connection-scoped transactional creation")
 	}
 
-	id, rollback, err := creator.CreateBoundSessionWithRollbackForConnection("", "creator")
+	id, rollback, err := creator.CreateBoundSessionWithRollbackFromDraft("", "creator", agentcontrol.SessionDraft{})
 	if err != nil {
-		t.Fatalf("CreateBoundSessionWithRollbackForConnection: %v", err)
+		t.Fatalf("CreateBoundSessionWithRollbackFromDraft: %v", err)
 	}
 	if got := p.control.SessionBindings(id); len(got) != 1 || got[0] != "creator" {
 		t.Fatalf("initial bindings = %v, want creator reference", got)
@@ -835,9 +836,9 @@ func TestConnectionScopedSessionRollbackRefusesActiveRunAndCanRetry(t *testing.T
 	provider := &gatedProvider{started: make(chan struct{}), release: make(chan struct{})}
 	p := newPersistedPlugin(t, fixedProvider{content: "ack"})
 	p.deps.NewProvider = func(*runtimeconfig.Config) (core.Provider, error) { return provider, nil }
-	id, rollback, err := p.CreateBoundSessionWithRollbackForConnection("", "creator")
+	id, rollback, err := p.CreateBoundSessionWithRollbackFromDraft("", "creator", agentcontrol.SessionDraft{})
 	if err != nil {
-		t.Fatalf("CreateBoundSessionWithRollbackForConnection: %v", err)
+		t.Fatalf("CreateBoundSessionWithRollbackFromDraft: %v", err)
 	}
 
 	handle, err := p.manager.StartRun(id, runtimeagent.RunRequest{Input: "run while rollback races"}, runtimeagent.RunCallbacks{})

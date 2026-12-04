@@ -2,9 +2,8 @@
 // hitl.InterruptRequest 译成 session/request_permission 的线上形状，再把用户
 // 选中的 optionId 译回 hitl.Decision。
 //
-// 一次性授权与命令级永久授权并存：bash 提供 allow_once / reject_once /
-// allow_always，声明 allow_always_key 的外部工具也提供相同能力。永久授权
-// 分别落到 bash 命令规则或独立的外部工具规则，不把 MCP 参数粗暴伪装成命令。
+// 一次性授权与可持久化的永久授权并存。allow_always 仅在请求明确声明规则可生成、
+// 持久化可用且作用域可信时呈现；客户端自报的外部工具 key 不构成可信作用域。
 //
 // 放在 model 包是因为两个 ACP 入口都要用它：主会话前端（core/service/acp 的
 // FrontendHandler）与 task worker（service 的 acpWorker）。model 是两者共同依赖的层
@@ -15,6 +14,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/tinguo/goworker/ai-acp/protocol"
@@ -26,6 +26,7 @@ const (
 	hitlOptionAllow       = "allow_once"
 	hitlOptionAllowAlways = "allow_always"
 	hitlOptionReject      = "reject_once"
+	maxFeedbackBytes      = 64 * 1024
 )
 
 // PermissionAsker 是发起 ACP 授权请求所需的最小能力。dispatch.Reporter 天然
@@ -43,7 +44,8 @@ func PermissionFromInterrupt(req *hitl.InterruptRequest) protocol.PermissionRequ
 		{OptionID: hitlOptionAllow, Name: "Allow once", Kind: "allow_once"},
 		{OptionID: hitlOptionReject, Name: "Reject", Kind: "reject_once"},
 	}
-	if req.AllowAlways || req.AllowAlwaysKey != "" {
+	if !req.ForceHITL && (req.AllowAlways || req.AllowAlwaysKey != "") &&
+		req.AllowAlwaysPersistable && req.AllowAlwaysScopeTrusted {
 		options = append(options,
 			protocol.PermissionOption{OptionID: hitlOptionAllowAlways, Name: "Allow always", Kind: "allow_always"},
 		)
@@ -92,11 +94,8 @@ func permissionMeta(req *hitl.InterruptRequest) map[string]any {
 
 // DecisionFromOption 把用户选中的 optionId 译回 hitl.Decision。
 //
-// 拒绝走 DecisionReject 而非 DecisionRespond：中间件据此回填一条
-// "⛔ rejected by user" 的 tool 结果，模型看得到并可以自己改路子（换个命令、
-// 换种做法）—— 拒绝是可重试事件，不是终止信号。DecisionRespond 的
-// "停下听我说"语义需要 Message 承载用户的话，而当前 PermissionDialog 只有按钮
-// 没有输入口，选它只会得到一句无信息的 "user declined to answer"。
+// 普通拒绝映射到 DecisionReject；带反馈的拒绝由 DecideViaACP 映射到
+// DecisionRespond，让中间件中止工具调用并将反馈返回给模型。
 //
 // 未知 optionId 一律落到 reject：白名单式判断，新增选项忘了在这里登记时失败
 // 方向是"拒绝"，不是"放行"。
@@ -137,7 +136,24 @@ func DecideViaACP(ctx context.Context, asker PermissionAsker, sessionID string) 
 		askCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 
-		optionID, err := asker.RequestPermission(askCtx, sessionID, PermissionFromInterrupt(req))
+		permission := PermissionFromInterrupt(req)
+		if structured, ok := asker.(interface {
+			RequestPermissionResponse(context.Context, string, protocol.PermissionRequest) (protocol.PermissionResponse, error)
+		}); ok {
+			response, err := structured.RequestPermissionResponse(askCtx, sessionID, permission)
+			if err != nil || response.Outcome.Outcome != "selected" {
+				return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionReject}
+			}
+			if response.Outcome.Content != nil {
+				content := *response.Outcome.Content
+				if response.Outcome.OptionID != hitlOptionReject || len(content) > maxFeedbackBytes || strings.TrimSpace(content) == "" {
+					return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionReject}
+				}
+				return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionRespond, Message: content}
+			}
+			return DecisionFromOption(req.ID, response.Outcome.OptionID)
+		}
+		optionID, err := asker.RequestPermission(askCtx, sessionID, permission)
 		if err != nil {
 			return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionReject}
 		}

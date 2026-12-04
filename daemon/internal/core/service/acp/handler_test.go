@@ -414,7 +414,7 @@ func (r *rollbackRegistrarReporter) SetSessionCreationAbort(abort func() error) 
 	r.abort = abort
 }
 
-func (f *lifecycleRaceSessionSource) CreateBoundSessionWithRollbackForConnection(cwd, connectionID string) (string, func() error, error) {
+func (f *lifecycleRaceSessionSource) CreateBoundSessionWithRollbackFromDraft(cwd, connectionID string, _ agentcontrol.SessionDraft) (string, func() error, error) {
 	id, _, err := f.CreateBoundSessionWithRollback(cwd)
 	if err != nil {
 		return "", nil, err

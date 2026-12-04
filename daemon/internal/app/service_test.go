@@ -11,6 +11,7 @@ import (
 	aiacp "github.com/tinguo/goworker/ai-acp"
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
+	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	"github.com/tinguo/goworker/daemon/internal/providercontrol"
 	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
@@ -135,6 +136,85 @@ func TestACPProviderWriteAuthorizationFollowsTransportTrust(t *testing.T) {
 				if backend.revision != "rev-1" {
 					t.Fatalf("denied connection changed revision to %q", backend.revision)
 				}
+			}
+		})
+	}
+}
+
+type appDefaultApprovalSource struct{ stubSessionSource }
+
+func (appDefaultApprovalSource) DefaultApprovalModeWriteAvailable() bool { return true }
+func (appDefaultApprovalSource) SetDefaultApprovalMode(mode session.ApprovalMode) (session.ApprovalMode, error) {
+	return mode, nil
+}
+
+func TestACPDefaultApprovalAuthorizationFollowsTransportTrust(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		unix, provider, want bool
+	}{
+		{"unix default", true, false, true},
+		{"pipe default", false, false, false},
+		{"authorized pipe", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := acpServiceOptions{evaluate: func(*model.Context, string) error { return nil }, sessions: appDefaultApprovalSource{}}
+			var clientConn net.Conn
+			if tc.unix {
+				dir, err := os.MkdirTemp("/tmp", "acp-default-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.RemoveAll(dir) })
+				options.socketPath = filepath.Join(dir, "acp.sock")
+			} else {
+				server, peer := net.Pipe()
+				options.connection, clientConn = server, peer
+			}
+			if tc.provider {
+				options.providerWriteAuthorizer = func(string) bool { return true }
+			}
+			svc, err := newACPService(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Stop()
+			if tc.unix {
+				clientConn, err = net.Dial("unix", options.socketPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			client, err := aiacp.NewClient("default-trust", clientConn, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := client.Initialize(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var caps xgwprotocol.CapabilitiesResult
+			if err := client.Call(ctx, xgwprotocol.MethodCapabilities, nil, &caps); err != nil {
+				t.Fatal(err)
+			}
+			advertised := false
+			for _, m := range caps.Methods {
+				if m == xgwprotocol.MethodSessionDefaultsSet {
+					advertised = true
+				}
+			}
+			if advertised != tc.want {
+				t.Fatalf("advertised=%v methods=%v", advertised, caps.Methods)
+			}
+			var result xgwprotocol.XSessionDefaultsSetResult
+			err = client.Call(ctx, xgwprotocol.MethodSessionDefaultsSet, xgwprotocol.XSessionDefaultsSetParams{ApprovalMode: xgwprotocol.SessionApprovalModeAuto}, &result)
+			if (err == nil) != tc.want {
+				t.Fatalf("call error = %v", err)
 			}
 		})
 	}

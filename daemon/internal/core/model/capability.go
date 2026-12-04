@@ -9,6 +9,7 @@ import (
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
+	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 )
 
@@ -124,17 +125,10 @@ type RunToolOptions struct {
 	ToolSource  func(context.Context) []core.Tool
 }
 
-// RunControlSource exposes per-session control leases and fenced asynchronous operations.
-// Implementations atomically validate the lease with each control operation; connection close
-// releases its leases. Synchronous host-only methods are intentionally excluded.
+// RunControlSource exposes asynchronous session operations and connection cleanup.
+// Implementations preserve run admission, idempotency, and approval ownership.
 type RunControlSource interface {
-	// StartRun submits a background run and returns its ID and initial state. Implementations
-	// must atomically validate the session lease and submit under the same guard used by
-	// AcquireControl. (sessionID, requestID) is the idempotency key: identical retries reuse
-	// the run; a different input for that key returns a conflict.
 	StartRun(sessionID, connectionID, input, requestID string, options RunToolOptions) (runID, state string, err error)
-	// CancelRun 取消一个后台 Run(connectionID fencing 同 StartRun:lease 校验与
-	// 取消提交在同一受保护临界区内原子完成,接管后旧持有者一律拒绝)。
 	CancelRun(sessionID, connectionID, runID string) error
 	// RunStatus returns the current run state, the session's latest event sequence, and replay
 	// integrity (complete, unknown, or incomplete). Unknown means prior history crosses a
@@ -144,32 +138,12 @@ type RunControlSource interface {
 	// PendingApprovals 返回会话未过期审批快照（daemon 侧扁平结构，避免
 	// model→agent 类型泄漏）。未知会话/无审批返回空切片。
 	PendingApprovals(sessionID string) ([]PendingApprovalInfo, error)
-	// ResolveApproval atomically validates the connection's session lease and server-recorded
-	// approval ownership before submitting the decision. The caller's session must match the
-	// recorded owner; unknown, cross-session, stale-holder, late, and duplicate decisions fail.
 	ResolveApproval(sessionID, connectionID, requestID string, decision hitl.Decision) error
-	// SubscribeEvents returns the replay/live subscription and its cursor, integrity, active-run
-	// snapshot, and close handle. It replays events after the acknowledged afterSeq; an invalid
-	// cursor returns ErrCursorExpired. This is data-plane only: callers separately acquire a
-	// control lease. Unknown sessions and sessions without an event hub return explicit errors.
 	SubscribeEvents(sessionID string, afterSeq uint64) (agentcontrol.AttachResult, error)
 	// ActiveRun returns the requested session's active run snapshot; no run or unavailable
 	// runtime returns ok=false. It routes by sessionID rather than the plugin's current-session
 	// pointer, so a non-current session still reports its own in-flight run.
 	ActiveRun(sessionID string) (runID, state string, ok bool)
-	// AcquireControl 获取 (sessionID, connectionID) 的 control lease：该会话
-	// 空闲→占用并返回 false；他人持有→显式接管（返回 true，slog.Info 审计）；
-	// 同持有者重复→false。每会话独立记账：连接 A 控制会话 A、连接 B
-	// 控制会话 B 互不影响，接管只发生在同一会话上。
-	AcquireControl(sessionID, connectionID string) (tookOver bool)
-	// ReleaseControl 释放 (sessionID, connectionID) 的 control lease：仅该会话
-	// 的持有者本人有效，他人调用为空操作。
-	ReleaseControl(sessionID, connectionID string)
-	// HoldControl 报告 connectionID 当前是否持有 sessionID 的 control lease。
-	HoldControl(sessionID, connectionID string) bool
-	// ReleaseConnection 释放 connectionID 持有的全部会话的 control lease
-	// （断连收口——handler.Close 一次调用替代逐会话归还，审批不悬死在
-	// 已死连接上）。连接不持有任何租约时幂等空操作。
 	ReleaseConnection(connectionID string)
 	// UnbindCapabilities 解绑某连接登记的全部客户端工具能力（
 	// handler.Close 断连收口消费）。
@@ -177,6 +151,14 @@ type RunControlSource interface {
 	// CapabilityWaitTimeout 返回设备工具断连等待重绑的预算（默认 45s，
 	// 硬约束 < ai-core 工具执行 60s）。
 	CapabilityWaitTimeout() time.Duration
+}
+
+// SessionAttachmentLifecycle retains a runtime while an event subscription is active.
+// Attachment references are independent of session/new and session/load references.
+// RetainSessionAttachment must reject a runtime other than the subscription's owner.
+type SessionAttachmentLifecycle interface {
+	RetainSessionAttachment(sessionID, connectionID string, runtime *runtimeagent.SessionRuntime) bool
+	ReleaseSessionAttachment(sessionID, connectionID string)
 }
 
 // DeviceCaller is the minimal reverse-call interface used for x-device discovery
@@ -205,6 +187,14 @@ type NegotiatedClientToolBinder interface {
 // so implementations wrap this and any execution-layer sentinel for their respective consumers.
 var ErrSessionUnknown = errors.New("session: unknown session")
 
+// SessionSecuritySource exposes revision-checked session security operations.
+type SessionSecuritySource interface {
+	GetSecurityState(sessionID, clientID string) (session.SecurityState, error)
+	SetApprovalModeAtRevision(sessionID, clientID string, expectedRevision uint64, mode session.ApprovalMode) (session.SecurityState, error)
+	RevokeScopedRuleAtRevision(sessionID, clientID, ruleID string, expectedRevision uint64) (session.SecurityState, error)
+}
+
+// SessionTitleSnapshot is the latest title state for one logical session.
 type SessionTitleSnapshot struct {
 	Title        string
 	TitleVersion uint64
@@ -214,12 +204,12 @@ type SessionTitleReader interface {
 	GetSessionTitle(sessionID string) (SessionTitleSnapshot, error)
 }
 
-// SessionTitleSource exposes a lease-fenced manual session rename operation.
+// SessionTitleSource exposes session title updates.
 type SessionTitleSource interface {
 	SetSessionTitle(sessionID, clientID, title string) error
 }
 
-// SessionTitleGeneratorSource exposes on-demand, lease-fenced title generation.
+// SessionTitleGeneratorSource exposes on-demand session title generation.
 type SessionTitleGeneratorSource interface {
 	GenerateSessionTitle(sessionID, clientID string) (string, error)
 }
@@ -231,19 +221,22 @@ type TransactionalBoundSessionCreator interface {
 	CreateBoundSessionWithRollback(cwd string) (sessionID string, rollback func() error, err error)
 }
 
-// ConnectionScopedTransactionalBoundSessionCreator extends transactional creation with an
-// abort that owns this connection's provisional lifecycle reference. The abort must remove
-// only that reference and connection-scoped session capabilities, and refuse deletion while
-// another reference or active run exists. Callers invoke it only after the protocol layer
-// confirms that the creation response sent zero bytes; a partial or unknown write must leave
-// the session intact.
-type ConnectionScopedTransactionalBoundSessionCreator interface {
-	CreateBoundSessionWithRollbackForConnection(cwd, connectionID string) (sessionID string, rollback func() error, err error)
+// DraftTransactionalBoundSessionCreator applies draft options before publishing a session.
+// An empty draft uses current defaults. Rollback removes only the creator's provisional
+// lifecycle reference and capabilities, and refuses deletion if another reference or run
+// exists. After response writing starts, it is safe only if zero bytes were sent.
+type DraftTransactionalBoundSessionCreator interface {
+	CreateBoundSessionWithRollbackFromDraft(cwd, connectionID string, draft agentcontrol.SessionDraft) (sessionID string, rollback func() error, err error)
 }
 
 // SessionConsolidator checkpoints a specific session without changing its selection.
 type SessionConsolidator interface {
 	ConsolidateSession(context.Context, string) error
+}
+
+// DraftSessionCreator creates and initializes a connection's draft before publishing it.
+type DraftSessionCreator interface {
+	CreateBoundSessionFromDraft(cwd, connectionID string, draft agentcontrol.SessionDraft) (string, error)
 }
 
 // ConnectionBoundSessionCreator creates a session and records its lifecycle reference
@@ -273,10 +266,6 @@ type BoundSessionSource interface {
 	// Archived loads use read-only replay without binding or registering a runtime.
 	// Unknown or non-persistent sessions return false; LoadBoundSession reports missing sessions.
 	SessionArchived(sessionID string) bool
-	// ArchiveSession records an irreversible, idempotent archived state. Implementations fence
-	// it with the session's control lease and reject active runs; bound sessions remain bound
-	// but become read-only, and lifecycle cleanup waits for references to drain. Persisted,
-	// unregistered sessions may also be archived.
 	ArchiveSession(sessionID, clientID string) error
 }
 

@@ -1,15 +1,18 @@
-// Package agentcontrol 编排会话寻址、Run 控制、租约、幂等和审批授权。
-// 依赖边界与锁序见 ../../docs/README.md。
+// Package agentcontrol coordinates session routing, run admission, and approvals.
 package agentcontrol
 
 import (
+	"errors"
+
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
+	"github.com/tinguo/goworker/ai-runtime/session"
 )
 
-// ClientKind 是 Principal 的调用方类别。V1 仅 Client(客户端连接);Internal
-// 为后台任务/内部 Plugin 预留——「不建议使用一个默认可信的空 Principal 来绕过
-// Lease」,内部调度即便不依赖 Connection Lease,也必须有明确的执行身份,不做
-// 静默的可信缺省。
+// ErrApprovalModeNotSupported reports an approval mode the control plane cannot honor yet.
+var ErrApprovalModeNotSupported = errors.New("agentcontrol: approval mode not supported")
+
+var errSecurityStateCallbackRequired = errors.New("agentcontrol: security state callback is required")
+
 type ClientKind string
 
 const (
@@ -27,21 +30,15 @@ type Principal struct {
 	Kind     ClientKind
 }
 
-// ClientPrincipal 构造客户端连接身份；空 clientID 不具备 lease 权限。
 func ClientPrincipal(clientID string) Principal {
 	return Principal{ClientID: clientID, Kind: ClientKindClient}
 }
 
-// Service 是 daemon 共享的应用控制面，编排会话寻址、租约、幂等和审批。
-// 每个会话的 lease 锁保护校验与提交，不能在持锁期间回调 handler。
-// 幂等表和绑定表仅在短临界区内记账，不在各自的锁内执行 I/O 或回调。
-// 锁序和跨层约束见 ../../docs/README.md。
+// Service coordinates session routing, short commits, idempotency, and lifecycle references.
 type Service struct {
-	// sessions 是多会话执行内核的注册表:Run 生命周期的
-	// 真正所有者,Service 只编排(寻址 → fencing 校验 → 幂等 → 直转)。
 	sessions *runtimeagent.SessionManager
-	// leases 是 per-session control lease 注册表:fencing 的唯一实现点。
-	leases *LeaseRegistry
+	// guards serializes short commits within each session.
+	guards sessionGuards
 	// requests 是 (sessionID, requestID) 幂等注册表:per-key single-flight。
 	requests *RequestRegistry
 	// bindings 是 per-connection 会话绑定登记(bindings.go):生命周期引用计数的
@@ -62,7 +59,6 @@ type Service struct {
 func NewService(sessions *runtimeagent.SessionManager, router SessionRouter, journals JournalSource) *Service {
 	return &Service{
 		sessions: sessions,
-		leases:   NewLeaseRegistry(),
 		requests: NewRequestRegistry(),
 		bindings: NewBindingRegistry(),
 		router:   router,
@@ -70,27 +66,6 @@ func NewService(sessions *runtimeagent.SessionManager, router SessionRouter, jou
 	}
 }
 
-// AcquireControl 获取 (sessionID, clientID) 的 control lease:该会话空闲 → 占用
-// 并返回 false;他人持有 → 显式接管(返回 true 并 slog.Info 审计);同持有者重复
-// → false。RunControlSource.AcquireControl 的委托实现面消费。
-func (s *Service) AcquireControl(sessionID, clientID string) bool {
-	return s.leases.Acquire(sessionID, clientID)
-}
-
-// ReleaseControl 释放 (sessionID, clientID) 的 control lease:仅该会话的持有者
-// 本人有效,他人调用为空操作。
-func (s *Service) ReleaseControl(sessionID, clientID string) {
-	s.leases.Release(sessionID, clientID)
-}
-
-// HoldControl 报告 clientID 当前是否持有 sessionID 的 control lease。与 fenced
-// 控制操作的 WithControl 校验共用同一判定,保证守卫语义与守卫执行点永不漂移。
-func (s *Service) HoldControl(sessionID, clientID string) bool {
-	return s.leases.Hold(sessionID, clientID)
-}
-
-// ReleaseConnection preserves the legacy single-ID result while clearing every lease and
-// reference. New lifecycle code should use ReleaseConnectionSessions to recheck all affected IDs.
 func (s *Service) ReleaseConnection(clientID string) string {
 	sessions := s.ReleaseConnectionSessions(clientID)
 	if len(sessions) > 0 {
@@ -99,11 +74,7 @@ func (s *Service) ReleaseConnection(clientID string) string {
 	return ""
 }
 
-// ReleaseConnectionSessions releases every lease held by clientID and removes all of its
-// session references. The returned IDs are sorted; lifecycle cleanup runs after this method
-// returns.
 func (s *Service) ReleaseConnectionSessions(clientID string) []string {
-	s.leases.ReleaseConnection(clientID)
 	return s.bindings.UnbindAll(clientID)
 }
 
@@ -150,10 +121,149 @@ func (s *Service) SessionBindings(sessionID string) []string {
 	return s.bindings.Bindings(sessionID)
 }
 
-// WithControl delegates to the per-session fencing guard. The holder check and short
-// commit run under the same lease lock, so takeover cannot interleave with submission.
-func (s *Service) WithControl(sessionID, clientID string, fn func() error) error {
-	return s.leases.WithControl(sessionID, clientID, fn)
+// WithSessionGuard serializes a short commit with other operations on the same session.
+func (s *Service) WithSessionGuard(sessionID string, fn func() error) error {
+	return s.guards.withSession(sessionID, fn)
+}
+
+func (s *Service) WithSecurityState(sessionID, clientID string, fn func(session.SecurityState) error) error {
+	if fn == nil {
+		return errSecurityStateCallbackRequired
+	}
+	return s.WithSessionGuard(sessionID, func() error {
+		rt, err := s.securityRuntime(sessionID)
+		if err != nil {
+			return err
+		}
+		state, err := rt.SecurityState()
+		if err != nil {
+			return err
+		}
+		return fn(state)
+	})
+}
+
+// SecurityPersistenceAvailable reports whether this session has a backing security store.
+func (s *Service) SecurityPersistenceAvailable(sessionID string) bool {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return false
+	}
+	sess := rt.Session()
+	return sess != nil && sess.SecurityPersistenceAvailable()
+}
+
+func (s *Service) GetSecurityState(sessionID, clientID string) (session.SecurityState, error) {
+	var state session.SecurityState
+	err := s.WithSecurityState(sessionID, clientID, func(current session.SecurityState) error {
+		state = current
+		return nil
+	})
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	return state, nil
+}
+
+// ListScopedRules returns defensive copies of the current session's grants.
+func (s *Service) ListScopedRules(sessionID, clientID string) ([]session.ScopedRule, error) {
+	state, err := s.GetSecurityState(sessionID, clientID)
+	if err != nil {
+		return nil, err
+	}
+	return state.Rules, nil
+}
+
+func (s *Service) SetApprovalMode(sessionID, clientID string, mode session.ApprovalMode) error {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return err
+	}
+	return s.WithSessionGuard(sessionID, func() error {
+		if mode == session.ApprovalModeAcceptEdits {
+			return ErrApprovalModeNotSupported
+		}
+		return rt.SetApprovalMode(mode)
+	})
+}
+
+// SetApprovalModeAtRevision commits a mode change if the persisted session revision is current.
+func (s *Service) SetApprovalModeAtRevision(sessionID, clientID string, expectedRevision uint64, mode session.ApprovalMode) (session.SecurityState, error) {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	var state session.SecurityState
+	err = s.WithSessionGuard(sessionID, func() error {
+		if mode == session.ApprovalModeAcceptEdits {
+			return ErrApprovalModeNotSupported
+		}
+		var writeErr error
+		state, writeErr = rt.SetApprovalModeAtRevision(expectedRevision, mode)
+		return writeErr
+	})
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	return state, nil
+}
+
+// AddScopedRuleAtRevision adds one session grant with revision compare-and-write.
+func (s *Service) AddScopedRuleAtRevision(sessionID, clientID string, rule session.ScopedRule, expectedRevision uint64) (session.SecurityState, bool, error) {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return session.SecurityState{}, false, err
+	}
+	var state session.SecurityState
+	var added bool
+	err = s.WithSessionGuard(sessionID, func() error {
+		var writeErr error
+		state, added, writeErr = rt.AddScopedRuleAtRevision(rule, expectedRevision)
+		return writeErr
+	})
+	if err != nil {
+		return session.SecurityState{}, false, err
+	}
+	return state, added, nil
+}
+
+// RevokeScopedRuleAtRevision removes one session grant with revision compare-and-write.
+func (s *Service) RevokeScopedRuleAtRevision(sessionID, clientID, ruleID string, expectedRevision uint64) (session.SecurityState, error) {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	var state session.SecurityState
+	err = s.WithSessionGuard(sessionID, func() error {
+		var writeErr error
+		state, writeErr = rt.RevokeScopedRuleAtRevision(ruleID, expectedRevision)
+		return writeErr
+	})
+	if err != nil {
+		return session.SecurityState{}, err
+	}
+	return state, nil
+}
+
+func (s *Service) RevokeScopedRule(sessionID, clientID, ruleID string) error {
+	rt, err := s.securityRuntime(sessionID)
+	if err != nil {
+		return err
+	}
+	return s.WithSessionGuard(sessionID, func() error {
+		return rt.RevokeScopedRule(ruleID)
+	})
+}
+
+func (s *Service) securityRuntime(sessionID string) (*runtimeagent.SessionRuntime, error) {
+	if sessionID == "" {
+		return nil, sessionNotFoundErr(sessionID)
+	}
+	rt := s.route(sessionID)
+	if rt == nil || rt.ID != sessionID {
+		return nil, sessionNotFoundErr(sessionID)
+	}
+	return rt, nil
 }
 
 // TrackedRequest 返回 (sessionID, requestID) 的已记账 RunHandle(幂等表按键直查

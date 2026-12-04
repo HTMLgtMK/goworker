@@ -9,6 +9,109 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestDefaultReviewerLimits(t *testing.T) {
+	cfg := ReviewerConfig{}.EffectiveLimits()
+	if cfg.TimeoutSeconds <= 0 || cfg.MaxInputBytes <= 0 || cfg.MaxOutputBytes <= 0 || cfg.MaxConcurrent <= 0 {
+		t.Fatalf("default reviewer limits must be positive: %+v", cfg)
+	}
+	partial := ReviewerConfig{MaxConcurrent: 3}
+	if got := partial.EffectiveLimits(); got != (ReviewerLimits{MaxConcurrent: 3}) {
+		t.Fatalf("partial limits silently defaulted: %+v", got)
+	}
+}
+
+func TestReviewerConfigDefaultsToUnconfiguredAndValidatesLimits(t *testing.T) {
+	cfg := Default()
+	if cfg.Reviewer.Configured() {
+		t.Fatal("default reviewer must not have an explicit provider configuration")
+	}
+	if err := cfg.Reviewer.Validate(); err != nil {
+		t.Fatalf("Validate unconfigured reviewer: %v", err)
+	}
+	if _, _, err := cfg.Reviewer.Resolve(); err == nil {
+		t.Fatal("Resolve unconfigured reviewer unexpectedly succeeded")
+	}
+
+	valid := ReviewerConfig{
+		Provider: ProviderConfig{
+			Type: ProviderTypeOpenAI, Endpoint: "https://review.example/v1",
+			Models: map[string]ModelConfig{
+				"review-model": {ContextWindow: 8192, Thinking: ProviderThinkingConfig{RequestMode: ThinkingRequestAuto, Effort: ThinkingEffortMedium}},
+			},
+		},
+		Model: "review-model", TimeoutSeconds: 10, MaxInputBytes: 4096, MaxOutputBytes: 128, MaxConcurrent: 2,
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("Validate configured reviewer: %v", err)
+	}
+	if !valid.Configured() {
+		t.Fatal("configured reviewer was treated as disabled")
+	}
+	resolvedProvider, resolvedModel, err := valid.Resolve()
+	if err != nil || resolvedProvider.Endpoint != "https://review.example/v1" || resolvedModel.ContextWindow != 8192 {
+		t.Fatalf("Resolve reviewer = %#v, %#v, %v", resolvedProvider, resolvedModel, err)
+	}
+	openAIWithoutModelDefaults := valid.Clone()
+	openAIWithoutModelDefaults.Provider.Models["review-model"] = ModelConfig{}
+	if err := openAIWithoutModelDefaults.Validate(); err != nil {
+		t.Fatalf("Validate OpenAI reviewer with omitted model defaults: %v", err)
+	}
+	defaultedModel := openAIWithoutModelDefaults.WithDefaults().Provider.Models["review-model"]
+	if defaultedModel.ContextWindow != defaultContextWindow || defaultedModel.Thinking.RequestMode != ThinkingRequestAuto || defaultedModel.Thinking.Effort != ThinkingEffortMedium {
+		t.Fatalf("reviewer model defaults = %+v", defaultedModel)
+	}
+
+	for name, mutate := range map[string]func(*ReviewerConfig){
+		"missing model":    func(c *ReviewerConfig) { c.Model = "missing" },
+		"missing endpoint": func(c *ReviewerConfig) { c.Provider.Endpoint = "" },
+		"missing anthropic credential": func(c *ReviewerConfig) {
+			c.Provider.Type = ProviderTypeAnthropic
+			c.Provider.AuthType = AnthropicAuthAPIKey
+			c.Provider.Models = map[string]ModelConfig{"review-model": {ContextWindow: 8192, MaxTokens: 1024}}
+			c.Provider.APIKey = ""
+		},
+		"zero timeout":         func(c *ReviewerConfig) { c.TimeoutSeconds = 0 },
+		"negative input limit": func(c *ReviewerConfig) { c.MaxInputBytes = -1 },
+		"zero output limit":    func(c *ReviewerConfig) { c.MaxOutputBytes = 0 },
+		"zero concurrency":     func(c *ReviewerConfig) { c.MaxConcurrent = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := valid.Clone()
+			mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("Validate() succeeded for invalid reviewer config")
+			}
+		})
+	}
+}
+
+func TestReviewerConfigCloneAndYAMLRoundtrip(t *testing.T) {
+	cfg := ReviewerConfig{
+		Provider: ProviderConfig{
+			Type: ProviderTypeOpenAI, Endpoint: "https://review.example/v1", APIKey: "review-secret",
+			Models: map[string]ModelConfig{"review-model": {ContextWindow: 8192, Thinking: ProviderThinkingConfig{RequestMode: ThinkingRequestAuto, Effort: ThinkingEffortMedium}}},
+		},
+		Model: "review-model", TimeoutSeconds: 10, MaxInputBytes: 4096, MaxOutputBytes: 128, MaxConcurrent: 2,
+	}
+	clone := cfg.Clone()
+	clone.Provider.Models["review-model"] = ModelConfig{ContextWindow: 1}
+	if cfg.Provider.Models["review-model"].ContextWindow != 8192 {
+		t.Fatal("Clone shares nested model map")
+	}
+
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("Marshal reviewer config: %v", err)
+	}
+	var decoded ReviewerConfig
+	if err := yaml.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("Unmarshal reviewer config: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, cfg) {
+		t.Fatalf("reviewer roundtrip = %#v, want %#v", decoded, cfg)
+	}
+}
+
 func TestDefaultLLMRegistry(t *testing.T) {
 	llm := DefaultLLM()
 	provider, model, err := llm.ResolveCurrent()

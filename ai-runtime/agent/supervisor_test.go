@@ -15,6 +15,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
+	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-sandbox"
 )
@@ -1501,7 +1502,11 @@ func TestStartRunInjectsRunContextValues(t *testing.T) {
 		}}
 	}
 
-	h, err := m.StartRun("ctx-inject", req, testRunCallbacks(&strings.Builder{}))
+	callbacks := testRunCallbacks(&strings.Builder{})
+	callbacks.Decide = func(req *hitl.InterruptRequest) hitl.Decision {
+		return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionApprove}
+	}
+	h, err := m.StartRun("ctx-inject", req, callbacks)
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}

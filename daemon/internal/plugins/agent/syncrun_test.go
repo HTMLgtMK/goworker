@@ -233,7 +233,7 @@ func TestHandleAgentBusyRejectedWhileRunInFlight(t *testing.T) {
 	}
 
 	// xgw 后台提交(持 lease):同一门禁,同样拒绝。
-	p.AcquireControl(sid, "conn-x")
+
 	_, _, err = p.StartRun(sid, "conn-x", "bg", "req-busy", model.RunToolOptions{})
 	if !errors.Is(err, runtimeagent.ErrRunActive) {
 		t.Fatalf("xgw StartRun while sync run in flight = %v, want ErrRunActive", err)

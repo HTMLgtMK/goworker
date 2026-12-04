@@ -457,13 +457,17 @@ func TestProvider_ReplaysThinkingAcrossAgentToolRound(t *testing.T) {
 	})
 
 	provider := newTestProvider(srv.URL)
-	agent := coreagent.NewAgent(provider, "system", []core.Tool{{
+	set, err := core.NewToolSet(nil, []core.Tool{{
 		Name:       "lookup",
 		Parameters: map[string]any{"type": "object"},
 		Execute: func(context.Context, map[string]any) (string, error) {
 			return "tool result", nil
 		},
-	}}, nil)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := coreagent.NewAgent(provider, "system", set, nil)
 	tokens, history, err := agent.Run(context.Background(), nil, "run tool")
 	if err != nil {
 		t.Fatalf("Run: %v", err)

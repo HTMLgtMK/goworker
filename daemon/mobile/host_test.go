@@ -72,6 +72,73 @@ func (c *collectCB) waitResponse(t *testing.T, id float64) map[string]any {
 	return nil
 }
 
+func TestHostDefaultApprovalSetRoundTrip(t *testing.T) {
+	descriptors, err := pluginregistry.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasAgent := false
+	for _, descriptor := range descriptors {
+		if descriptor.Name == "agent" {
+			hasAgent = true
+		}
+	}
+	if !hasAgent {
+		t.Skip("agent plugin not included in this build")
+	}
+	dir := t.TempDir()
+	t.Setenv("GOWORKER_CONFIG_DIR", dir)
+	cb := &collectCB{closed: make(chan string, 1)}
+	h, err := NewHost("", cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if err := h.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range []struct {
+		id    float64
+		frame string
+	}{
+		{1, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`},
+		{2, `{"jsonrpc":"2.0","id":2,"method":"x-goworker/capabilities","params":{}}`},
+		{3, `{"jsonrpc":"2.0","id":3,"method":"x-goworker/session/defaults/set","params":{"approvalMode":"auto"}}`},
+		{4, `{"jsonrpc":"2.0","id":4,"method":"x-goworker/session/defaults/get","params":{}}`},
+	} {
+		if err := h.Write([]byte(request.frame)); err != nil {
+			t.Fatal(err)
+		}
+		response := cb.waitResponse(t, request.id)
+		if response["error"] != nil {
+			t.Fatalf("request %v: %v", request.id, response)
+		}
+		result, ok := response["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("request %v: %v", request.id, response)
+		}
+		if request.id == 2 {
+			methods, _ := result["methods"].([]any)
+			found := false
+			for _, method := range methods {
+				if method == "x-goworker/session/defaults/set" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("set not advertised: %v", methods)
+			}
+		}
+		if request.id >= 3 && result["approvalMode"] != "auto" {
+			t.Fatalf("request %v: %v", request.id, result)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	if err != nil || !strings.Contains(string(data), "default_approval_mode: auto") {
+		t.Fatalf("persisted config: %s, %v", data, err)
+	}
+}
+
 // TestHostBridgeRoundTrip 经桥做真实协议往返：initialize → session/new。
 // Session 构造是惰性的（provider/LLM 到 prompt 才触网），本测试离线可跑。
 func TestHostBridgeRoundTrip(t *testing.T) {

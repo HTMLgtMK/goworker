@@ -30,7 +30,29 @@ llm:
 
     # 旧版单模型配置不再支持，请使用 current + models。
 
+# Auto 模式下需要复核的工具会发送到 reviewer。省略 reviewer 时，默认复用
+# 当前 Run 的聊天 provider/model，发起独立审查请求；并非禁用 reviewer。
+# bash 发送完整命令，MCP、设备等其他工具发送工具名、描述及完整参数；可能包含
+# 敏感数据，远端可能处理或留存，请先确认 endpoint 的数据政策。输入超限、故障、
+# 超时或无效输出均拒绝操作，不回退人工审批；硬拒绝和宿主边界不能被 reviewer 覆盖。
+# 可选地同时指定注册表中的 provider_name 和 model；模型须存在于该 provider 的 models。
+# 不配置限额时默认 15 秒、输入 4096 字节、输出 1024 字节、并发 2；自定义时四项均须为正数。
+# reviewer:
+#     provider_name: openai
+#     model: gpt-4o
+#     timeout_seconds: 15
+#     max_input_bytes: 4096
+#     max_output_bytes: 1024
+#     max_concurrent: 2
+
+session:
+    # 新 session 的默认审批模式：manual（默认）或 auto。
+    # 只影响创建后的新会话；已有会话继续使用各自保存的模式。
+    # default_approval_mode: manual
+
 sandbox:
+    # 旧全局策略入口，与 session approval mode (manual/accept_edits/auto) 不同，不会设置 session 模式。
+    # off 会绕过当前 Manual 所用的旧策略；Auto 的新引擎不继承该绕过。两者都不是 OS 隔离。
     # 沙箱模式：off | normal | auto | strict | readonly
     mode: normal
 

@@ -414,7 +414,7 @@ type blockingClientExecutor struct {
 func (e *blockingClientExecutor) Invoke(context.Context, string, []byte) (string, error) {
 	close(e.started)
 	<-e.release
-	return "stale failure", errors.New("old channel failed")
+	return "stale failure", errors.Join(ErrCapabilityConnectionClosed, errors.New("old channel failed"))
 }
 
 func TestSpecAwareInvokeFailureDoesNotInvalidateReplacement(t *testing.T) {
@@ -456,6 +456,9 @@ func TestSpecAwareInvokeFailureDoesNotInvalidateReplacement(t *testing.T) {
 	}
 	if replacement.calls != 0 {
 		t.Fatalf("replacement executor invoked %d times, want 0 for the in-flight call", replacement.calls)
+	}
+	if got, ok := r.Lookup("sess-rebind", "sys_x"); !ok || got != replacement {
+		t.Fatal("stale connection failure invalidated the replacement binding")
 	}
 }
 
@@ -817,11 +820,8 @@ func TestCapabilityWaitTimeoutClampedToToolCtxBudget(t *testing.T) {
 	}
 }
 
-// TestCapabilityInvokeFailureClassification(P4 评审 issue5):Invoke 失败按
-// 错误类别分流——context.Canceled/DeadlineExceeded(run 取消传播 / toolCtx
-// 60s 到点)不是「通道事实不可用」,跳过 Invalidate 直接上抛(健康绑定不得
-// 误失效);其余 Invoke 错误都可能发生在设备执行后响应丢失,失效绑定并立即上抛,
-// 绝不在当前工具调用中重试。无绑定时等待/重绑的行为由独立等待测试覆盖。
+// Only confirmed connection closure invalidates a binding. Any failed call is returned
+// without retry because the device may already have acted.
 func TestCapabilityInvokeFailureClassification(t *testing.T) {
 	specs := []ClientToolSpec{{Name: "sys_x", Schema: "{}"}}
 
@@ -858,9 +858,32 @@ func TestCapabilityInvokeFailureClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("Invoke error invalidates and returns without retry", func(t *testing.T) {
+	t.Run("business failure preserves all tools for subsequent calls", func(t *testing.T) {
 		r := NewCapabilityRegistry()
-		callErr := errors.New("connection lost after device action")
+		callErr := errors.New("device permission denied")
+		exec := &fakeClientExecutor{err: callErr}
+		r.BindConnection("sess-1", "conn-A", []string{"sys_x", "sys_y"}, exec)
+		tools := NewClientToolProxy(r, "sess-1", []ClientToolSpec{{Name: "sys_x"}, {Name: "sys_y"}}, 80*time.Millisecond)
+		ctx := withRunIdentity(context.Background(), "sess-1", "run-test")
+
+		if _, err := tools[0].Execute(ctx, nil); !errors.Is(err, callErr) {
+			t.Fatalf("first Execute error = %v, want original business error", err)
+		}
+		if exec.calls != 1 {
+			t.Fatalf("failed call invoked executor %d times, want 1", exec.calls)
+		}
+		exec.err = nil
+		exec.result = "recovered"
+		for _, tool := range tools {
+			if got, err := tool.Execute(ctx, nil); err != nil || got != "recovered" {
+				t.Fatalf("subsequent %s = (%q, %v), want recovered", tool.Name, got, err)
+			}
+		}
+	})
+
+	t.Run("closed connection invalidates and returns without retry", func(t *testing.T) {
+		r := NewCapabilityRegistry()
+		callErr := errors.Join(ErrCapabilityConnectionClosed, errors.New("connection lost after device action"))
 		exec := &fakeClientExecutor{err: callErr}
 		r.Bind("sess-1", "conn-A", []string{"sys_x"}, time.Minute, exec)
 		tools := NewClientToolProxy(r, "sess-1", specs, 80*time.Millisecond)
@@ -976,6 +999,9 @@ func waitToolCallUnbound(disconnect func(), toolResults *[]string) (cb RunCallba
 	done = make(chan struct{})
 	fired := false // 仅执行 goroutine 读写(EmitToken 单调用面)
 	cb = RunCallbacks{
+		Decide: func(req *hitl.InterruptRequest) hitl.Decision {
+			return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionApprove}
+		},
 		EmitToken: func(tok core.Token) {
 			if tok.Type == core.TokenTypeToolCall && tok.ToolCall.Function.Name == capToolName && !fired {
 				fired = true

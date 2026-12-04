@@ -28,7 +28,7 @@ func (p *AgentPlugin) collectTools(cfg *sandbox.Config, options runtimeagent.Too
 func (p *AgentPlugin) collectToolsWithResources(cfg *sandbox.Config, resources *sessionResources, options runtimeagent.ToolCollectionOptions) []core.Tool {
 	var tools []core.Tool
 	if !options.DisableDefaultTools {
-		tools = append(tools, runtimeagent.DefaultTools(cfg)...)
+		tools = append(tools, runtimeagent.DefaultTools(cfg, options.HostTools)...)
 	}
 
 	if p.hub != nil && p.hub.Tools != nil {

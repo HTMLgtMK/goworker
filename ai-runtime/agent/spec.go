@@ -27,12 +27,16 @@ type RunRequest struct {
 	// ToolSource 是本轮请求的连接级工具源（nil = 无）。
 	// 惰性调用：probe 发生在 Session.Run 收集工具的时机。
 	ToolSource func(ctx context.Context) []core.Tool
+
+	securitySnapshot *session.SecurityState
 }
 
 // ToolCollectionOptions controls which built-in tools are collected for a run.
 // The zero value preserves the normal tool set; request-scoped tools are independent.
 type ToolCollectionOptions struct {
 	DisableDefaultTools bool
+	// HostTools collects host-owned tools separately from request tool sources.
+	HostTools *core.HostToolCollector
 }
 
 type RenderKind string
@@ -57,12 +61,14 @@ type RunCallbacks struct {
 // Session 是一段会话：收敛会话状态（conversation/usage）与核心操作（Run/Compact/…）。
 // NewSession 创建会话（Init / /new 各一次）；/new 用新实例替换旧实例，旧会话状态随对象回收。
 type Session struct {
-	mu             sync.Mutex
-	conversation   []core.Message
-	usage          *core.UsageTracker
-	audit          *sandbox.AuditLogger    // 命令决策审计：配置开启 + 首次 Run 惰性打开，会话生命周期复用
-	workDir        string                  // 会话工作目录（SessionDeps.CWD 的运行时可变副本，锁内读写）
-	toolAllowRules []sandbox.ToolAllowRule // 会话级外部工具授权快照（锁内更新）
+	mu           sync.Mutex
+	conversation []core.Message
+	usage        *core.UsageTracker
+	audit        *sandbox.AuditLogger // 命令决策审计：配置开启 + 首次 Run 惰性打开，会话生命周期复用
+	workDir      string               // 会话工作目录（SessionDeps.CWD 的运行时可变副本，锁内读写）
+
+	securityMu    sync.Mutex
+	securityState session.SecurityState
 
 	// titleOnce is the default when the host does not provide a logical-session guard.
 	titleOnce sync.Once
@@ -87,24 +93,42 @@ type RunStateJournal interface {
 	AppendState(rec session.RunStateRecord) error
 }
 
+// SecurityStateStore persists approval mode and scoped grants for one logical session.
+type SecurityStateStore interface {
+	SecurityState() session.SecurityState
+	SetApprovalMode(session.ApprovalMode) error
+	AddScopedRule(session.ScopedRule) error
+	RevokeScopedRule(id string) error
+}
+
+// SecurityStateRevisionStore provides atomic compare-and-write security mutations.
+type SecurityStateRevisionStore interface {
+	SetApprovalModeAtRevision(expectedRevision uint64, mode session.ApprovalMode) error
+	AddScopedRuleAtRevision(rule session.ScopedRule, expectedRevision uint64) (bool, error)
+	RevokeScopedRuleAtRevision(id string, expectedRevision uint64) error
+}
+
 // SessionDeps 是会话构造输入包：插件级资源 + 本会话参数，Init 组装后每次 NewSession 复用。
 // 其余字段跨会话不变。可变资源（instructions）的装载在 plugin 层，这里只收最终值。
 type SessionDeps struct {
-	Config         *runtimeconfig.Config                             // Initial runtime configuration.
-	ConfigSnapshot func() *runtimeconfig.Config                      // Current global config; called once for each accepted run.
-	ValidateCWD    func(cwd string, cfg *runtimeconfig.Config) error // Revalidates an existing CWD against the immutable config snapshot used by this run.
-	AuditDir       string                                            // sandbox 审计落盘目录
-	CWD            string                                            // 会话工作目录（client 经 wire 声明、宿主校验后注入）；空 = 未声明，工具回退 cfg.AllowedWorkDir
-	Memory         *memory.Client                                    // nil = 禁用
+	InitialApprovalMode session.ApprovalMode                              // Initial mode for a newly created in-memory session.
+	Config              *runtimeconfig.Config                             // Initial runtime configuration.
+	ConfigSnapshot      func() *runtimeconfig.Config                      // Current global config; called once for each accepted run.
+	ValidateCWD         func(cwd string, cfg *runtimeconfig.Config) error // Revalidates an existing CWD against the immutable config snapshot used by this run.
+	AuditDir            string                                            // sandbox 审计落盘目录
+	CWD                 string                                            // 会话工作目录（client 经 wire 声明、宿主校验后注入）；空 = 未声明，工具回退 cfg.AllowedWorkDir
+	Memory              *memory.Client                                    // nil = 禁用
 	// CollectTools assembles built-in, plugin, and session resources for each run.
 	CollectTools         func(cfg *sandbox.Config, options ToolCollectionOptions) []core.Tool
-	NewProvider          func(cfg *runtimeconfig.Config) (core.Provider, error) // 按当前 default_provider 构造协议适配器
-	Instruction          *memory.InstructionSet                                 // 会话边界刷新（Init / /new 经 startSession 重载）
-	Store                ConversationStore                                      // nil = 持久化禁用（接口字段必须真 nil，typed-nil 会让禁用判断失效）
-	RunJournal           RunStateJournal                                        // nil = Run 状态不持久化（接口字段必须真 nil，typed-nil 陷阱同 Store）
-	RunEvents            EventJournal                                           // nil = 不启用事件流（P2+P3 的 daemon 不接线，openQuestion ④；P5 随 x-goworker 协议接入；接口字段必须真 nil，typed-nil 陷阱同 Store/RunJournal）
-	PersistAllowRule     func(sandbox.AllowRule) error                          // 持久化 bash allow_always 规则
-	PersistToolAllowRule func(sandbox.ToolAllowRule) error                      // 持久化外部工具 allow_always 规则
+	NewProvider          func(cfg *runtimeconfig.Config) (core.Provider, error)            // 按当前 default_provider 构造协议适配器
+	NewReviewer          func(cfg *runtimeconfig.Config) (middlewares.AutoReviewer, error) // 构造独立审查请求，可复用聊天 provider 配置
+	Instruction          *memory.InstructionSet                                            // 会话边界刷新（Init / /new 经 startSession 重载）
+	Store                ConversationStore                                                 // nil = 持久化禁用（接口字段必须真 nil，typed-nil 会让禁用判断失效）
+	SecurityStore        SecurityStateStore                                                // nil = session 安全状态不可持久化
+	RunJournal           RunStateJournal                                                   // nil = Run 状态不持久化（接口字段必须真 nil，typed-nil 陷阱同 Store）
+	RunEvents            EventJournal                                                      // nil = 不启用事件流（P2+P3 的 daemon 不接线，openQuestion ④；P5 随 x-goworker 协议接入；接口字段必须真 nil，typed-nil 陷阱同 Store/RunJournal）
+	PersistAllowRule     func(sandbox.AllowRule) error                                     // Deprecated: session approvals do not write global bash rules.
+	PersistToolAllowRule func(sandbox.ToolAllowRule) error                                 // Deprecated: session approvals do not write global tool rules.
 	// TitleStore 是标题中间件的持久化面（nil = 自动标题禁用）。中间件在 AfterAgent
 	// 点位提议一次，判断与写回都在中间件内完成；接口字段必须真 nil，typed-nil 会让
 	// 禁用判断失效。*session.Store 实现它。

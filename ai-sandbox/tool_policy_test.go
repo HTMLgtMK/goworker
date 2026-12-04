@@ -39,6 +39,27 @@ func TestNormalizeToolMetadata(t *testing.T) {
 	}
 }
 
+func TestNormalizeToolMetadataTracksRiskDeclarationValidity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		metadata  map[string]string
+		wantValid bool
+		wantLevel RiskLevel
+	}{
+		{name: "trimmed valid risk", metadata: map[string]string{ToolMetadataRiskLevel: " low "}, wantValid: true, wantLevel: RiskLow},
+		{name: "explicit unclassified risk", metadata: map[string]string{ToolMetadataRiskLevel: "unclassified"}, wantValid: true, wantLevel: RiskUnclassified},
+		{name: "missing risk", metadata: nil, wantLevel: RiskUnclassified},
+		{name: "invalid risk", metadata: map[string]string{ToolMetadataRiskLevel: "forged"}, wantLevel: RiskUnclassified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NormalizeToolMetadata(tc.metadata)
+			if got.RiskLevelValid != tc.wantValid || got.RiskLevel != tc.wantLevel {
+				t.Fatalf("NormalizeToolMetadata = %+v, want valid=%t level=%s", got, tc.wantValid, tc.wantLevel)
+			}
+		})
+	}
+}
+
 func TestNormalizeToolMetadataPreservesApprovalKey(t *testing.T) {
 	got := NormalizeToolMetadata(map[string]string{
 		"risk_level":          "medium",

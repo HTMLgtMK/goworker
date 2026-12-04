@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -16,11 +17,6 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
-
-// xgw.go implements FrontendHandler's x-goworker methods and connection cleanup.
-// Wire types and method names are defined in xproto.go. Control operations are
-// fenced by the source: lease validation and mutation happen under the same
-// per-session guard. run/get is read-only and needs no control lease.
 
 // newConnectionID 生成连接级稳定句柄:conn_ 前缀 + crypto/rand 8 字节 hex,
 // 形态对齐 ai-acp newSessionID 的 sess_%x(server.go:430-432)。熵不足是进程级
@@ -121,12 +117,27 @@ func (h *FrontendHandler) xgwCapabilities(context.Context, json.RawMessage) (any
 			Notifications: []string{},
 		}, nil
 	}
+	clientSupportsNotifications := h.clientSupportsSecurityNotifications()
 	registry.mu.RLock()
-	defer registry.mu.RUnlock()
-	return xgwprotocol.CapabilitiesResult{
-		Methods:       append([]string{}, registry.methods...),
-		Notifications: append([]string{}, registry.notifications...),
-	}, nil
+	methods := append([]string{}, registry.methods...)
+	notifications := append([]string{}, registry.notifications...)
+	registry.mu.RUnlock()
+	if !clientSupportsNotifications {
+		filtered := notifications[:0]
+		for _, notification := range notifications {
+			if notification != xgwprotocol.NotificationSessionSecurityUpdated {
+				filtered = append(filtered, notification)
+			}
+		}
+		notifications = filtered
+	}
+	return xgwprotocol.CapabilitiesResult{Methods: methods, Notifications: notifications}, nil
+}
+
+func (h *FrontendHandler) clientSupportsSecurityNotifications() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.clientSecurityNotifications
 }
 
 // registerXGWMethods installs daemon extensions before server.Start, only on
@@ -149,6 +160,21 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 		fh.registerXGWMethod(server, XMethodSessionAttach, fh.xgwSessionAttach)
 		fh.registerXGWMethod(server, XMethodSessionDetach, fh.xgwSessionDetach)
 		fh.registerXGWNotification(serverNotificationSessionEvents)
+		if fh.security != nil && fh.securityNotifications {
+			fh.registerXGWNotification(xgwprotocol.NotificationSessionSecurityUpdated)
+		}
+	}
+	if fh.legacyRules != nil {
+		fh.registerXGWMethod(server, XMethodLegacyRulesPreview, fh.xgwLegacyRulesPreview)
+	}
+	if fh.legacyRuleImporter != nil && fh.security != nil {
+		fh.registerXGWMethod(server, XMethodLegacyRulesImport, fh.xgwLegacyRulesImport)
+	}
+	if fh.security != nil {
+		fh.registerXGWMethod(server, XMethodSessionSecurityGet, fh.xgwSessionSecurityGet)
+		fh.registerXGWMethod(server, XMethodSessionSecuritySet, fh.xgwSessionSecuritySet)
+		fh.registerXGWMethod(server, XMethodSessionSecurityRulesList, fh.xgwSessionSecurityRulesList)
+		fh.registerXGWMethod(server, XMethodSessionSecurityRuleRevoke, fh.xgwSessionSecurityRuleRevoke)
 	}
 	if fh.multi != nil {
 		fh.registerXGWMethod(server, XMethodSessionArchive, fh.xgwSessionArchive)
@@ -164,6 +190,12 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 	}
 	if fh.sessions != nil {
 		fh.registerXGWMethod(server, XMethodSessionModes, fh.xgwSessionModes)
+		if _, ok := fh.sessions.(defaultApprovalModeSource); ok {
+			fh.registerXGWMethod(server, xgwprotocol.MethodSessionDefaultsGet, fh.xgwSessionDefaultsGet)
+		}
+	}
+	if writer, ok := fh.sessions.(defaultApprovalModeWriter); ok && fh.providerWriteAllowed && writer.DefaultApprovalModeWriteAvailable() {
+		fh.registerXGWMethod(server, xgwprotocol.MethodSessionDefaultsSet, fh.xgwSessionDefaultsSet)
 	}
 	if fh.commands != nil {
 		fh.registerXGWMethod(server, XMethodCommandsList, fh.xgwCommandsList)
@@ -173,12 +205,29 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 
 const serverNotificationSessionEvents = XMethodSessionEvents
 
+const agentSessionSecurityUpdatedEvent = "session.security.updated"
+
+func supportsSessionSecurityNotifications(capabilities protocol.ClientCapabilities) bool {
+	capability, ok := capabilities.Get(xgwprotocol.SessionSecurityNotificationsCapabilityKey)
+	if !ok {
+		return false
+	}
+	data, err := json.Marshal(capability)
+	if err != nil {
+		return false
+	}
+	var declared struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(data, &declared); err != nil {
+		return false
+	}
+	return declared.Version == xgwprotocol.SessionSecurityVersion
+}
+
 // xgw.go implements FrontendHandler's x-goworker methods and connection cleanup.
 // Public wire names and types live in daemon/xgoworker/protocol.
 
-// xgwRunStart validates the request ID and delegates lease fencing, submission, and
-// idempotency to RunControlSource. StartRun is intentionally detached from the request context:
-// disconnecting the caller does not cancel an accepted background run.
 func (h *FrontendHandler) xgwRunStart(ctx context.Context, params json.RawMessage) (any, error) {
 	if h.runs == nil {
 		return nil, xgwNotAvailableError(XMethodRunStart)
@@ -205,8 +254,6 @@ func (h *FrontendHandler) xgwRunStart(ctx context.Context, params json.RawMessag
 	return XRunStartResult{RunID: runID, State: state}, nil
 }
 
-// xgwRunGet returns run state, latest event sequence, and replay integrity without requiring
-// a control lease. Unknown runs map to -32000; non-complete replay must not be treated as history.
 func (h *FrontendHandler) xgwRunGet(_ context.Context, params json.RawMessage) (any, error) {
 	if h.runs == nil {
 		return nil, xgwNotAvailableError(XMethodRunGet)
@@ -222,10 +269,6 @@ func (h *FrontendHandler) xgwRunGet(_ context.Context, params json.RawMessage) (
 	return XRunGetResult{State: state, LatestSeq: latestSeq, ReplayIntegrity: replayIntegrity}, nil
 }
 
-// xgwRunCancel 处理 x-goworker/run/cancel:runs.CancelRun(req.SessionID,
-// h.connectionID, …)——fencing 同 run/start(校验内移 source)。
-// accepted=true 仅表示取消请求已被接受;Run 的实际终态异步收敛(经 run/get
-// 或 session/events 观察),本响应不等待。
 func (h *FrontendHandler) xgwRunCancel(_ context.Context, params json.RawMessage) (any, error) {
 	if h.runs == nil {
 		return nil, xgwNotAvailableError(XMethodRunCancel)
@@ -240,9 +283,141 @@ func (h *FrontendHandler) xgwRunCancel(_ context.Context, params json.RawMessage
 	return XRunCancelResult{Accepted: true}, nil
 }
 
-// xgwSessionArchive archives a session under the management gate and its control lease.
-// Active runs make the request transiently busy; bound sessions remain bound but become
-// read-only. Archival is idempotent and irreversible.
+func (h *FrontendHandler) xgwLegacyRulesPreview(_ context.Context, params json.RawMessage) (any, error) {
+	var req XLegacyRulesPreviewParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodLegacyRulesPreview, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodLegacyRulesPreview, err)
+	}
+	if h.legacyRules == nil {
+		return nil, xgwError("x-goworker: %s not supported: backend has no legacy rules preview capability", XMethodLegacyRulesPreview)
+	}
+	candidates, err := h.legacyRules.PreviewLegacyRules(req.SessionID, h.connectionID)
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodLegacyRulesPreview, err)
+	}
+	return XLegacyRulesPreviewResult{
+		Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID, Candidates: candidates,
+	}, nil
+}
+
+func (h *FrontendHandler) xgwLegacyRulesImport(_ context.Context, params json.RawMessage) (any, error) {
+	var req xgwprotocol.XLegacyRulesImportParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodLegacyRulesImport, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodLegacyRulesImport, err)
+	}
+	if h.legacyRuleImporter == nil || h.security == nil {
+		return nil, xgwError("x-goworker: %s not supported: backend has no legacy rules import capability", XMethodLegacyRulesImport)
+	}
+	state, imported, err := h.legacyRuleImporter.ImportLegacyRules(req.SessionID, h.connectionID, *req.ExpectedRevision, req.RuleIDs)
+	if err != nil {
+		if len(imported) > 0 {
+			processed := make([]string, 0, len(imported))
+			for _, result := range imported {
+				processed = append(processed, result.SourceRuleID)
+			}
+			return nil, xgwError("%s: %v; processed source rule IDs %s before failure, refresh session security rules", XMethodLegacyRulesImport, err, strings.Join(processed, ", "))
+		}
+		return nil, xgwError("%s: %v", XMethodLegacyRulesImport, err)
+	}
+	return xgwprotocol.XLegacyRulesImportResult{
+		Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID,
+		Revision: state.Revision, Imported: imported,
+	}, nil
+}
+
+func (h *FrontendHandler) xgwSessionSecurityGet(_ context.Context, params json.RawMessage) (any, error) {
+	var req XSessionSecurityGetParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityGet, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityGet, err)
+	}
+	state, err := h.security.GetSecurityState(req.SessionID, h.connectionID)
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodSessionSecurityGet, err)
+	}
+	persistenceAvailable := false // Unknown sources must not claim durable security state.
+	if source, ok := h.security.(interface{ SecurityPersistenceAvailable(string) bool }); ok {
+		persistenceAvailable = source.SecurityPersistenceAvailable(req.SessionID)
+	}
+	return XSessionSecurityGetResult{
+		Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID,
+		ApprovalMode: SessionApprovalMode(state.ApprovalMode), Revision: state.Revision,
+		PersistenceAvailable: persistenceAvailable, Rules: xgwSecurityRules(state.Rules),
+	}, nil
+}
+
+func (h *FrontendHandler) xgwSessionSecuritySet(_ context.Context, params json.RawMessage) (any, error) {
+	var req XSessionSecuritySetParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecuritySet, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecuritySet, err)
+	}
+	if req.ApprovalMode == xgwprotocol.SessionApprovalModeAcceptEdits {
+		return nil, xgwError("%s: approval mode %q is not supported", XMethodSessionSecuritySet, req.ApprovalMode)
+	}
+	state, err := h.security.SetApprovalModeAtRevision(req.SessionID, h.connectionID, *req.ExpectedRevision, session.ApprovalMode(req.ApprovalMode))
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodSessionSecuritySet, err)
+	}
+	return XSessionSecuritySetResult{Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID, ApprovalMode: SessionApprovalMode(state.ApprovalMode), Revision: state.Revision}, nil
+}
+
+func (h *FrontendHandler) xgwSessionSecurityRulesList(_ context.Context, params json.RawMessage) (any, error) {
+	var req XSessionSecurityRulesListParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityRulesList, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityRulesList, err)
+	}
+	state, err := h.security.GetSecurityState(req.SessionID, h.connectionID)
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodSessionSecurityRulesList, err)
+	}
+	return XSessionSecurityRulesListResult{Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID, Revision: state.Revision, Rules: xgwSecurityRules(state.Rules)}, nil
+}
+
+func (h *FrontendHandler) xgwSessionSecurityRuleRevoke(_ context.Context, params json.RawMessage) (any, error) {
+	var req XSessionSecurityRuleRevokeParams
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityRuleRevoke, err)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecurityRuleRevoke, err)
+	}
+	state, err := h.security.RevokeScopedRuleAtRevision(req.SessionID, h.connectionID, req.RuleID, *req.ExpectedRevision)
+	if err != nil {
+		return nil, xgwError("%s: %v", XMethodSessionSecurityRuleRevoke, err)
+	}
+	return XSessionSecurityRuleRevokeResult{Version: xgwprotocol.SessionSecurityVersion, SessionID: req.SessionID, RuleID: req.RuleID, Revision: state.Revision}, nil
+}
+
+func xgwSecurityRules(rules []session.ScopedRule) []XSessionSecurityRule {
+	result := make([]XSessionSecurityRule, 0, len(rules))
+	for _, rule := range rules {
+		origin := xgwprotocol.SessionSecurityRuleOriginManual
+		if rule.Origin == session.ScopedRuleOriginLegacyImport {
+			origin = xgwprotocol.SessionSecurityRuleOriginLegacyImport
+		}
+		result = append(result, XSessionSecurityRule{
+			ID: rule.ID, Origin: origin, SourceRuleID: rule.SourceRuleID,
+			ToolID: rule.ToolID, Scope: append(json.RawMessage(nil), rule.Scope...),
+			Risk: rule.Risk, Effects: append([]string(nil), rule.Effects...), CreatedAt: rule.CreatedAt,
+		})
+	}
+	return result
+}
+
 func (h *FrontendHandler) xgwSessionArchive(_ context.Context, params json.RawMessage) (any, error) {
 	if h.multi == nil {
 		return nil, xgwNotAvailableError(XMethodSessionArchive)
@@ -286,7 +461,6 @@ func (h *FrontendHandler) xgwSessionTitleGet(_ context.Context, params json.RawM
 
 const maxSessionTitleRunes = 80
 
-// xgwSessionTitleSet applies a manual rename through the optional, lease-fenced source.
 func (h *FrontendHandler) xgwSessionTitleSet(_ context.Context, params json.RawMessage) (any, error) {
 	if h.titleSource == nil {
 		return nil, xgwNotAvailableError(XMethodSessionTitleSet)
@@ -311,8 +485,6 @@ func (h *FrontendHandler) xgwSessionTitleSet(_ context.Context, params json.RawM
 	return XSessionTitleSetResult{Updated: true}, nil
 }
 
-// xgwSessionTitleGenerate generates a title on demand through the optional,
-// lease-fenced generator source.
 func (h *FrontendHandler) xgwSessionTitleGenerate(_ context.Context, params json.RawMessage) (any, error) {
 	if h.titleGenerator == nil {
 		return nil, xgwNotAvailableError(XMethodSessionTitleGenerate)
@@ -360,9 +532,6 @@ func (h *FrontendHandler) xgwCommandsList(_ context.Context, _ json.RawMessage) 
 	return XCommandsResult{Commands: availableCommandsFromDomain(h.commands())}, nil
 }
 
-// xgwApprovalRespond validates the decision wire value, then delegates atomic lease,
-// ownership, and submission checks to ResolveApproval. The server-recorded approval owner
-// must match the requested session; request IDs and first-valid-decision semantics are source-owned.
 func (h *FrontendHandler) xgwApprovalRespond(_ context.Context, params json.RawMessage) (any, error) {
 	if h.runs == nil {
 		return nil, xgwNotAvailableError(XMethodApprovalRespond)
@@ -381,9 +550,9 @@ func (h *FrontendHandler) xgwApprovalRespond(_ context.Context, params json.RawM
 	return XApprovalRespondResult{Accepted: true}, nil
 }
 
-// xgwSessionAttach prepares a subscription outside h.mu, then commits it under the lock.
-// Control-mode subscription replacement and lease acquisition commit atomically; Close uses
-// the same lock. Brief overlap may deliver duplicate sequence ranges, so clients deduplicate by seq.
+// xgwSessionAttach prepares the subscription outside h.mu, then commits its lifecycle
+// reference and replacement under the connection's close barrier. Clients deduplicate
+// by sequence because successive subscriptions can briefly overlap.
 func (h *FrontendHandler) xgwSessionAttach(ctx context.Context, params json.RawMessage) (any, error) {
 	if h.runs == nil {
 		return nil, xgwNotAvailableError(XMethodSessionAttach)
@@ -395,15 +564,13 @@ func (h *FrontendHandler) xgwSessionAttach(ctx context.Context, params json.RawM
 	if err := json.Unmarshal(params, &req); err != nil {
 		return nil, xgwError("%s: invalid params: %v", XMethodSessionAttach, err)
 	}
-	mode, err := xgwAttachMode(req.Mode)
-	if err != nil {
+	if _, err := xgwAttachMode(req.Mode); err != nil {
 		return nil, err
 	}
 	if !h.waitDeviceTools(ctx) {
 		return nil, protocol.ErrClosed
 	}
 
-	// Prepare the subscription before changing existing subscription or lease state.
 	res, err := h.runs.SubscribeEvents(req.SessionID, req.AfterSeq)
 	if err != nil {
 		return nil, xgwError("%s: %v", XMethodSessionAttach, err)
@@ -416,19 +583,17 @@ func (h *FrontendHandler) xgwSessionAttach(ctx context.Context, params json.RawM
 		h.preCommitHook()
 	}
 
-	// 提交阶段(生命周期屏障):closed 检查 → 换入新句柄 → (control)取
-	// lease,同一 h.mu 临界区内完成——对并发 detach/Close 是单事务:表内恒恰一
-	// 「现任」句柄,且订阅提交与 lease 获取同生同死。临界区纯原子,无中途解锁。
 	sub := &xgwSubscription{sub: res.Subscription, done: make(chan struct{})}
 	h.mu.Lock()
 	if h.closed {
-		// closed 屏障:Close 已置位(其清表已发生过或正在进行),本请求拒绝,
-		// 绝不复活订阅与 lease。刚建立的订阅契约经 Close 收掉(订阅未入表、泵
-		// 未启动,无 handler 侧残留)——失败回滚只动本请求自建的订阅,不动
-		// lease(回滚不夺原持有者的租约)。
 		h.mu.Unlock()
 		_ = res.Subscription.Close()
 		return nil, xgwError("%s: connection closed", XMethodSessionAttach)
+	}
+	if lifecycle, ok := h.runs.(model.SessionAttachmentLifecycle); ok && !lifecycle.RetainSessionAttachment(req.SessionID, h.connectionID, res.Runtime) {
+		h.mu.Unlock()
+		_ = res.Subscription.Close()
+		return nil, xgwError("%s: session unavailable", XMethodSessionAttach)
 	}
 	h.bindDeviceToolsLocked(req.SessionID)
 	if h.subs == nil {
@@ -436,14 +601,6 @@ func (h *FrontendHandler) xgwSessionAttach(ctx context.Context, params json.RawM
 	}
 	old := h.subs[req.SessionID]
 	h.subs[req.SessionID] = sub
-	// 控制权变更与订阅提交同一临界区(订阅准备成功后才 Acquire/接管,失败
-	// 路径绝不夺走原持有者的 lease;closed 置位后一律拒绝,Close 返回后
-	// 不会有新的 lease 获取——AcquireControl 内部取 source 侧本会话的 session
-	// lease,锁序 h.mu→session lease 单向,与 Close 侧同向,无环)。
-	tookOver := false
-	if mode == XAttachModeControl {
-		tookOver = h.runs.AcquireControl(req.SessionID, h.connectionID)
-	}
 	h.mu.Unlock()
 	if old != nil {
 		old.stop()
@@ -453,7 +610,7 @@ func (h *FrontendHandler) xgwSessionAttach(ctx context.Context, params json.RawM
 	// Attach returns the subscription's active-run snapshot, latest sequence, and replay
 	// integrity. latestSeq is descriptive only; clients advance cursors only after applying
 	// events. Unknown prior history or sticky write failures mean replay is not complete.
-	resp := XSessionAttachResult{LatestSeq: res.LatestSeq, ReplayIntegrity: res.ReplayIntegrity, TookOver: tookOver}
+	resp := XSessionAttachResult{LatestSeq: res.LatestSeq, ReplayIntegrity: res.ReplayIntegrity}
 	if res.CurrentRun != nil {
 		resp.CurrentRun = &XSessionAttachRun{RunID: res.CurrentRun.RunID, State: res.CurrentRun.State}
 	}
@@ -465,6 +622,7 @@ func (h *FrontendHandler) xgwSessionAttach(ctx context.Context, params json.RawM
 // deferred cleanup removes only this subscription handle, not a replacement.
 func (h *FrontendHandler) pumpSessionEvents(sessionID string, sub *xgwSubscription, ch <-chan session.SessionEvent, sink xgwEventSink) {
 	defer h.clearSub(sessionID, sub)
+	defer sub.stop()
 	for {
 		// 优先检查 cancel:done 已关就不碰通道(避免 select 双就绪时随机选中
 		// 收事件,把换代后残存缓冲发出去)。
@@ -485,13 +643,38 @@ func (h *FrontendHandler) pumpSessionEvents(sessionID string, sub *xgwSubscripti
 				return
 			default:
 			}
-			if err := sink.Notify(XMethodSessionEvents, ev); err != nil {
+			if err := h.notifySessionEvent(sessionID, ev, sink); err != nil {
 				return
 			}
 		case <-sub.done:
 			return
 		}
 	}
+}
+
+func (h *FrontendHandler) notifySessionEvent(sessionID string, ev session.SessionEvent, sink xgwEventSink) error {
+	if ev.Type != agentSessionSecurityUpdatedEvent {
+		return sink.Notify(XMethodSessionEvents, ev)
+	}
+	if !h.securityNotifications || !h.clientSupportsSecurityNotifications() {
+		return nil
+	}
+
+	var update struct {
+		SessionID string `json:"sessionId"`
+		Revision  uint64 `json:"revision"`
+	}
+	if err := json.Unmarshal(ev.Payload, &update); err != nil {
+		slog.Warn("acp: ignore malformed session security invalidation", "session", sessionID, "err", err)
+		return nil
+	}
+	if update.SessionID != sessionID || ev.SessionID != sessionID || update.Revision == 0 {
+		slog.Warn("acp: ignore mismatched session security invalidation", "session", sessionID, "event_session", ev.SessionID, "payload_session", update.SessionID, "revision", update.Revision)
+		return nil
+	}
+	return sink.Notify(xgwprotocol.NotificationSessionSecurityUpdated, xgwprotocol.XSessionSecurityUpdatedNotification{
+		Version: xgwprotocol.SessionSecurityVersion, SessionID: sessionID, Revision: update.Revision,
+	})
 }
 
 // clearSub 是泵退出自清(调用方为 pumpSessionEvents 的 defer):仅当表内仍是
@@ -502,12 +685,12 @@ func (h *FrontendHandler) clearSub(sessionID string, sub *xgwSubscription) {
 	defer h.mu.Unlock()
 	if cur, ok := h.subs[sessionID]; ok && cur == sub {
 		delete(h.subs, sessionID)
+		if lifecycle, ok := h.runs.(model.SessionAttachmentLifecycle); ok {
+			lifecycle.ReleaseSessionAttachment(sessionID, h.connectionID)
+		}
 	}
 }
 
-// xgwSessionDetach removes the subscription and, in control mode, releases its lease under
-// h.mu, serializing the pair with attach commits and Close. The lock prevents a concurrent
-// attach from restoring a lease after detach; repeated detach is harmless.
 func (h *FrontendHandler) xgwSessionDetach(_ context.Context, params json.RawMessage) (any, error) {
 	if h.runs == nil {
 		return nil, xgwNotAvailableError(XMethodSessionDetach)
@@ -516,15 +699,16 @@ func (h *FrontendHandler) xgwSessionDetach(_ context.Context, params json.RawMes
 	if err := json.Unmarshal(params, &req); err != nil {
 		return nil, xgwError("%s: invalid params: %v", XMethodSessionDetach, err)
 	}
-	mode, err := xgwAttachMode(req.Mode)
-	if err != nil {
+	if _, err := xgwAttachMode(req.Mode); err != nil {
 		return nil, err
 	}
 	h.mu.Lock()
 	sub := h.subs[req.SessionID]
 	delete(h.subs, req.SessionID)
-	if mode == XAttachModeControl {
-		h.runs.ReleaseControl(req.SessionID, h.connectionID)
+	if sub != nil {
+		if lifecycle, ok := h.runs.(model.SessionAttachmentLifecycle); ok {
+			lifecycle.ReleaseSessionAttachment(req.SessionID, h.connectionID)
+		}
 	}
 	h.mu.Unlock()
 	if sub != nil {
@@ -535,10 +719,6 @@ func (h *FrontendHandler) xgwSessionDetach(_ context.Context, params json.RawMes
 	return XSessionDetachResult{Detached: true}, nil
 }
 
-// Close marks the connection closed and removes subscriptions under h.mu, then stops their
-// pumps and releases all leases, binding registrations, and tool capabilities. Lock order is
-// h.mu → the source's per-session guard; attach commits share h.mu, so after Close returns no
-// subscription or lease can be resurrected.
 func (h *FrontendHandler) Close() {
 	h.mu.Lock()
 	h.closed = true
@@ -556,8 +736,11 @@ func (h *FrontendHandler) Close() {
 	if probeCancel != nil {
 		probeCancel()
 	}
-	for _, sub := range subs {
+	for sessionID, sub := range subs {
 		sub.stop()
+		if lifecycle, ok := h.runs.(model.SessionAttachmentLifecycle); ok {
+			lifecycle.ReleaseSessionAttachment(sessionID, h.connectionID)
+		}
 	}
 	if h.runs != nil {
 		h.runs.ReleaseConnection(h.connectionID)

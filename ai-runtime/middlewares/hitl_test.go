@@ -13,7 +13,9 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
-	"github.com/tinguo/goworker/ai-sandbox"
+	"github.com/tinguo/goworker/ai-runtime/hosttools"
+	"github.com/tinguo/goworker/ai-runtime/session"
+	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
 
 type captureEmitter struct {
@@ -57,11 +59,16 @@ func pushDecisionFor(decisions chan hitl.Decision, em *captureEmitter, d hitl.De
 
 func newToolEvent(name string, args map[string]any) (*core.BeforeToolEvent, *captureEmitter) {
 	em := &captureEmitter{ids: make(chan string, 8)}
+	toolDef := core.Tool{Name: name}
+	if name == "bash" {
+		toolDef = hosttools.DefaultBashTool(nil)
+	}
 	return &core.BeforeToolEvent{
-		Ctx:  context.Background(),
-		Tool: &core.ToolCall{ID: "t1", Type: "function", Function: core.ToolCallFunction{Name: name}},
-		Emit: em,
-		Args: args,
+		Ctx:     context.Background(),
+		Tool:    &core.ToolCall{ID: "t1", Type: "function", Function: core.ToolCallFunction{Name: name}},
+		ToolDef: &toolDef,
+		Emit:    em,
+		Args:    args,
 	}, em
 }
 
@@ -175,40 +182,98 @@ func TestHITL_MCPAllowedInAutoMode(t *testing.T) {
 	}
 }
 
-func TestHITL_AllowAlwaysPersistsRuleBeforeExecution(t *testing.T) {
-	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
-	decisions := make(chan hitl.Decision, 1)
-	var saved sandbox.AllowRule
-	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithAllowAlways(func(rule sandbox.AllowRule) error {
-		saved = rule
-		return nil
-	}))
-	ev, em := newToolEvent("bash", map[string]any{"command": "git push origin main"})
-	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
-
-	mw.OnBeforeTool(ev)
-
-	if ev.Abort != nil {
-		t.Fatalf("allow_always should execute after persistence, abort=%v", ev.Abort)
+func TestHITL_LegacyPolicyUsesEntryDefinition(t *testing.T) {
+	tool := core.Tool{
+		Name: "external_write",
+		Metadata: map[string]string{
+			sandbox.ToolMetadataRequiresPermission: "true",
+			sandbox.ToolMetadataRiskLevel:          "critical",
+		},
+		Execute: func(context.Context, map[string]any) (string, error) { return "", nil },
 	}
-	if len(saved.MatchTokens) == 0 || saved.MaxRisk == 0 {
-		t.Fatalf("saved rule = %+v, want normalized command and risk", saved)
+	set := testToolSet(t, nil, []core.Tool{tool})
+	entry, _ := set.Lookup(tool.Name)
+	for _, metadata := range []map[string]string{
+		{},
+		{sandbox.ToolMetadataRequiresPermission: "true", sandbox.ToolMetadataRiskLevel: "low"},
+	} {
+		cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "strict"})
+		mw := NewHITLMiddleware(*cfg, nil)
+		ev, _ := newToolEvent(tool.Name, nil)
+		ev.Entry = entry
+		ev.ToolDef.Metadata = metadata
+		mw.OnBeforeTool(ev)
+		if ev.Abort == nil {
+			t.Fatalf("legacy policy allowed tool with modified metadata %v", metadata)
+		}
 	}
 }
 
-func TestHITL_AllowAlwaysPersistenceFailureRejects(t *testing.T) {
+func TestHITL_ForceHumanNeverOffersOrAcceptsAllowAlways(t *testing.T) {
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
 	decisions := make(chan hitl.Decision, 1)
-	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithAllowAlways(func(sandbox.AllowRule) error {
-		return errors.New("save failed")
+	persisted := false
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithToolAllowAlways(func(sandbox.ToolAllowRule) error {
+		persisted = true
+		return nil
 	}))
-	ev, em := newToolEvent("bash", map[string]any{"command": "git push origin main"})
+	ev, em := newToolEvent("external_write", map[string]any{"value": "x"})
+	ev.ToolDef = &core.Tool{Name: "external_write", Metadata: map[string]string{
+		sandbox.ToolMetadataRiskLevel:          "critical",
+		sandbox.ToolMetadataRequiresPermission: "true",
+		sandbox.ToolMetadataAllowAlwaysKey:     "external-write",
+		"permission_policy":                    "always_hitl",
+	}}
 	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
-
 	mw.OnBeforeTool(ev)
 
+	req, ok := interruptFor(t, em.tokens, "external_write")
+	if !ok {
+		t.Fatal("force-human tool should emit an interrupt")
+	}
+	if !req.ForceHITL {
+		t.Fatal("interrupt did not preserve force-human policy")
+	}
 	if ev.Abort == nil {
-		t.Fatal("allow_always persistence failure must reject execution")
+		t.Fatal("force-human tool must reject an allow_always response from a stale client")
+	}
+	if persisted {
+		t.Fatal("force-human allow_always response persisted a rule")
+	}
+}
+
+func TestHITL_BashAllowAlwaysUnavailableUntilScopedPersistence(t *testing.T) {
+	for _, command := range []string{
+		"git push origin main",
+		"touch a; echo safe",
+	} {
+		t.Run(command, func(t *testing.T) {
+			cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
+			decisions := make(chan hitl.Decision, 1)
+			persisted := false
+			mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithAllowAlways(func(sandbox.AllowRule) error {
+				persisted = true
+				return nil
+			}))
+			ev, em := newToolEvent("bash", map[string]any{"command": command})
+			pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
+
+			mw.OnBeforeTool(ev)
+
+			req, ok := interruptFor(t, em.tokens, "bash")
+			if !ok {
+				t.Fatal("risky bash should trigger an interrupt")
+			}
+			if req.AllowAlways || req.AllowAlwaysPersistable || req.AllowAlwaysScopeTrusted {
+				t.Fatalf("legacy global persistence must not advertise allow_always: %+v", req)
+			}
+			if ev.Abort == nil {
+				t.Fatal("stale allow_always decision must reject until scoped persistence exists")
+			}
+			if persisted {
+				t.Fatal("legacy global persistence callback must not be invoked")
+			}
+		})
 	}
 }
 
@@ -505,12 +570,12 @@ func TestHITL_NilDecisionProviderRejectsMarkedTool(t *testing.T) {
 	}
 }
 
-func TestHITL_ExternalAllowAlwaysPersistsStableRuleAndBypassesNextCall(t *testing.T) {
+func TestHITL_ExternalAllowAlwaysKeyDoesNotProveTrustedScope(t *testing.T) {
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
 	decisions := make(chan hitl.Decision, 1)
-	var saved sandbox.ToolAllowRule
-	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithToolAllowAlways(func(rule sandbox.ToolAllowRule) error {
-		saved = rule
+	persisted := false
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithToolAllowAlways(func(sandbox.ToolAllowRule) error {
+		persisted = true
 		return nil
 	}))
 
@@ -518,38 +583,27 @@ func TestHITL_ExternalAllowAlwaysPersistsStableRuleAndBypassesNextCall(t *testin
 	ev.ToolDef.Metadata[sandbox.ToolMetadataAllowAlwaysKey] = "custom-operation"
 	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
 	mw.OnBeforeTool(ev)
-	if ev.Abort != nil {
-		t.Fatalf("approved external tool aborted: %+v", ev.Abort)
+	if ev.Abort == nil {
+		t.Fatal("external allow_always must fail closed without a trusted scope")
 	}
-	if saved.Key != "custom-operation" || saved.MaxRisk != sandbox.RiskElevated {
-		t.Fatalf("saved rule = %+v", saved)
-	}
-	if strings.Contains(saved.Desc, "secret") {
-		t.Fatal("tool arguments must not be persisted in rule")
-	}
-	if _, ok := interruptFor(t, em.tokens, "custom_operation"); !ok {
-		t.Fatal("first call should emit an interrupt")
+	if persisted {
+		t.Fatal("untrusted external scope must not be persisted")
 	}
 	req, ok := interruptFor(t, em.tokens, "custom_operation")
-	if !ok || req.AllowAlwaysKey != "custom-operation" {
-		t.Fatalf("interrupt allow_always_key = %q, want custom-operation", req.AllowAlwaysKey)
+	if !ok {
+		t.Fatal("external tool should emit an interrupt")
 	}
-
-	next, nextEmitter := newSysToolEvent("custom_operation", map[string]any{"secret": "different"}, "elevated")
-	next.ToolDef.Metadata[sandbox.ToolMetadataAllowAlwaysKey] = "custom-operation"
-	mw.OnBeforeTool(next)
-	if next.Abort != nil {
-		t.Fatalf("matching external rule should bypass HITL: %+v", next.Abort)
-	}
-	if _, ok := interruptFor(t, nextEmitter.tokens, "custom_operation"); ok {
-		t.Fatal("matching external rule must not emit interrupt")
+	if req.AllowAlwaysScopeTrusted {
+		t.Fatal("client-declared allow_always_key must not be marked as a trusted scope")
 	}
 }
 
-func TestHITL_ExternalAllowAlwaysPersistenceFailureRejects(t *testing.T) {
+func TestHITL_ExternalAllowAlwaysRejectsBeforePersistence(t *testing.T) {
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
 	decisions := make(chan hitl.Decision, 1)
+	persisted := false
 	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithToolAllowAlways(func(sandbox.ToolAllowRule) error {
+		persisted = true
 		return errors.New("save failed")
 	}))
 	ev, em := newSysToolEvent("custom_operation", nil, "elevated")
@@ -558,7 +612,39 @@ func TestHITL_ExternalAllowAlwaysPersistenceFailureRejects(t *testing.T) {
 
 	mw.OnBeforeTool(ev)
 	if ev.Abort == nil {
-		t.Fatal("external allow_always persistence failure must reject")
+		t.Fatal("external allow_always without trusted scope must reject")
+	}
+	if persisted {
+		t.Fatal("untrusted external scope reached the persistence handler")
+	}
+}
+
+func TestHITL_LegacyGlobalPersistenceDoesNotAdvertiseAllowAlways(t *testing.T) {
+	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
+	decisions := make(chan hitl.Decision, 1)
+	persisted := false
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithToolAllowAlways(func(sandbox.ToolAllowRule) error {
+		persisted = true
+		return nil
+	}))
+	ev, em := newSysToolEvent("custom_operation", map[string]any{"path": "/workspace/file"}, "elevated")
+	ev.ToolDef.Metadata[sandbox.ToolMetadataAllowAlwaysKey] = "custom-operation"
+	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
+
+	mw.OnBeforeTool(ev)
+
+	req, ok := interruptFor(t, em.tokens, "custom_operation")
+	if !ok {
+		t.Fatal("permission-gated tool should emit an interrupt")
+	}
+	if req.AllowAlways || req.AllowAlwaysPersistable || req.AllowAlwaysScopeTrusted || req.AllowAlwaysKey != "" {
+		t.Fatalf("legacy global persistence or untrusted metadata advertised session authorization: %+v", req)
+	}
+	if ev.Abort == nil {
+		t.Fatal("stale allow_always response must reject without a session-scoped capability")
+	}
+	if persisted {
+		t.Fatal("session allow_always must not fall back to legacy global persistence")
 	}
 }
 
@@ -576,6 +662,66 @@ func TestHITL_ExternalAllowAlwaysCannotBypassStrictMode(t *testing.T) {
 	if ev.Abort == nil {
 		t.Fatal("strict mode must reject despite matching external rule")
 	}
+}
+
+func TestHITL_BashApproveAlwaysPersistsSessionRuleBeforeExecution(t *testing.T) {
+	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
+	decisions := make(chan hitl.Decision, 1)
+	var persisted session.ScopedRule
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionAllowAlways(func(rule session.ScopedRule) error {
+		persisted = rule
+		return nil
+	}))
+	mw, _, toolDef := withTestSessionPolicy(t, mw)
+	ev, em := newToolEvent("bash", map[string]any{"command": "git push origin main"})
+	ev.ToolDef = toolDef
+	ev.Entry, _ = mw.toolSet.Lookup("bash")
+	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
+	mw.OnBeforeTool(ev)
+
+	if ev.Abort != nil {
+		t.Fatalf("persisted session rule should allow the approved command: %+v", ev.Abort)
+	}
+	if persisted.ID == "" || persisted.ToolID != "bash" || persisted.Risk == "" || len(persisted.Effects) == 0 {
+		t.Fatalf("persisted scoped rule is incomplete: %+v", persisted)
+	}
+	req, ok := interruptFor(t, em.tokens, "bash")
+	if !ok {
+		t.Fatal("risky command should emit an interrupt")
+	}
+	if !req.AllowAlways || !req.AllowAlwaysPersistable || !req.AllowAlwaysScopeTrusted {
+		t.Fatalf("persistent session capability was not advertised: %+v", req)
+	}
+}
+
+func TestHITL_BashApproveAlwaysRejectsWhenSessionPersistenceFails(t *testing.T) {
+	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
+	decisions := make(chan hitl.Decision, 1)
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionAllowAlways(func(session.ScopedRule) error {
+		return errors.New("disk full")
+	}))
+	mw, _, toolDef := withTestSessionPolicy(t, mw)
+	ev, em := newToolEvent("bash", map[string]any{"command": "git push origin main"})
+	ev.ToolDef = toolDef
+	ev.Entry, _ = mw.toolSet.Lookup("bash")
+	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApproveAlways})
+	mw.OnBeforeTool(ev)
+
+	if ev.Abort == nil {
+		t.Fatal("failed session persistence must block the current tool")
+	}
+}
+
+func withTestSessionPolicy(t *testing.T, mw *HITLMiddleware) (*HITLMiddleware, *core.ToolSet, *core.Tool) {
+	t.Helper()
+	snapshot, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeManual, nil, nil)
+	if err != nil {
+		t.Fatalf("NewPolicySnapshot: %v", err)
+	}
+	tool := hosttools.DefaultBashTool(nil)
+	hostTools := testToolSet(t, []core.Tool{tool}, nil)
+	WithSessionPolicy(snapshot, func(context.Context) (string, string, bool) { return "session-1", "run-1", true }, nil, hostTools)(mw)
+	return mw, hostTools, &tool
 }
 
 func TestHITL_ToolAllowRuleMatchesStableKeyAndRisk(t *testing.T) {

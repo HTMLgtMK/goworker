@@ -103,9 +103,10 @@ func TestSessionCWDConcurrentUpdates(t *testing.T) {
 // 为空回退现行为」的回退分支保持原语义。
 func TestDefaultToolsBashRunsInConfiguredWorkDir(t *testing.T) {
 	dir := t.TempDir()
-	tools := DefaultTools(&sandbox.Config{AllowedWorkDir: dir})
+	collector := &core.HostToolCollector{}
+	DefaultTools(&sandbox.Config{AllowedWorkDir: dir}, collector)
 	var bash func(context.Context, map[string]any) (string, error)
-	for _, tl := range tools {
+	for _, tl := range collector.Tools() {
 		if tl.Name == "bash" {
 			bash = tl.Execute
 		}
@@ -152,7 +153,7 @@ func TestDefaultToolsReadAnchorsRelativePath(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("anchored"), 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
-	tools := DefaultTools(&sandbox.Config{AllowedWorkDir: dir})
+	tools := DefaultTools(&sandbox.Config{AllowedWorkDir: dir}, &core.HostToolCollector{})
 	var read func(context.Context, map[string]any) (string, error)
 	for _, tl := range tools {
 		if tl.Name == "read_file" {

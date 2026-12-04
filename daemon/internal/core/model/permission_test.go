@@ -51,13 +51,61 @@ func TestPermissionFromInterrupt_FallsBackToToolName(t *testing.T) {
 	}
 }
 
-func TestPermissionFromInterrupt_OffersOnceAndAlwaysForBash(t *testing.T) {
-	got := PermissionFromInterrupt(&hitl.InterruptRequest{ID: "req-3", ToolName: "bash", Command: "ls", AllowAlways: true})
+func TestPermissionFromInterrupt_OffersOnceAndAlwaysForPersistableBashRule(t *testing.T) {
+	got := PermissionFromInterrupt(&hitl.InterruptRequest{
+		ID:                      "req-3",
+		ToolName:                "bash",
+		Command:                 "ls",
+		AllowAlways:             true,
+		AllowAlwaysPersistable:  true,
+		AllowAlwaysScopeTrusted: true,
+	})
 	if len(got.Options) != 3 {
 		t.Fatalf("options = %d, want 3", len(got.Options))
 	}
 	if got.Options[0].Kind != "allow_once" || got.Options[1].Kind != "reject_once" || got.Options[2].Kind != "allow_always" {
 		t.Errorf("option order = %+v, want allow_once, reject_once, allow_always", got.Options)
+	}
+}
+
+func TestPermissionFromInterrupt_OffersNoAlwaysWithoutPersistableTrustedScope(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  hitl.InterruptRequest
+	}{
+		{
+			name: "persistence unavailable",
+			req: hitl.InterruptRequest{
+				ToolName:                "bash",
+				AllowAlways:             true,
+				AllowAlwaysScopeTrusted: true,
+			},
+		},
+		{
+			name: "scope untrusted",
+			req: hitl.InterruptRequest{
+				ToolName:               "custom_write",
+				AllowAlwaysKey:         "client-declared-key",
+				AllowAlwaysPersistable: true,
+			},
+		},
+		{
+			name: "force human",
+			req: hitl.InterruptRequest{
+				ToolName:                "bash",
+				AllowAlways:             true,
+				AllowAlwaysPersistable:  true,
+				AllowAlwaysScopeTrusted: true,
+				ForceHITL:               true,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PermissionFromInterrupt(&tc.req)
+			if len(got.Options) != 2 || got.Options[0].Kind != "allow_once" || got.Options[1].Kind != "reject_once" {
+				t.Fatalf("options = %+v, want allow_once and reject_once only", got.Options)
+			}
+		})
 	}
 }
 
@@ -73,40 +121,58 @@ func TestPermissionFromInterrupt_OffersNoAlwaysForMCP(t *testing.T) {
 	}
 }
 
-func TestPermissionFromInterrupt_OffersAlwaysForExternalCapability(t *testing.T) {
+func TestPermissionFromInterrupt_DoesNotTrustExternalAllowAlwaysKey(t *testing.T) {
 	got := PermissionFromInterrupt(&hitl.InterruptRequest{
 		ID:             "req-3c",
 		ToolName:       "mcp_write",
 		AllowAlwaysKey: "mcp_filesystem_write",
 	})
-	if len(got.Options) != 3 {
-		t.Fatalf("options = %d, want 3", len(got.Options))
+	if len(got.Options) != 2 {
+		t.Fatalf("options = %d, want 2", len(got.Options))
 	}
-	if got.Options[2].Kind != "allow_always" {
-		t.Errorf("last option = %+v, want allow_always", got.Options[2])
+}
+
+func TestPermissionFromInterrupt_OffersAlwaysForTrustedPersistableExternalScope(t *testing.T) {
+	got := PermissionFromInterrupt(&hitl.InterruptRequest{
+		ID:                      "req-3d",
+		ToolName:                "mcp_write",
+		AllowAlwaysKey:          "mcp_filesystem_write",
+		AllowAlwaysPersistable:  true,
+		AllowAlwaysScopeTrusted: true,
+	})
+	if len(got.Options) != 3 || got.Options[2].Kind != "allow_always" {
+		t.Fatalf("options = %+v, want allow_always after once/reject", got.Options)
 	}
 }
 
 func TestPermissionFromInterrupt_UsesCapabilitiesAcrossToolKinds(t *testing.T) {
 	cases := []struct {
 		name        string
-		toolName    string
-		allowAlways bool
-		allowKey    string
+		req         hitl.InterruptRequest
 		wantOptions int
 	}{
-		{name: "bash capability", toolName: "bash", allowAlways: true, wantOptions: 3},
-		{name: "mcp without capability", toolName: "mcp_write", wantOptions: 2},
-		{name: "sys stable key", toolName: "sys_notify", allowKey: "sys_notify", wantOptions: 3},
-		{name: "custom stable key", toolName: "custom_write", allowKey: "custom-write", wantOptions: 3},
+		{
+			name: "bash capability",
+			req: hitl.InterruptRequest{
+				ToolName: "bash", AllowAlways: true, AllowAlwaysPersistable: true, AllowAlwaysScopeTrusted: true,
+			},
+			wantOptions: 3,
+		},
+		{name: "mcp without capability", req: hitl.InterruptRequest{ToolName: "mcp_write"}, wantOptions: 2},
+		{
+			name:        "external key without trusted scope",
+			req:         hitl.InterruptRequest{ToolName: "sys_notify", AllowAlwaysKey: "sys_notify"},
+			wantOptions: 2,
+		},
+		{
+			name:        "custom key without trusted scope",
+			req:         hitl.InterruptRequest{ToolName: "custom_write", AllowAlwaysKey: "custom-write"},
+			wantOptions: 2,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := PermissionFromInterrupt(&hitl.InterruptRequest{
-				ToolName:       tc.toolName,
-				AllowAlways:    tc.allowAlways,
-				AllowAlwaysKey: tc.allowKey,
-			})
+			got := PermissionFromInterrupt(&tc.req)
 			if len(got.Options) != tc.wantOptions {
 				t.Fatalf("options = %d, want %d: %+v", len(got.Options), tc.wantOptions, got.Options)
 			}

@@ -42,6 +42,22 @@ func TestPermissionResponse_WireShapeMatchesACP(t *testing.T) {
 	}
 }
 
+func TestPermissionFeedbackWireShape(t *testing.T) {
+	content := "请先说明风险"
+	response := PermissionResponse{Outcome: PermissionOutcome{Outcome: "selected", OptionID: "reject_once", Content: &content}}
+	data, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `{"outcome":{"outcome":"selected","optionId":"reject_once","content":"请先说明风险"}}` {
+		t.Fatalf("unexpected wire response: %s", data)
+	}
+	var decoded PermissionResponse
+	if err := json.Unmarshal(data, &decoded); err != nil || decoded.Outcome.Content == nil || *decoded.Outcome.Content != content {
+		t.Fatalf("decoded = %+v, err = %v", decoded, err)
+	}
+}
+
 // 反方向：解析对端发来的规范形状，selected 必须读得出 optionId。
 func TestPermissionResponse_DecodesACPShape(t *testing.T) {
 	var resp PermissionResponse

@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 
+	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/session"
 )
 
-// Event subscription and lease acquisition are separate operations. ACP coordinates
-// both for control attaches, so a failed subscription cannot mutate the lease.
+// ACP commits event subscriptions and their lifecycle references together.
 
 // EventSubscription exposes the read-only event stream and its cancellation handle.
 // Consumers observe closure when the context, subscriber, or hub terminates.
@@ -33,6 +33,9 @@ type AttachResult struct {
 	ReplayIntegrity string
 	CurrentRun      *RunSnapshot
 	Subscription    EventSubscription
+	// Runtime identifies the exact instance that owns Subscription. It is used only
+	// to validate lifecycle retention and is not part of the wire response.
+	Runtime *runtimeagent.SessionRuntime
 }
 
 // hubSubscription adapts the SDK hub channel and cancellation function to
@@ -81,6 +84,7 @@ func (s *Service) SubscribeEvents(sessionID string, afterSeq uint64) (AttachResu
 		LatestSeq:       hub.LatestSeq(),
 		ReplayIntegrity: hub.ReplayIntegrity(),
 		Subscription:    &hubSubscription{ch: ch, cancel: cancel},
+		Runtime:         rt,
 	}
 	if run := rt.Active(); run != nil {
 		res.CurrentRun = &RunSnapshot{RunID: run.ID, State: string(run.State())}

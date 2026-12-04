@@ -46,8 +46,8 @@ type Option func(*applicationOptions)
 
 // WithACPConnection serves ACP over an already-established full-duplex
 // connection, such as a mobile pipe. A nil connection leaves the default Unix
-// socket transport in place. Provider writes over injected connections are denied
-// unless WithACPProviderWriteAuthorizer explicitly grants them.
+// socket transport in place. Global config writes over injected connections are
+// denied unless WithACPProviderWriteAuthorizer explicitly grants them.
 func WithACPConnection(conn io.ReadWriteCloser) Option {
 	return func(options *applicationOptions) {
 		if conn != nil {
@@ -57,8 +57,9 @@ func WithACPConnection(conn io.ReadWriteCloser) Option {
 }
 
 // WithACPProviderWriteAuthorizer injects the per-connection authorization policy
-// for daemon-wide provider mutations. The callback receives the server-generated
-// connection ID. A nil callback restores transport defaults: trusted Unix local
+// for global config writes, including providers and the default approval mode.
+// The callback receives the server-generated connection ID. A nil callback restores
+// transport defaults: trusted Unix local
 // connections are allowed; injected/unknown transports are denied.
 func WithACPProviderWriteAuthorizer(authorizer acpservice.ProviderWriteAuthorizer) Option {
 	return func(options *applicationOptions) {

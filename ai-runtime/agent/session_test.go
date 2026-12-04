@@ -219,29 +219,88 @@ func (e *interruptIDEmitter) Emit(_ context.Context, tok core.Token) {
 	}
 }
 
-func TestSessionToolAllowRulesSnapshotAndRefresh(t *testing.T) {
+func TestSessionDoesNotActivateLegacyGlobalToolAllowRules(t *testing.T) {
+	cfg := runtimeconfig.Default()
+	cfg.Sandbox.AllowRules = []sandbox.AllowRuleConfig{{Match: "git push", MaxRisk: "reserved"}}
+	cfg.Sandbox.ToolAllowRules = []sandbox.ToolAllowRuleConfig{{Key: "legacy-write", MaxRisk: "reserved"}}
+	sandboxCfg := sessionSandboxConfig(cfg)
+	if len(sandboxCfg.AllowRules) != 0 || len(sandboxCfg.ToolAllowRules) != 0 {
+		t.Fatalf("session policy inherited legacy global rules: %+v", sandboxCfg)
+	}
+	decisions := make(chan hitl.Decision, 1)
+	mw := middlewares.NewHITLMiddleware(*sandboxCfg, hitl.NewChannelDecisionProvider(decisions))
+	em := &interruptIDEmitter{ids: make(chan string, 1)}
+	ev := &core.BeforeToolEvent{
+		Ctx:  context.Background(),
+		Tool: &core.ToolCall{ID: "call-legacy", Function: core.ToolCallFunction{Name: "external_write"}},
+		ToolDef: &core.Tool{
+			Name: "external_write",
+			Metadata: map[string]string{
+				sandbox.ToolMetadataRiskLevel:          "elevated",
+				sandbox.ToolMetadataRequiresPermission: "true",
+				sandbox.ToolMetadataAllowAlwaysKey:     "legacy-write",
+			},
+		},
+		Emit: em,
+	}
+	go func() {
+		select {
+		case id := <-em.ids:
+			decisions <- hitl.Decision{InterruptID: id, Type: hitl.DecisionReject}
+		case <-time.After(5 * time.Second):
+		}
+	}()
+	mw.OnBeforeTool(ev)
+	if ev.Abort == nil {
+		t.Fatal("legacy global rule bypassed current-session HITL")
+	}
+}
+
+func TestSessionMiddlewareChainPlacesHITLAfterBeforeToolHooks(t *testing.T) {
+	cfg := runtimeconfig.Default()
+	s := NewSession(SessionDeps{Config: cfg})
+	set, err := core.NewToolSet(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mws := s.buildMiddlewareChain(RunCallbacks{}, &captureProvider{}, sessionSandboxConfig(cfg), cfg, make(chan hitl.Decision, 1), &runErrorCapture{}, sandbox.PolicySnapshot{}, nil, false, false, set)
+	found := false
+	for _, mw := range mws {
+		if _, ok := mw.(*middlewares.HITLMiddleware); ok {
+			if found {
+				t.Fatal("multiple HITL middlewares")
+			}
+			found = true
+			continue
+		}
+		if _, ok := mw.(core.BeforeTool); ok && found {
+			t.Fatalf("before-tool middleware %q runs after HITL", mw.Name())
+		}
+	}
+	if !found {
+		t.Fatal("HITL middleware missing")
+	}
+}
+
+func TestSessionDoesNotUseLegacyGlobalAllowAlwaysPersistence(t *testing.T) {
 	cfg := runtimeconfig.Default()
 	persisted := 0
+	securityStore := newMemorySecurityStore()
 	s := NewSession(SessionDeps{
-		Config: cfg,
+		Config:        cfg,
+		SecurityStore: securityStore,
 		PersistToolAllowRule: func(sandbox.ToolAllowRule) error {
 			persisted++
 			return nil
 		},
 	})
-	if got := s.toolAllowRulesSnapshot(); len(got) != 0 {
-		t.Fatalf("initial tool rule snapshot = %+v, want empty", got)
-	}
 	cfg.Sandbox.ToolAllowRules = append(cfg.Sandbox.ToolAllowRules, sandbox.ToolAllowRuleConfig{Key: "config-only", MaxRisk: "reserved"})
-	if got := s.toolAllowRulesSnapshot(); len(got) != 0 {
-		t.Fatalf("session snapshot changed through config mutation: %+v", got)
-	}
 
 	provider := &captureProvider{}
-	sandboxCfg := sandbox.NewFromConfig(&cfg.Sandbox)
+	sandboxCfg := sessionSandboxConfig(cfg)
 	decisions := make(chan hitl.Decision, 1)
-	mws := s.buildMiddlewareChain(RunCallbacks{}, provider, sandboxCfg, cfg, decisions, &runErrorCapture{})
-	mw := mws[0].(*middlewares.HITLMiddleware)
+	mws := s.buildMiddlewareChain(RunCallbacks{}, provider, sandboxCfg, cfg, decisions, &runErrorCapture{}, sandbox.PolicySnapshot{}, nil, false, false, func() *core.ToolSet { set, _ := core.NewToolSet(nil, nil); return set }())
+	mw := mws[len(mws)-1].(*middlewares.HITLMiddleware)
 	em := &interruptIDEmitter{ids: make(chan string, 1)}
 	ev := &core.BeforeToolEvent{
 		Ctx:  context.Background(),
@@ -266,15 +325,14 @@ func TestSessionToolAllowRulesSnapshotAndRefresh(t *testing.T) {
 		}
 	}()
 	mw.OnBeforeTool(ev)
-	if ev.Abort != nil {
-		t.Fatalf("allow_always aborted: %+v", ev.Abort)
+	if ev.Abort == nil {
+		t.Fatal("allow_always for client-declared scope must reject")
 	}
-	if persisted != 1 {
-		t.Fatalf("persist calls = %d, want 1", persisted)
+	if persisted != 0 {
+		t.Fatalf("persist calls = %d, want 0 for untrusted scope", persisted)
 	}
-	got := s.toolAllowRulesSnapshot()
-	if len(got) != 1 || got[0].Key != "custom-write" || got[0].MaxRisk != sandbox.RiskElevated {
-		t.Fatalf("refreshed session snapshot = %+v", got)
+	if rules := s.SecurityState().Rules; len(rules) != 0 {
+		t.Fatalf("session security store changed without a trusted resource scope: %+v", rules)
 	}
 }
 

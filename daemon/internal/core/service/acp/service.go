@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	aiacp "github.com/tinguo/goworker/ai-acp"
+	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
 // HandlerFactory creates the protocol-level handler for one accepted
@@ -204,6 +205,9 @@ func (s *Service) accept(conn io.ReadWriteCloser) {
 	var serverOptions []aiacp.ServerOption
 	if frontend, ok := handler.(*FrontendHandler); ok {
 		serverOptions = append(serverOptions, frontendSessionLifecycleOptions(frontend)...)
+		if frontend.security != nil {
+			serverOptions = append(serverOptions, aiacp.WithAgentCapability(xgwprotocol.XSessionSecurityCapability{}))
+		}
 	}
 	// Caller options run last so an explicit nil adapter can disable a
 	// capability that the handler's static interface would otherwise expose.
@@ -228,10 +232,7 @@ func (s *Service) accept(conn io.ReadWriteCloser) {
 
 	server.Start()
 	<-server.Done()
-	// 连接退出钩子(P5-7):server 读循环已结束,断开即释放本连接在 daemon 侧的
-	// 状态(control lease 归还;addPeer 失败的提前 return 不经过此路径——该
-	// handler 从未服务,Close 钩子的幂等语义也不受影响)。仅对实现钩子的
-	// handler 调用(测试桩/简化壳零感知)。
+	// Release the connection’s subscriptions, session references, and capabilities.
 	if closer, ok := handler.(connectionCloser); ok {
 		closer.Close()
 	}

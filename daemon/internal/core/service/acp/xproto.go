@@ -9,20 +9,26 @@ import (
 )
 
 const (
-	XMethodCapabilities         = xgwprotocol.MethodCapabilities
-	XMethodRunStart             = xgwprotocol.MethodRunStart
-	XMethodRunGet               = xgwprotocol.MethodRunGet
-	XMethodRunCancel            = xgwprotocol.MethodRunCancel
-	XMethodApprovalRespond      = xgwprotocol.MethodApprovalRespond
-	XMethodSessionAttach        = xgwprotocol.MethodSessionAttach
-	XMethodSessionDetach        = xgwprotocol.MethodSessionDetach
-	XMethodSessionEvents        = xgwprotocol.NotificationSessionEvents
-	XMethodSessionArchive       = xgwprotocol.MethodSessionArchive
-	XMethodSessionTitleGet      = xgwprotocol.MethodSessionTitleGet
-	XMethodSessionTitleSet      = xgwprotocol.MethodSessionTitleSet
-	XMethodSessionTitleGenerate = xgwprotocol.MethodSessionTitleGenerate
-	XMethodSessionModes         = xgwprotocol.MethodSessionModes
-	XMethodCommandsList         = xgwprotocol.MethodCommandsList
+	XMethodCapabilities              = xgwprotocol.MethodCapabilities
+	XMethodRunStart                  = xgwprotocol.MethodRunStart
+	XMethodRunGet                    = xgwprotocol.MethodRunGet
+	XMethodRunCancel                 = xgwprotocol.MethodRunCancel
+	XMethodApprovalRespond           = xgwprotocol.MethodApprovalRespond
+	XMethodSessionAttach             = xgwprotocol.MethodSessionAttach
+	XMethodSessionDetach             = xgwprotocol.MethodSessionDetach
+	XMethodSessionEvents             = xgwprotocol.NotificationSessionEvents
+	XMethodSessionArchive            = xgwprotocol.MethodSessionArchive
+	XMethodSessionTitleGet           = xgwprotocol.MethodSessionTitleGet
+	XMethodSessionTitleSet           = xgwprotocol.MethodSessionTitleSet
+	XMethodSessionTitleGenerate      = xgwprotocol.MethodSessionTitleGenerate
+	XMethodSessionModes              = xgwprotocol.MethodSessionModes
+	XMethodCommandsList              = xgwprotocol.MethodCommandsList
+	XMethodSessionSecurityGet        = xgwprotocol.MethodSessionSecurityGet
+	XMethodSessionSecuritySet        = xgwprotocol.MethodSessionSecuritySet
+	XMethodSessionSecurityRulesList  = xgwprotocol.MethodSessionSecurityRulesList
+	XMethodSessionSecurityRuleRevoke = xgwprotocol.MethodSessionSecurityRuleRevoke
+	XMethodLegacyRulesPreview        = xgwprotocol.MethodLegacyRulesPreview
+	XMethodLegacyRulesImport         = xgwprotocol.MethodLegacyRulesImport
 
 	XProviderMethodList   = xgwprotocol.ProviderMethodList
 	XProviderMethodDetail = xgwprotocol.ProviderMethodDetail
@@ -59,6 +65,18 @@ type XSessionTitleGenerateParams = xgwprotocol.XSessionTitleGenerateParams
 type XSessionTitleGenerateResult = xgwprotocol.XSessionTitleGenerateResult
 type XSessionModesResult = xgwprotocol.XSessionModesResult
 type XCommandsResult = xgwprotocol.XCommandsResult
+type XSessionSecurityGetParams = xgwprotocol.XSessionSecurityGetParams
+type XSessionSecurityGetResult = xgwprotocol.XSessionSecurityGetResult
+type XSessionSecuritySetParams = xgwprotocol.XSessionSecuritySetParams
+type XSessionSecuritySetResult = xgwprotocol.XSessionSecuritySetResult
+type XSessionSecurityRulesListParams = xgwprotocol.XSessionSecurityRulesListParams
+type XSessionSecurityRulesListResult = xgwprotocol.XSessionSecurityRulesListResult
+type XSessionSecurityRuleRevokeParams = xgwprotocol.XSessionSecurityRuleRevokeParams
+type XSessionSecurityRuleRevokeResult = xgwprotocol.XSessionSecurityRuleRevokeResult
+type XLegacyRulesPreviewParams = xgwprotocol.XLegacyRulesPreviewParams
+type XLegacyRulesPreviewResult = xgwprotocol.XLegacyRulesPreviewResult
+type XSessionSecurityRule = xgwprotocol.XSessionSecurityRule
+type SessionApprovalMode = xgwprotocol.SessionApprovalMode
 type XCommand = xgwprotocol.XCommand
 type SessionModeChoice = xgwprotocol.SessionModeChoice
 

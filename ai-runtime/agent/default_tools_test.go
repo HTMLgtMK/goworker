@@ -10,7 +10,16 @@ import (
 )
 
 func TestDefaultToolsReadWriteStillWork(t *testing.T) {
-	tools := DefaultTools(nil)
+	collector := &core.HostToolCollector{}
+	tools := DefaultTools(nil, collector)
+	set, err := core.NewToolSet(collector.Tools(), tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bash, ok := set.Lookup("bash")
+	if !ok || !bash.IsHost() {
+		t.Fatal("DefaultTools bash is not registered as a host tool")
+	}
 	tm := make(map[string]core.Tool, len(tools))
 	for _, tl := range tools {
 		tm[tl.Name] = tl
@@ -30,7 +39,7 @@ func TestDefaultToolsReadWriteStillWork(t *testing.T) {
 
 // TestReadFileNegativeOffset 回归：LLM 传负 offset 时不应 panic（slice 负索引）。
 func TestReadFileNegativeOffset(t *testing.T) {
-	tools := DefaultTools(nil)
+	tools := DefaultTools(nil, &core.HostToolCollector{})
 	tm := make(map[string]core.Tool, len(tools))
 	for _, tl := range tools {
 		tm[tl.Name] = tl

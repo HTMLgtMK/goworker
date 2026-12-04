@@ -113,17 +113,6 @@ func waitForRunStatus(t *testing.T, s *Service, sid, runID, want string) (string
 func TestServiceStartRunFencing(t *testing.T) {
 	s, _ := newTestService(t, fixedProvider{content: "svc-done"})
 
-	// fencing:未持有的连接一律拒绝,且不入幂等表。
-	if _, _, err := s.StartRun("current", "conn-other", "req-fenced", runtimeagent.RunRequest{Input: "hello"}, runtimeagent.RunCallbacks{}); !errors.Is(err, ErrControlLeaseLost) {
-		t.Fatalf("StartRun without lease err = %v, want ErrControlLeaseLost", err)
-	}
-	if _, tracked := s.TrackedRequest("current", "req-fenced"); tracked {
-		t.Fatal("fenced StartRun recorded an idempotency entry (拒绝路径不得入表)")
-	}
-	if s.AcquireControl("current", "conn-A") {
-		t.Fatal("test setup: fresh acquire must not report takeover")
-	}
-
 	runID, state, err := s.StartRun("current", "conn-A", "req-1", runtimeagent.RunRequest{Input: "hello"}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
@@ -148,9 +137,6 @@ func TestServiceStartRunFencing(t *testing.T) {
 func TestServiceStartRunIdempotency(t *testing.T) {
 	s, _ := newTestService(t, fixedProvider{content: "svc-idem"})
 
-	if s.AcquireControl("current", "conn-A") {
-		t.Fatal("test setup: fresh acquire must not report takeover")
-	}
 	id1, _, err := s.StartRun("current", "conn-A", "req-dup", runtimeagent.RunRequest{Input: "q"}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun #1: %v", err)
@@ -198,12 +184,6 @@ func TestServiceStartRunIdempotency(t *testing.T) {
 func TestServiceCancelRun(t *testing.T) {
 	s, _ := newTestService(t, fixedProvider{content: "svc-cancel"})
 
-	if err := s.CancelRun("current", "conn-other", "run-x"); !errors.Is(err, ErrControlLeaseLost) {
-		t.Fatalf("CancelRun without lease err = %v, want ErrControlLeaseLost", err)
-	}
-	if s.AcquireControl("current", "conn-A") {
-		t.Fatal("test setup: fresh acquire must not report takeover")
-	}
 	if err := s.CancelRun("current", "conn-A", "run-missing"); !errors.Is(err, runtimeagent.ErrRunNotFound) {
 		t.Fatalf("CancelRun unknown run err = %v, want ErrRunNotFound", err)
 	}
@@ -220,11 +200,8 @@ func TestServiceResolveApprovalOwnership(t *testing.T) {
 	s, rt := newTestService(t, fixedProvider{content: "svc-approval"})
 	sid := rt.ID
 
-	if s.AcquireControl(sid, "conn-A") {
-		t.Fatal("test setup: fresh acquire must not report takeover")
-	}
-	if err := s.ResolveApproval(sid, "conn-other", "req-x", hitl.Decision{Type: hitl.DecisionApprove}); !errors.Is(err, ErrControlLeaseLost) {
-		t.Fatalf("ResolveApproval without lease err = %v, want ErrControlLeaseLost", err)
+	if err := s.ResolveApproval(sid, "conn-other", "req-x", hitl.Decision{Type: hitl.DecisionApprove}); !errors.Is(err, runtimeagent.ErrApprovalUnknown) {
+		t.Fatalf("ResolveApproval unknown request err = %v", err)
 	}
 	if err := s.ResolveApproval("bogus", "conn-A", "req-x", hitl.Decision{Type: hitl.DecisionApprove}); !errors.Is(err, runtimeagent.ErrSessionNotFound) {
 		t.Fatalf("ResolveApproval unknown session err = %v, want ErrSessionNotFound", err)
@@ -272,31 +249,13 @@ func TestServiceResolveApprovalOwnership(t *testing.T) {
 
 // TestServiceLeaseControls:Service 的 lease 四操作与注册表语义一致(接管/持有/
 // 按会话释放/断连收口),守卫语义与 WithControl 校验共用同一判定。
-func TestServiceLeaseControls(t *testing.T) {
-	s, _ := newTestService(t, fixedProvider{content: "svc-lease"})
-
-	if s.AcquireControl("sess", "conn-A") {
-		t.Fatal("fresh acquire must not report takeover")
-	}
-	if !s.HoldControl("sess", "conn-A") {
-		t.Fatal("conn-A should hold the lease")
-	}
-	if !s.AcquireControl("sess", "conn-B") {
-		t.Fatal("second holder must take over")
-	}
-	if s.HoldControl("sess", "conn-A") || !s.HoldControl("sess", "conn-B") {
-		t.Fatal("takeover must move the lease to conn-B")
-	}
-	s.ReleaseControl("sess", "conn-A")
-	if !s.HoldControl("sess", "conn-B") {
-		t.Fatal("release by a non-holder must not clear the lease")
-	}
-	if s.AcquireControl("sess2", "conn-B") {
-		t.Fatal("acquire on idle sess2 must not report takeover")
-	}
-	s.ReleaseConnection("conn-B")
-	if s.HoldControl("sess", "conn-B") || s.HoldControl("sess2", "conn-B") {
-		t.Fatal("ReleaseConnection must clear every lease held by the connection")
+func TestServiceSessionBindingsAreIndependent(t *testing.T) {
+	s, _ := newTestService(t, fixedProvider{content: "svc"})
+	s.BindSessionReference("conn-A", "sess")
+	s.BindSessionReference("conn-B", "sess")
+	s.ReleaseConnection("conn-A")
+	if got := s.SessionBindings("sess"); len(got) != 1 || got[0] != "conn-B" {
+		t.Fatalf("remaining session bindings = %v", got)
 	}
 }
 
@@ -304,25 +263,12 @@ func TestServiceLeaseControls(t *testing.T) {
 // 的宿主透传面(Plan A3 的归档执行面消费——MarkArchived 动作面持在宿主 plugin,
 // 编排经本方法回到同一 lease 临界区):未持照拒绝且不执行、持照临界区内执行且
 // 返回值原样透传、接管后旧持有者一律失权。
-func TestServiceWithControlFencing(t *testing.T) {
-	s, _ := newTestService(t, fixedProvider{content: "svc-withctl"})
-
+func TestServiceSessionGuardPropagatesError(t *testing.T) {
+	s, _ := newTestService(t, fixedProvider{content: "svc-guard"})
 	ran := false
-	if err := s.WithControl("sess", "conn-A", func() error { ran = true; return nil }); !errors.Is(err, ErrControlLeaseLost) || ran {
-		t.Fatalf("WithControl without lease = %v ran=%v, want ErrControlLeaseLost and no execution", err, ran)
-	}
-
-	s.AcquireControl("sess", "conn-A")
 	sentinel := errors.New("submit failed")
-	err := s.WithControl("sess", "conn-A", func() error { ran = true; return sentinel })
+	err := s.WithSessionGuard("sess", func() error { ran = true; return sentinel })
 	if !ran || !errors.Is(err, sentinel) {
-		t.Fatalf("WithControl with lease = %v ran=%v, want execution and sentinel passthrough", err, ran)
-	}
-
-	// 接管后旧持有者失权:同锁串行,被接管的 WithControl 一律拒绝。
-	s.AcquireControl("sess", "conn-B")
-	ran = false
-	if err := s.WithControl("sess", "conn-A", func() error { ran = true; return nil }); !errors.Is(err, ErrControlLeaseLost) || ran {
-		t.Fatalf("WithControl after takeover = %v ran=%v, want ErrControlLeaseLost and no execution", err, ran)
+		t.Fatalf("session guard = %v ran=%v", err, ran)
 	}
 }

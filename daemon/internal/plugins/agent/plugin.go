@@ -24,6 +24,8 @@ import (
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/mcp"
+	"github.com/tinguo/goworker/ai-runtime/middlewares"
+	runtimereviewer "github.com/tinguo/goworker/ai-runtime/reviewer"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-runtime/skills"
 	"github.com/tinguo/goworker/ai-sandbox"
@@ -65,7 +67,9 @@ type AgentPlugin struct {
 	resourceBySession map[string]*sessionResources
 	currentResource   *sessionResources
 	// providerFactory is initialized once and shared across session rebuilds.
-	providerFactory func(*runtimeconfig.Config) (core.Provider, error)
+	providerFactory         func(*runtimeconfig.Config) (core.Provider, error)
+	reviewerProviderFactory func(*runtimeconfig.Config) (core.Provider, error)
+	reviewerLimiter         *runtimereviewer.Limiter
 	// repo caches one store instance per session across boundaries. It is initialized during
 	// Init before concurrent readers exist; nil means persistence is disabled.
 	repo        *session.Repository
@@ -88,9 +92,7 @@ type AgentPlugin struct {
 	// 回落守卫已删除,写入点只剩 SetSession(接口兑现面),字段随接口保留。
 	activeTransportSession string
 
-	// control 是应用内唯一的 agentcontrol.Service。run 控制能力委托给它；本插件
-	// 提供当前会话路由和 journal。锁序为 lease.mu → registry.mu → manager，
-	// 跨层路径的 h.mu → session lease 也保持单向。
+	// control coordinates run admission, session routing, and short session commits.
 	control         *agentcontrol.Service
 	providerControl *providercontrol.Service
 	sessionEvents   sessionEventHub
@@ -127,7 +129,10 @@ func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *AgentPlugi
 	// run contexts, and register the terminal-run hook. The reentry marker lets a run invoke
 	// same-session commands without requeuing on its own gate.
 	p := &AgentPlugin{cfg: cfg, paths: paths}
-	p.providerFactory = acpworker.ProviderFactory(p.createhHttpClient())
+	p.reviewerLimiter = runtimereviewer.NewLimiter(cfg.Reviewer.EffectiveLimits().MaxConcurrent)
+	client := p.createhHttpClient()
+	p.providerFactory = acpworker.ProviderFactory(client)
+	p.reviewerProviderFactory = acpworker.ReviewerProviderFactory(client)
 	p.manager = runtimeagent.NewSessionManager(
 		runtimeagent.WithRunLimits(cfg.Session.MaxConcurrentRuns, cfg.Session.MaxPendingRuns),
 		runtimeagent.WithRunContext(runtimeagent.RunContextValue{Key: sessionGateKey{}, Value: p}),
@@ -138,7 +143,7 @@ func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *AgentPlugi
 		runtimeagent.WithRunDoneHook(p.onSessionRunDone),
 	)
 	// Assemble the shared application control plane used by both plugin and ACP; separate
-	// lease or request registries are forbidden. A nil current runtime is valid before a
+	// request registries must remain shared. A nil current runtime is valid before a
 	// frontend explicitly creates or selects its first session.
 	p.control = agentcontrol.NewService(p.manager, p, p)
 	return p
@@ -420,6 +425,21 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 		Name:        "/new",
 		Description: "End current session: consolidate memory → clear STM → inject reminders next run",
 		Handler:     p.handleNew,
+	})
+
+	h.RegisterCommand(model.Command{
+		Name: "/auto", Description: "Set the current session or draft to automatic tool approval",
+		Handler: func(ctx *model.Context) error { return p.handleApprovalMode(ctx, session.ApprovalModeAuto) },
+	})
+	h.RegisterCommand(model.Command{
+		Name: "/manual", Description: "Set the current session or draft to manual tool approval",
+		Handler: func(ctx *model.Context) error { return p.handleApprovalMode(ctx, session.ApprovalModeManual) },
+	})
+
+	h.RegisterCommand(model.Command{
+		Name:        "/security",
+		Description: "Manage the current CLI session's approval mode and grants; see /security help",
+		Handler:     p.handleSecurity,
 	})
 
 	h.RegisterCommand(model.Command{
@@ -713,9 +733,32 @@ func (p *AgentPlugin) startSession() {
 		CollectTools: func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
 			return p.collectToolsWithResources(cfg, resources, options)
 		},
-		NewProvider:          p.providerFactory,
-		PersistAllowRule:     p.persistAllowRule,
-		PersistToolAllowRule: p.persistToolAllowRule,
+		NewProvider: p.providerFactory,
+		NewReviewer: func(cfg *runtimeconfig.Config) (middlewares.AutoReviewer, error) {
+			if p.reviewerProviderFactory == nil || p.reviewerLimiter == nil || cfg == nil {
+				return nil, fmt.Errorf("reviewer provider factory or concurrency limiter is unavailable")
+			}
+			limitConfig := cfg
+			if p.hub != nil && p.hub.ConfigSnapshot != nil {
+				if current := p.hub.ConfigSnapshot(); current != nil {
+					limitConfig = current
+				}
+			}
+			if err := p.reviewerLimiter.SetLimit(limitConfig.Reviewer.EffectiveLimits().MaxConcurrent); err != nil {
+				return nil, err
+			}
+			provider, err := p.reviewerProviderFactory(cfg)
+			if err != nil {
+				return nil, err
+			}
+			limits := cfg.Reviewer.EffectiveLimits()
+			return runtimereviewer.NewWithLimiter(runtimereviewer.Config{
+				MaxInputBytes:  limits.MaxInputBytes,
+				MaxOutputBytes: limits.MaxOutputBytes,
+				Timeout:        time.Duration(limits.TimeoutSeconds) * time.Second,
+				MaxConcurrent:  limits.MaxConcurrent,
+			}, provider, p.reviewerLimiter)
+		},
 	}
 }
 

@@ -501,6 +501,11 @@ func (c *Conn) Call(ctx context.Context, method string, params, result any) erro
 	}
 	if err := c.write(req); err != nil {
 		c.dropPending(key)
+		// writeWithOutcome closes the connection on transport failures. Preserve the
+		// original error while exposing the confirmed terminal connection state.
+		if c.isClosed() && !errors.Is(err, ErrClosed) {
+			return errors.Join(ErrClosed, err)
+		}
 		return err
 	}
 

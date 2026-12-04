@@ -133,7 +133,7 @@ func TestManualTitleUsesPluginEventSubscription(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer attached.Subscription.Close()
-	p.AcquireControl(id, "client")
+
 	if err := p.SetSessionTitle(id, "client", "manual title"); err != nil {
 		t.Fatal(err)
 	}

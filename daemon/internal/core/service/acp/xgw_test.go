@@ -23,10 +23,6 @@ import (
 	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
-// xgw_test.go runs real ai-acp peers over net.Pipe to verify extension wire contracts, lease
-// fencing, and the connection Close hook. A scripted source models background runs and
-// idempotency; xgw_integration_test.go covers real runtime orchestration.
-
 // fakeStartCall / fakeCancelCall / fakeApprovalCall 是 source 层收到的调用记录。
 type fakeStartCall struct {
 	SessionID    string
@@ -48,16 +44,6 @@ type fakeApprovalCall struct {
 	Decision     hitl.Decision
 }
 
-// errFakeLeaseLost mirror runcontrol.go 的 ErrControlLeaseLost(第三轮评审 I4
-// fencing):接管/释放/未持有的连接在 source 侧被拒。文案含 control lease,
-// wire 面 -32000 断言(wantXGWError + Contains)复用同一关键词。
-var errFakeLeaseLost = errors.New("control lease not held by the caller")
-
-// fakeLeaseLostErr 构造 fencing 拒绝错误(调用方在持 f.mu 时或单线程 setup 用)。
-func fakeLeaseLostErr(sessionID, connectionID string) error {
-	return fmt.Errorf("fakeRunControl: session %q: connection %q: %w", sessionID, connectionID, errFakeLeaseLost)
-}
-
 type policyRunControl struct {
 	*fakeRunControl
 	disableDefaultTools bool
@@ -70,7 +56,7 @@ func (f *policyRunControl) StartRun(sessionID, connectionID, input, requestID st
 
 func TestXGWRunStartAppliesMobileDefaultToolPolicy(t *testing.T) {
 	base := newFakeRunControl()
-	base.leases["s1"] = "conn-mobile"
+
 	runs := &policyRunControl{fakeRunControl: base}
 	handler := &FrontendHandler{runs: runs, connectionID: "conn-mobile", mobileClient: true}
 	params, err := json.Marshal(XRunStartParams{SessionID: "s1", Input: "run", RequestID: "request-1"})
@@ -85,15 +71,12 @@ func TestXGWRunStartAppliesMobileDefaultToolPolicy(t *testing.T) {
 	}
 }
 
-// fakeRunControl scripts RunControlSource behavior, including idempotent retries, server-side
-// approval ownership, and lease fencing. Its mutex keeps validation and submission atomic with
-// takeover, matching the production contract.
 type fakeRunControl struct {
 	*fakeSessionSource
 
 	mu            sync.Mutex
-	leases        map[string]string // sessionID → connectionID(I3 per-session 租约)
-	startCalls    []fakeStartCall   // 仅真实新起跑;幂等命中不记
+	attachments   map[string]map[string]bool // sessionID → active subscriptions
+	startCalls    []fakeStartCall            // 仅真实新起跑;幂等命中不记
 	runByReq      map[string]string
 	cancelCalls   []fakeCancelCall
 	approvals     []fakeApprovalCall
@@ -121,7 +104,7 @@ func newFakeRunControl() *fakeRunControl {
 	return &fakeRunControl{
 		fakeSessionSource: &fakeSessionSource{},
 		runByReq:          map[string]string{},
-		leases:            map[string]string{},
+		attachments:       map[string]map[string]bool{},
 		approvalOwner:     map[string]string{},
 		activeRuns:        map[string]fakeActiveRun{},
 	}
@@ -169,10 +152,6 @@ func (s *xgwStack) canonicalSessionID(t *testing.T, sessionID string) string {
 func (f *fakeRunControl) StartRun(sessionID, connectionID, input, requestID string, _ model.RunToolOptions) (string, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// fencing mirror:lease 校验先行,未持有一律拒绝(见 fakeRunControl 注释)。
-	if connectionID == "" || f.leases[sessionID] != connectionID {
-		return "", "", fakeLeaseLostErr(sessionID, connectionID)
-	}
 	if runID, ok := f.runByReq[requestID]; ok {
 		// 幂等命中:P5-6 契约=返回原 runID 与其「当前」状态快照。fake 固定
 		// 建模快照已推进到 running,与首次的 queued 可辨,供透传断言。
@@ -210,9 +189,6 @@ func (f *fakeRunControl) StartRun(sessionID, connectionID, input, requestID stri
 func (f *fakeRunControl) CancelRun(sessionID, connectionID, runID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if connectionID == "" || f.leases[sessionID] != connectionID {
-		return fakeLeaseLostErr(sessionID, connectionID)
-	}
 	f.cancelCalls = append(f.cancelCalls, fakeCancelCall{SessionID: sessionID, ConnectionID: connectionID, RunID: runID})
 	return nil
 }
@@ -230,16 +206,11 @@ func (f *fakeRunControl) PendingApprovals(sessionID string) ([]model.PendingAppr
 	return nil, nil
 }
 
-// ResolveApproval mirrors production lease fencing and ownership checks: scripted failures and
-// unknown IDs reject; only the matching server-recorded session owner is accepted.
 func (f *fakeRunControl) ResolveApproval(sessionID, connectionID, requestID string, decision hitl.Decision) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.resolveErr != nil {
 		return f.resolveErr
-	}
-	if connectionID == "" || f.leases[sessionID] != connectionID {
-		return fakeLeaseLostErr(sessionID, connectionID)
 	}
 	owner, ok := f.approvalOwner[requestID]
 	if !ok {
@@ -294,47 +265,31 @@ func (f *fakeRunControl) ActiveRun(sessionID string) (string, string, bool) {
 	return ar.runID, ar.state, true
 }
 
-// AcquireControl / ReleaseControl / HoldControl / ReleaseConnection(I3
-// per-session 租约,mirror runcontrol.go 契约): leases 按 sessionID 记账,同会话
-// 空闲→false、他人持有→接管 true、同持有者重复→false;Release 仅本人有效;
-// ReleaseConnection 释放该连接全部租约(released 记账供断连收口断言)。
-func (f *fakeRunControl) AcquireControl(sessionID, connectionID string) bool {
-	if connectionID == "" {
-		return false
-	}
+func (f *fakeRunControl) RetainSessionAttachment(sessionID, connectionID string, _ *runtimeagent.SessionRuntime) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.leases[sessionID] == connectionID {
-		return false
+	if f.attachments[sessionID] == nil {
+		f.attachments[sessionID] = make(map[string]bool)
 	}
-	tookOver := f.leases[sessionID] != ""
-	f.leases[sessionID] = connectionID
-	return tookOver
+	f.attachments[sessionID][connectionID] = true
+	return true
 }
 
-func (f *fakeRunControl) ReleaseControl(sessionID, connectionID string) {
+func (f *fakeRunControl) ReleaseSessionAttachment(sessionID, connectionID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.leases[sessionID] == connectionID {
-		delete(f.leases, sessionID)
-	}
-	f.released = append(f.released, connectionID)
+	delete(f.attachments[sessionID], connectionID)
 }
 
-func (f *fakeRunControl) HoldControl(sessionID, connectionID string) bool {
+func (f *fakeRunControl) hasAttachment(sessionID, connectionID string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.leases[sessionID] == connectionID
+	return f.attachments[sessionID][connectionID]
 }
 
 func (f *fakeRunControl) ReleaseConnection(connectionID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for sessionID, holder := range f.leases {
-		if holder == connectionID {
-			delete(f.leases, sessionID)
-		}
-	}
 	f.released = append(f.released, connectionID)
 }
 
@@ -538,7 +493,7 @@ func TestXGWCapabilitiesReflectBackendSupport(t *testing.T) {
 	if len(capabilities.Notifications) != 0 {
 		t.Fatalf("notifications = %v, want none without run control", capabilities.Notifications)
 	}
-	for _, method := range []string{XMethodRunStart, XMethodSessionAttach, XMethodSessionArchive, XMethodCommandsList} {
+	for _, method := range []string{XMethodRunStart, XMethodSessionAttach, XMethodSessionArchive, XMethodCommandsList, xgwprotocol.MethodSessionDefaultsGet} {
 		if err := client.Call(context.Background(), method, map[string]any{}, &raw); err == nil {
 			t.Fatalf("unsupported method %q was registered", method)
 		}
@@ -613,10 +568,6 @@ func TestXGWRunStartRoundTripAndRequestIdempotency(t *testing.T) {
 	sid := stack.initAndNew(t)
 	// 测试面经 source 直接持照(AcquireControl 返回值是 tookOver 语义,非成败;
 	// 持照以 HoldControl 断言)。
-	stack.runs.AcquireControl(sid, stack.handler.connectionID)
-	if !stack.runs.HoldControl(sid, stack.handler.connectionID) {
-		t.Fatal("test setup: acquire control lease failed")
-	}
 
 	raw, err := stack.callRaw(t, XMethodRunStart, map[string]any{
 		"sessionId": sid, "input": "分析当前项目架构", "requestId": "client-req-001",
@@ -676,44 +627,27 @@ func TestXGWRunStartRoundTripAndRequestIdempotency(t *testing.T) {
 	}
 }
 
-// TestXGWRequiresControlLease(P5-7 守卫面):未持 control lease 的连接,
-// run/start、run/cancel、approval/respond 一律 -32000 且不触碰 source;
-// run/get 是只读观察面,不要求 lease(观察者/控制者分离,总方案 §7.4)。
-func TestXGWRequiresControlLease(t *testing.T) {
+func TestXGWOperationsWithoutAttach(t *testing.T) {
 	frc := newFakeRunControl()
 	stack := newXGWStack(t, nil, frc)
 	sid := stack.initAndNew(t)
 
+	frc.mu.Lock()
+	frc.approvalOwner["req-1"] = sid
+	frc.mu.Unlock()
 	for _, tc := range []struct {
-		what   string
 		method string
 		params map[string]any
 	}{
-		{"run/start", XMethodRunStart, map[string]any{"sessionId": sid, "input": "x", "requestId": "r1"}},
-		{"run/cancel", XMethodRunCancel, map[string]any{"sessionId": sid, "runId": "run-1"}},
-		{"approval/respond", XMethodApprovalRespond, map[string]any{
-			"sessionId": sid, "requestId": "req-1", "decision": map[string]any{"interrupt_id": "req-1", "type": "approve"},
-		}},
+		{XMethodRunStart, map[string]any{"sessionId": sid, "input": "x", "requestId": "r1"}},
+		{XMethodRunCancel, map[string]any{"sessionId": sid, "runId": "run-1"}},
+		{XMethodApprovalRespond, map[string]any{"sessionId": sid, "requestId": "req-1", "decision": map[string]any{"interrupt_id": "req-1", "type": "approve"}}},
 	} {
-		_, err := stack.callRaw(t, tc.method, tc.params)
-		rpcErr := wantXGWError(t, tc.what+" without lease", err)
-		if !strings.Contains(rpcErr.Message, "control lease") {
-			t.Fatalf("%s without lease message = %q, want control lease mention", tc.what, rpcErr.Message)
+		if _, err := stack.callRaw(t, tc.method, tc.params); err != nil {
+			t.Fatalf("%s without attach: %v", tc.method, err)
 		}
 	}
 
-	// 守卫先于 source:三次拒绝都没产生任何副作用。
-	if got := stack.runs.startCallCount(); got != 0 {
-		t.Fatalf("source start calls = %d, want 0", got)
-	}
-	stack.runs.mu.Lock()
-	cancelled, approved := len(stack.runs.cancelCalls), len(stack.runs.approvals)
-	stack.runs.mu.Unlock()
-	if cancelled != 0 || approved != 0 {
-		t.Fatalf("source saw cancel=%d approve=%d, want 0/0", cancelled, approved)
-	}
-
-	// run/get 无 lease 亦可(观察面)。
 	raw, err := stack.callRaw(t, XMethodRunGet, map[string]any{"sessionId": sid, "runId": "run-1"})
 	if err != nil {
 		t.Fatalf("run/get without lease: %v", err)
@@ -752,7 +686,6 @@ func TestXGWRunGetAndCancelForwarding(t *testing.T) {
 		t.Fatalf("run/get error message = %q, want source error text", rpcErr.Message)
 	}
 
-	stack.runs.AcquireControl(sid, stack.handler.connectionID)
 	raw, err := stack.callRaw(t, XMethodRunCancel, map[string]any{"sessionId": sid, "runId": "run-1"})
 	if err != nil {
 		t.Fatalf("run/cancel: %v", err)
@@ -771,12 +704,6 @@ func TestXGWRunGetAndCancelForwarding(t *testing.T) {
 		t.Fatalf("source got cancel %+v, want {sessionId:%q, runId:run-1}", call, sid)
 	}
 
-	stack.runs.ReleaseControl(sid, stack.handler.connectionID)
-	_, err = stack.callRaw(t, XMethodRunCancel, map[string]any{"sessionId": sid, "runId": "run-1"})
-	rpcErr = wantXGWError(t, "run/cancel after release", err)
-	if !strings.Contains(rpcErr.Message, "control lease") {
-		t.Fatalf("post-release cancel message = %q, want control lease mention", rpcErr.Message)
-	}
 }
 
 // TestXGWReplayIntegrityForwarding verifies the three-state replay integrity is forwarded by
@@ -831,9 +758,6 @@ func TestXGWReplayIntegrityForwarding(t *testing.T) {
 	}
 }
 
-// TestXGWApprovalRespondForwardsDecision checks that valid decisions reach the source, while
-// unknown/empty wire types and source errors fail closed as -32000. The test acquires the target
-// session's control lease and verifies its server-recorded approval owner.
 func TestXGWApprovalRespondForwardsDecision(t *testing.T) {
 	frc := newFakeRunControl()
 	hub := mustNewEventHub(t, "sess-store-1", &memEventJournal{})
@@ -936,9 +860,6 @@ func TestXGWApprovalRespondForwardsDecision(t *testing.T) {
 	}
 }
 
-// TestXGWApprovalCrossSessionOwnership verifies that a lease only authorizes decisions for
-// its session and that source-side ownership checks reject a forged session declaration. Valid
-// same-session decisions succeed; unknown request IDs fail explicitly.
 func TestXGWApprovalCrossSessionOwnership(t *testing.T) {
 	frc := newFakeRunControl()
 	hub := mustNewEventHub(t, "sess-store-1", &memEventJournal{})
@@ -976,16 +897,11 @@ func TestXGWApprovalCrossSessionOwnership(t *testing.T) {
 		return err
 	}
 
-	// ① A 声明 sidB 应答 B 的审批:handler 守卫按会话判 lease → -32000
-	// (control lease),不触达 source。
-	if err := respond(stackA, sidB, "req-B"); err == nil {
-		t.Fatal("respond declaring session B from A's connection must be rejected")
-	} else if rpcErr := wantXGWError(t, "cross-session respond (handler guard)", err); !strings.Contains(rpcErr.Message, "control lease") {
-		t.Fatalf("cross-session respond message = %q, want control lease mention", rpcErr.Message)
+	// A may respond to B's approval when the declared session matches the owner.
+	if err := respond(stackA, sidB, "req-B"); err != nil {
+		t.Fatalf("respond to another session's approval with its correct session ID: %v", err)
 	}
 
-	// ② A 声明自己控制的 sidA 应答 B 的审批:handler 守卫放行(真持 sidA 的
-	// lease),source 归属校验拒绝(越权,非 lease 文案)。
 	if err := respond(stackA, sidA, "req-B"); err == nil {
 		t.Fatal("respond for session B's approval declaring session A must be rejected by the ownership check")
 	} else if rpcErr := wantXGWError(t, "cross-session respond (ownership)", err); strings.Contains(rpcErr.Message, "control lease") || !strings.Contains(rpcErr.Message, "belongs to session") {
@@ -1023,13 +939,13 @@ func TestXGWApprovalCrossSessionOwnership(t *testing.T) {
 	frc.mu.Lock()
 	approvals := append([]fakeApprovalCall(nil), frc.approvals...)
 	frc.mu.Unlock()
-	if len(approvals) != 2 {
-		t.Fatalf("source approvals = %d, want 2 (越权/未知拒绝不得触达 source)", len(approvals))
+	if len(approvals) != 3 || approvals[0].SessionID != sidB || approvals[0].RequestID != "req-B" {
+		t.Fatalf("source approvals = %+v, want three matching session declarations", approvals)
 	}
-	if approvals[0].SessionID != sidA || approvals[0].RequestID != "req-A" {
-		t.Fatalf("approval[0] = %+v, want {session:sidA, requestID:req-A}", approvals[0])
+	if approvals[1].SessionID != sidA || approvals[1].RequestID != "req-A" {
+		t.Fatalf("approval[1] = %+v, want {session:sidA, requestID:req-A}", approvals[1])
 	}
-	if approvals[1].SessionID != sidB || approvals[1].RequestID != "req-B" {
+	if approvals[2].SessionID != sidB || approvals[2].RequestID != "req-B" {
 		t.Fatalf("approval[1] = %+v, want {session:sidB, requestID:req-B}", approvals[1])
 	}
 }
@@ -1152,10 +1068,6 @@ func TestXGWStandardMethodsUnaffected(t *testing.T) {
 	}
 }
 
-// TestXGWServiceAcceptClosesHandler(P5-7 接线面):Service.accept 路径
-// (NewServer → registerXGWMethods → Start → Done → Close 钩子)端到端——
-// 经 Service 的连接可调 x- 方法,连接断开后 handler.Close 释放 control lease
-// (恰好一次)。
 func TestXGWServiceAcceptClosesHandler(t *testing.T) {
 	serverEnd, clientEnd := net.Pipe()
 	frc := newFakeRunControl()
@@ -1198,14 +1110,13 @@ func TestXGWServiceAcceptClosesHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
 	}
-	frc.AcquireControl(sid, handler.connectionID)
+
 	var raw json.RawMessage
 	if err := client.Call(context.Background(), XMethodRunStart,
 		map[string]any{"sessionId": sid, "input": "x", "requestId": "r1"}, &raw); err != nil {
 		t.Fatalf("run/start through service accept path: %v", err)
 	}
 
-	// 断开 → server 退出 → accept 返回路径调 handler.Close → lease 释放恰好一次。
 	if err := client.Close(); err != nil {
 		t.Fatalf("client close: %v", err)
 	}
@@ -1394,12 +1305,6 @@ func TestXGWSessionAttachReplayNoGap(t *testing.T) {
 	log := &xgwEventLog{}
 	stack.client.HandleNotification(XMethodSessionEvents, log.handle)
 
-	// 先 StartRun 产事件:run/start 要求 control lease(测试面直接经 source 设置,
-	// 与 P5-7 既有用例同款;attach 自身的 lease 获取路径由接管/observe 用例覆盖)。
-	stack.runs.AcquireControl(sid, stack.handler.connectionID)
-	if !stack.runs.HoldControl(sid, stack.handler.connectionID) {
-		t.Fatal("test setup: acquire control lease failed")
-	}
 	if _, err := stack.callRaw(t, XMethodRunStart, map[string]any{
 		"sessionId": sid, "input": "x", "requestId": "r1",
 	}); err != nil {
@@ -1516,10 +1421,8 @@ func TestXGWSessionAttachCursorExpired(t *testing.T) {
 	}
 }
 
-// TestXGWSessionAttachControlTakeover verifies a second connection can take over the same
-// session's lease, after which the previous holder's control request is fenced. Takeover does
-// not interrupt its event stream; cross-session isolation is covered separately.
-func TestXGWSessionAttachControlTakeover(t *testing.T) {
+// TestXGWSessionAttachSharedControl verifies both connections retain control and events.
+func TestXGWSessionAttachSharedControl(t *testing.T) {
 	frc := newFakeRunControl()
 	hub := mustNewEventHub(t, "sess-store-1", &memEventJournal{})
 	frc.mu.Lock()
@@ -1544,44 +1447,34 @@ func TestXGWSessionAttachControlTakeover(t *testing.T) {
 	if fieldsA["currentRun"] != nil {
 		t.Fatalf("attach A currentRun = %v, want null (no active run)", fieldsA["currentRun"])
 	}
-	if !frc.HoldControl(sid, stackA.handler.connectionID) {
-		t.Fatal("attach(mode=control) did not acquire the lease")
+	if !frc.hasAttachment(sid, stackA.handler.connectionID) {
+		t.Fatal("attach(mode=control) did not retain the attachment")
 	}
 
-	// B:对同一会话显式接管,tookOver=true 回显;A 失去该会话的 lease。
-	fieldsB, err := stackB.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0, "mode": "control"})
+	// Omitted mode also acquires control without displacing A.
+	fieldsB, err := stackB.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0})
 	if err != nil {
-		t.Fatalf("attach B control: %v", err)
+		t.Fatalf("attach B default: %v", err)
 	}
-	if fieldsB["tookOver"] != true {
-		t.Fatalf("attach B tookOver = %v, want true (explicit takeover)", fieldsB["tookOver"])
+	if _, present := fieldsB["tookOver"]; present {
+		t.Fatalf("shared attach reported takeover: %v", fieldsB)
 	}
-	if frc.HoldControl(sid, stackA.handler.connectionID) {
-		t.Fatal("original holder still holds the lease after takeover")
-	}
-	if !frc.HoldControl(sid, stackB.handler.connectionID) {
-		t.Fatal("takeover connection does not hold the lease")
+	if !frc.hasAttachment(sid, stackA.handler.connectionID) || !frc.hasAttachment(sid, stackB.handler.connectionID) {
+		t.Fatal("both connections must retain control")
 	}
 
-	// 原 holder 的 approval/respond 被拒(-32000,control lease),不触达 source。
-	_, err = stackA.callRaw(t, XMethodApprovalRespond, map[string]any{
-		"sessionId": sid, "requestId": "req-1", "decision": map[string]any{"interrupt_id": "req-1", "type": "approve"},
-	})
-	rpcErr := wantXGWError(t, "respond from evicted holder", err)
-	if !strings.Contains(rpcErr.Message, "control lease") {
-		t.Fatalf("evicted holder message = %q, want control lease mention", rpcErr.Message)
-	}
 	frc.mu.Lock()
-	got := len(frc.approvals)
-	frc.mu.Unlock()
-	if got != 0 {
-		t.Fatalf("source approvals after evicted respond = %d, want 0", got)
-	}
-
-	// 新 holder 的 respond 照常转发(服务端归属预置 req-1 → sid)。
-	frc.mu.Lock()
+	frc.approvalOwner["req-a"] = sid
 	frc.approvalOwner["req-1"] = sid
 	frc.mu.Unlock()
+	_, err = stackA.callRaw(t, XMethodApprovalRespond, map[string]any{
+		"sessionId": sid, "requestId": "req-a", "decision": map[string]any{"interrupt_id": "req-a", "type": "approve"},
+	})
+	if err != nil {
+		t.Fatalf("respond from original controller: %v", err)
+	}
+
+	// The second controller can also submit an approval.
 	raw, err := stackB.callRaw(t, XMethodApprovalRespond, map[string]any{
 		"sessionId": sid, "requestId": "req-1", "decision": map[string]any{"interrupt_id": "req-1", "type": "approve"},
 	})
@@ -1596,16 +1489,35 @@ func TestXGWSessionAttachControlTakeover(t *testing.T) {
 		t.Fatalf("respond result = %s, want {accepted:true}", raw)
 	}
 
-	// lease 易主不断事件流:A 的订阅泵仍在,实时事件照收(观察/控制分离)。
 	publishHubEvent(t, hub, "run-1", session.EventToolCall)
-	waitFor(t, "event on evicted holder's stream", func() bool { return logA.count() >= 1 })
+	waitFor(t, "event on original controller stream", func() bool { return logA.count() >= 1 })
+
+	// Explicitly releasing A fences only A while B retains control.
+	if _, err := stackA.callRaw(t, XMethodSessionDetach, map[string]any{"sessionId": sid, "mode": "control"}); err != nil {
+		t.Fatalf("detach A: %v", err)
+	}
+	if frc.hasAttachment(sid, stackA.handler.connectionID) || !frc.hasAttachment(sid, stackB.handler.connectionID) {
+		t.Fatal("detach affected wrong subscription")
+	}
+	if _, err := stackA.callRaw(t, XMethodRunStart, map[string]any{"sessionId": sid, "requestId": "after-detach", "input": "test"}); err != nil {
+		t.Fatalf("run after detach: %v", err)
+	}
+
+	if _, err := stackA.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0}); err != nil {
+		t.Fatalf("reacquire A: %v", err)
+	}
+	stackB.handler.Close()
+	if frc.hasAttachment(sid, stackB.handler.connectionID) || !frc.hasAttachment(sid, stackA.handler.connectionID) {
+		t.Fatal("closing B did not preserve A's control")
+	}
+	if _, err := stackA.callRaw(t, XMethodRunStart, map[string]any{
+		"sessionId": sid, "requestId": "after-close", "input": "test",
+	}); err != nil {
+		t.Fatalf("A cannot control session after B closed: %v", err)
+	}
 }
 
-// TestXGWSessionAttachControlPerSession(I3 验收):两连接分别 attach(control)
-// 各自的会话 → 各自持有、互不影响(I3 修复前 B 会顶掉 A 的全局 lease);被
-// 操作会话授权(run/start 按 sessionId 守卫):A 持 sidA 的 lease 可 run/start
-// sidA,对 sidB 的 run/start 被拒,反之亦然;各连接的观察流照常。
-func TestXGWSessionAttachControlPerSession(t *testing.T) {
+func TestXGWSessionAttachSubscriptionsPerSession(t *testing.T) {
 	frc := newFakeRunControl()
 	hub := mustNewEventHub(t, "sess-store-1", &memEventJournal{})
 	frc.mu.Lock()
@@ -1628,20 +1540,20 @@ func TestXGWSessionAttachControlPerSession(t *testing.T) {
 		t.Fatalf("attach A control: %v", err)
 	}
 	if _, present := fieldsA["tookOver"]; present {
-		t.Fatalf("attach A tookOver = %v, want omitted (per-session lease, B holds nothing on sidA)", fieldsA["tookOver"])
+		t.Fatalf("attach A tookOver = %v, want omitted (B has no subscription on sidA)", fieldsA["tookOver"])
 	}
 	fieldsB, err := stackB.attachRaw(t, map[string]any{"sessionId": sidB, "afterSeq": 0, "mode": "control"})
 	if err != nil {
 		t.Fatalf("attach B control: %v", err)
 	}
 	if _, present := fieldsB["tookOver"]; present {
-		t.Fatalf("attach B tookOver = %v, want omitted (per-session lease, A's lease is on sidA)", fieldsB["tookOver"])
+		t.Fatalf("attach B tookOver = %v, want omitted (A has no subscription on sidB)", fieldsB["tookOver"])
 	}
-	if !frc.HoldControl(sidA, stackA.handler.connectionID) || !frc.HoldControl(sidB, stackB.handler.connectionID) {
-		t.Fatal("each connection must hold its own session's lease")
+	if !frc.hasAttachment(sidA, stackA.handler.connectionID) || !frc.hasAttachment(sidB, stackB.handler.connectionID) {
+		t.Fatal("each connection must retain its own session attachment")
 	}
-	if frc.HoldControl(sidA, stackB.handler.connectionID) || frc.HoldControl(sidB, stackA.handler.connectionID) {
-		t.Fatal("per-session lease must not leak across sessions")
+	if frc.hasAttachment(sidA, stackB.handler.connectionID) || frc.hasAttachment(sidB, stackA.handler.connectionID) {
+		t.Fatal("attachments must not leak across sessions")
 	}
 
 	// 被操作会话授权:各连接对本会话 run/start 可达,对对方会话被拒。
@@ -1658,20 +1570,16 @@ func TestXGWSessionAttachControlPerSession(t *testing.T) {
 	if err := runStart(stackB, sidB); err != nil {
 		t.Fatalf("run/start B on sidB: %v", err)
 	}
-	if err := runStart(stackA, sidB); err == nil {
-		t.Fatal("run/start A on sidB must be rejected (A holds no lease on sidB)")
-	} else if rpcErr := wantXGWError(t, "cross-session start A→B", err); !strings.Contains(rpcErr.Message, "control lease") {
-		t.Fatalf("cross-session start message = %q, want control lease mention", rpcErr.Message)
+	if err := runStart(stackA, sidB); err != nil {
+		t.Fatalf("run/start A on sidB: %v", err)
 	}
-	if err := runStart(stackB, sidA); err == nil {
-		t.Fatal("run/start B on sidA must be rejected (B holds no lease on sidA)")
+	if err := runStart(stackB, sidA); err != nil {
+		t.Fatalf("run/start B on sidA: %v", err)
 	}
+
 }
 
-// TestXGWSessionAttachObserveCannotRespond(P5-8 observe 面):mode=observe
-// 不动 lease,approval/respond 被 source 侧 lease 守卫拒绝(-32000)且不触达 source;
-// 观察流本身正常(observe=只读观察面,总方案 §7.4)。
-func TestXGWSessionAttachObserveCannotRespond(t *testing.T) {
+func TestXGWSessionAttachObserveCanRespond(t *testing.T) {
 	stack, hub := newAttachStack(t)
 	sid := stack.initAndNew(t)
 	log := &xgwEventLog{}
@@ -1684,28 +1592,28 @@ func TestXGWSessionAttachObserveCannotRespond(t *testing.T) {
 	if _, present := fields["tookOver"]; present {
 		t.Fatalf("observe attach contains tookOver = %v, want omitted", fields["tookOver"])
 	}
-	if frc := stack.runs; frc.HoldControl(sid, stack.handler.connectionID) {
-		t.Fatal("observe attach must not touch the control lease")
-	}
-
-	_, err = stack.callRaw(t, XMethodApprovalRespond, map[string]any{
-		"sessionId": sid, "requestId": "req-1", "decision": map[string]any{"interrupt_id": "req-1", "type": "approve"},
-	})
-	rpcErr := wantXGWError(t, "respond from observe connection", err)
-	if !strings.Contains(rpcErr.Message, "control lease") {
-		t.Fatalf("observe respond message = %q, want control lease mention", rpcErr.Message)
-	}
 	frc := stack.runs
 	frc.mu.Lock()
-	got := len(frc.approvals)
+	frc.approvalOwner["req-1"] = sid
 	frc.mu.Unlock()
-	if got != 0 {
-		t.Fatalf("source approvals after observe respond = %d, want 0", got)
+	if _, err := stack.callRaw(t, XMethodApprovalRespond, map[string]any{
+		"sessionId": sid, "requestId": "req-1", "decision": map[string]any{"interrupt_id": "req-1", "type": "approve"},
+	}); err != nil {
+		t.Fatalf("observe connection approval: %v", err)
 	}
 
 	// 观察流正常:实时事件照收。
 	publishHubEvent(t, hub, "run-1", session.EventToolCall)
 	waitFor(t, "observe stream event", func() bool { return log.count() >= 1 })
+	if _, err := stack.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0}); err != nil {
+		t.Fatalf("default control attach: %v", err)
+	}
+	if _, err := stack.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0, "mode": "observe"}); err != nil {
+		t.Fatalf("observe after control: %v", err)
+	}
+	if !frc.hasAttachment(sid, stack.handler.connectionID) {
+		t.Fatal("observe attach unexpectedly released existing control")
+	}
 }
 
 // TestXGWSessionAttachReplacesPump(P5-8 换代面):重复 attach 先 cancel 旧泵
@@ -1772,9 +1680,6 @@ func TestXGWSessionAttachReplacesPump(t *testing.T) {
 	}
 }
 
-// TestXGWSessionDetachCleansUp(P5-8 detach 面):detach(mode=control) 收泵
-// (泵退出自清,订阅表收空)并归还 lease;detach 后发布的事件不再下行;
-// detach 幂等;detach(observe) 只收泵、lease 不动。
 func TestXGWSessionDetachCleansUp(t *testing.T) {
 	stack, hub := newAttachStack(t)
 	sid := stack.initAndNew(t)
@@ -1784,8 +1689,8 @@ func TestXGWSessionDetachCleansUp(t *testing.T) {
 	if _, err := stack.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0, "mode": "control"}); err != nil {
 		t.Fatalf("attach control: %v", err)
 	}
-	if !stack.runs.HoldControl(sid, stack.handler.connectionID) {
-		t.Fatal("test setup: attach(control) did not acquire the lease")
+	if !stack.runs.hasAttachment(sid, stack.handler.connectionID) {
+		t.Fatal("test setup: attach(control) did not retain the attachment")
 	}
 
 	raw, err := stack.callRaw(t, XMethodSessionDetach, map[string]any{"sessionId": sid, "mode": "control"})
@@ -1799,8 +1704,8 @@ func TestXGWSessionDetachCleansUp(t *testing.T) {
 	if fields["detached"] != true {
 		t.Fatalf("detach result = %s, want {detached:true}", raw)
 	}
-	if stack.runs.HoldControl(sid, stack.handler.connectionID) {
-		t.Fatal("detach(mode=control) did not release the lease")
+	if stack.runs.hasAttachment(sid, stack.handler.connectionID) {
+		t.Fatal("detach(mode=control) did not release the attachment")
 	}
 	// 泵退出自清:订阅表收空(泵退出在 SDK 泵关通道之后,自清晚于订阅摘除)。
 	waitFor(t, "pump self-clean after detach", func() bool { return handlerSubCount(stack.handler) == 0 })
@@ -1822,21 +1727,17 @@ func TestXGWSessionDetachCleansUp(t *testing.T) {
 		t.Fatalf("idempotent detach result = %s (%v), want {detached:true}", raw, err)
 	}
 
-	// detach(observe) 只收泵:lease 由前次 attach(control) 重新获取后保持。
 	if _, err := stack.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0, "mode": "control"}); err != nil {
 		t.Fatalf("re-attach control: %v", err)
 	}
 	if _, err := stack.callRaw(t, XMethodSessionDetach, map[string]any{"sessionId": sid, "mode": "observe"}); err != nil {
 		t.Fatalf("detach observe: %v", err)
 	}
-	if !stack.runs.HoldControl(sid, stack.handler.connectionID) {
-		t.Fatal("detach(mode=observe) must not release the lease")
+	if stack.runs.hasAttachment(sid, stack.handler.connectionID) {
+		t.Fatal("detach must release the subscription reference")
 	}
 }
 
-// TestXGWHandlerCloseReclaimsSubscriptions(P5-8 Close 收口):handler.Close
-// 统一回收全部订阅泵(多会话多泵一并收空、lease 归还、重复 Close 幂等),
-// 泵回收后无下行。
 func TestXGWHandlerCloseReclaimsSubscriptions(t *testing.T) {
 	stack, hub := newAttachStack(t)
 	sid1 := stack.initAndNew(t)
@@ -1856,22 +1757,18 @@ func TestXGWHandlerCloseReclaimsSubscriptions(t *testing.T) {
 
 	stack.handler.Close()
 	waitFor(t, "pumps reclaimed by Close", func() bool { return handlerSubCount(stack.handler) == 0 })
-	if stack.runs.HoldControl(sid1, stack.handler.connectionID) {
-		t.Fatal("Close did not release the lease acquired via attach(control)")
+	if stack.runs.hasAttachment(sid1, stack.handler.connectionID) {
+		t.Fatal("Close did not release the attachment acquired via attach(control)")
 	}
 	publishHubEvent(t, hub, "run-1", session.EventToolCall)
 	time.Sleep(100 * time.Millisecond)
 	if got := log.count(); got != 0 {
 		t.Fatalf("notifications after Close = %d, want 0", got)
 	}
-	// 重复 Close 幂等(无订阅、lease 已空)。
 	stack.handler.Close()
 }
 
-// TestXGWSessionAttachFailureKeepsSubscriptionAndLease verifies failed preparation with an
-// expired cursor leaves the existing subscription and lease intact, and does not grant control
-// to the failed requester.
-func TestXGWSessionAttachFailureKeepsSubscriptionAndLease(t *testing.T) {
+func TestXGWSessionAttachFailureKeepsSubscription(t *testing.T) {
 	frc := newFakeRunControl()
 	hub := mustNewEventHub(t, "sess-store-1", &memEventJournal{})
 	frc.mu.Lock()
@@ -1885,12 +1782,11 @@ func TestXGWSessionAttachFailureKeepsSubscriptionAndLease(t *testing.T) {
 	logA := &xgwEventLog{}
 	stackA.client.HandleNotification(XMethodSessionEvents, logA.handle)
 
-	// A:attach(control) → 持有 lease + 订阅建立。
 	if _, err := stackA.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0, "mode": "control"}); err != nil {
 		t.Fatalf("attach A control: %v", err)
 	}
-	if !frc.HoldControl(sid, stackA.handler.connectionID) {
-		t.Fatal("test setup: attach(control) did not acquire the lease")
+	if !frc.hasAttachment(sid, stackA.handler.connectionID) {
+		t.Fatal("test setup: attach(control) did not retain the attachment")
 	}
 	stackA.handler.mu.Lock()
 	subA := stackA.handler.subs[sid]
@@ -1907,12 +1803,11 @@ func TestXGWSessionAttachFailureKeepsSubscriptionAndLease(t *testing.T) {
 		t.Fatalf("future cursor message = %q, want ErrCursorExpired text", rpcErr.Message)
 	}
 
-	// 回滚断言(接管未发生):A 的 lease 原样,B 无 lease;A 的订阅句柄原样。
-	if !frc.HoldControl(sid, stackA.handler.connectionID) {
-		t.Fatal("failed attach must not evict the original holder's lease")
+	if !frc.hasAttachment(sid, stackA.handler.connectionID) {
+		t.Fatal("failed attach must not release the original attachment")
 	}
-	if frc.HoldControl(sid, stackB.handler.connectionID) {
-		t.Fatal("failed attach must not grant the lease to the failed connection")
+	if frc.hasAttachment(sid, stackB.handler.connectionID) {
+		t.Fatal("failed attach must not retain an attachment for the failed connection")
 	}
 	stackA.handler.mu.Lock()
 	subAfter := stackA.handler.subs[sid]
@@ -1929,8 +1824,6 @@ func TestXGWSessionAttachFailureKeepsSubscriptionAndLease(t *testing.T) {
 		t.Fatalf("failed connection's subscriptions = %d, want 0", n)
 	}
 
-	// B 的 approval/respond 被拒(无该会话 lease);A 的 approval/respond 照常
-	// (lease 完好,服务端归属预置 req-1 → sid)。
 	frc.mu.Lock()
 	frc.approvalOwner["req-1"] = sid
 	frc.mu.Unlock()
@@ -1941,8 +1834,8 @@ func TestXGWSessionAttachFailureKeepsSubscriptionAndLease(t *testing.T) {
 		})
 		return err
 	}
-	if err := respond(stackB); err == nil {
-		t.Fatal("approval/respond from the failed attach's connection must be rejected")
+	if err := respond(stackB); err != nil {
+		t.Fatalf("approval after failed attach: %v", err)
 	}
 	if err := respond(stackA); err != nil {
 		t.Fatalf("approval/respond from the intact holder: %v", err)
@@ -1953,8 +1846,6 @@ func TestXGWSessionAttachFailureKeepsSubscriptionAndLease(t *testing.T) {
 	waitFor(t, "live event on the untouched subscription", func() bool { return logA.count() >= 1 })
 }
 
-// TestXGWSessionAttachConcurrentSinglePump verifies concurrent same-session attaches leave
-// one active pump and deliver post-settlement events once; lease acquisition is idempotent.
 func TestXGWSessionAttachConcurrentSinglePump(t *testing.T) {
 	stack, hub := newAttachStack(t)
 	sid := stack.initAndNew(t)
@@ -2027,9 +1918,6 @@ func TestXGWSessionAttachConcurrentSinglePump(t *testing.T) {
 	}
 }
 
-// TestXGWSessionAttachCloseCommitBarrier deterministically closes the handler after subscription
-// preparation but before commit. The attach must fail without restoring a subscription or lease;
-// the test avoids sleeps by using the production pre-commit hook.
 func TestXGWSessionAttachCloseCommitBarrier(t *testing.T) {
 	stack, _ := newAttachStack(t)
 	sid := stack.initAndNew(t)
@@ -2048,35 +1936,27 @@ func TestXGWSessionAttachCloseCommitBarrier(t *testing.T) {
 	if n := handlerSubCount(stack.handler); n != 0 {
 		t.Fatalf("subscriptions after attach lost to Close = %d, want 0", n)
 	}
-	// lease 未获取:提交段在二次确认处让位,AcquireControl 未达;Close 的
-	// ReleaseConnection 也不会被后续路径复活。
-	if stack.runs.HoldControl(sid, stack.handler.connectionID) {
-		t.Fatal("attach must not acquire the lease once Close won the race")
+	if stack.runs.hasAttachment(sid, stack.handler.connectionID) {
+		t.Fatal("attach must not retain an attachment once Close won the race")
 	}
 
-	// closed 置位后 attach 一律拒绝(不复活订阅与 lease)。
 	if _, err := stack.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0, "mode": "control"}); err == nil {
 		t.Fatal("attach after Close must be rejected unconditionally")
 	}
 	if n := handlerSubCount(stack.handler); n != 0 {
 		t.Fatalf("subscriptions after post-close attach = %d, want 0", n)
 	}
-	if stack.runs.HoldControl(sid, stack.handler.connectionID) {
-		t.Fatal("post-close attach must not acquire the lease either")
+	if stack.runs.hasAttachment(sid, stack.handler.connectionID) {
+		t.Fatal("post-close attach must not retain an attachment either")
 	}
 }
 
-// TestXGWSessionAttachDetachConcurrentLifecycle verifies attach and detach linearize under
-// h.mu: the later operation determines both subscription and lease state, and removed pumps
-// stop. A pre-commit hook makes one interleaving deterministic; a concurrent stress phase checks
-// the same invariant under repeated operations.
 func TestXGWSessionAttachDetachConcurrentLifecycle(t *testing.T) {
 	stack, hub := newAttachStack(t)
 	sid := stack.initAndNew(t)
 	log := &xgwEventLog{}
 	stack.client.HandleNotification(XMethodSessionEvents, log.handle)
 
-	// attach#1 建立订阅与 lease,供确定性段验证「被换下者随让位一并收泵」。
 	if _, err := stack.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0, "mode": "control"}); err != nil {
 		t.Fatalf("attach #1: %v", err)
 	}
@@ -2087,9 +1967,6 @@ func TestXGWSessionAttachDetachConcurrentLifecycle(t *testing.T) {
 		t.Fatal("attach #1 left no subscription")
 	}
 
-	// —— 确定性段:preCommitHook 内跑生产 detach(control),其 h.mu 段严格早于
-	// attach#2 的提交临界区 → detach 是全序前一方 → attach#2 正常提交获胜
-	//(终态:新订阅存活、lease 由 attach#2 取得),被 detach 收掉的 sub1 已停。
 	detachParams, err := json.Marshal(XSessionDetachParams{SessionID: sid, Mode: XAttachModeControl})
 	if err != nil {
 		t.Fatalf("marshal detach params: %v", err)
@@ -2112,8 +1989,8 @@ func TestXGWSessionAttachDetachConcurrentLifecycle(t *testing.T) {
 	if rest != 1 {
 		t.Fatalf("subscriptions after detach-then-attach = %d, want exactly 1 (the new attach)", rest)
 	}
-	if !stack.runs.HoldControl(sid, stack.handler.connectionID) {
-		t.Fatal("attach that linearizes after the detach must hold the lease")
+	if !stack.runs.hasAttachment(sid, stack.handler.connectionID) {
+		t.Fatal("attach that linearizes after the detach must retain its attachment")
 	}
 	select {
 	case <-sub1.done:
@@ -2121,8 +1998,6 @@ func TestXGWSessionAttachDetachConcurrentLifecycle(t *testing.T) {
 		t.Fatal("the detached subscription (sub1) must be stopped")
 	}
 
-	// —— 并发段:attach(control) 与 detach(control) 同会话并发,断言终态
-	// 不变式:订阅存活 ⇔ lease 在手;存活句柄未 stop;被换下句柄必已 stop。
 	var prev *xgwSubscription
 	for i := 0; i < 30; i++ {
 		var attErr, detErr error
@@ -2147,9 +2022,9 @@ func TestXGWSessionAttachDetachConcurrentLifecycle(t *testing.T) {
 		stack.handler.mu.Lock()
 		sub := stack.handler.subs[sid]
 		stack.handler.mu.Unlock()
-		held := stack.runs.HoldControl(sid, stack.handler.connectionID)
+		held := stack.runs.hasAttachment(sid, stack.handler.connectionID)
 		if (sub != nil) != held {
-			t.Fatalf("iteration %d: subscription present=%v but lease held=%v (订阅与 lease 必须同生同死)", i, sub != nil, held)
+			t.Fatalf("iteration %d: subscription present=%v but attachment retained=%v", i, sub != nil, held)
 		}
 		if sub != nil {
 			select {
@@ -2249,116 +2124,6 @@ func TestXGWSessionAttachCrossConnectionCurrentRun(t *testing.T) {
 	}
 }
 
-// TestXGWControlFencingTakeoverStorm verifies takeover fences the old holder's start, cancel,
-// and approval operations even under concurrent acquire/release calls. The accepted approval is
-// delivered exactly once, and rejected requests do not reach the source.
-func TestXGWControlFencingTakeoverStorm(t *testing.T) {
-	frc := newFakeRunControl()
-	frc.mu.Lock()
-	frc.attachHub = mustNewEventHub(t, "sess-store-1", &memEventJournal{})
-	frc.mu.Unlock()
-	stackA := newXGWStack(t, nil, frc)
-	stackB := newXGWStack(t, nil, frc)
-	t.Cleanup(stackA.handler.Close)
-	t.Cleanup(stackB.handler.Close)
-	sid := stackA.initAndNew(t)
-
-	// A attach(control) 持照;预置审批归属(服务端记录 req-storm → sid)。
-	if _, err := stackA.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0, "mode": "control"}); err != nil {
-		t.Fatalf("attach A control: %v", err)
-	}
-	frc.mu.Lock()
-	frc.approvalOwner["req-storm"] = sid
-	frc.mu.Unlock()
-
-	// 接管前基线:start/cancel/respond 各成功一次。
-	raw, err := stackA.callRaw(t, XMethodRunStart, map[string]any{
-		"sessionId": sid, "input": "storm", "requestId": "storm-run",
-	})
-	if err != nil {
-		t.Fatalf("baseline run/start: %v", err)
-	}
-	var started map[string]any
-	if err := json.Unmarshal(raw, &started); err != nil {
-		t.Fatalf("decode baseline run/start result %s: %v", raw, err)
-	}
-	runID, _ := started["runId"].(string)
-	if _, err := stackA.callRaw(t, XMethodRunCancel, map[string]any{"sessionId": sid, "runId": runID}); err != nil {
-		t.Fatalf("baseline run/cancel: %v", err)
-	}
-	if _, err := stackA.callRaw(t, XMethodApprovalRespond, map[string]any{
-		"sessionId": sid, "requestId": "req-storm",
-		"decision": map[string]any{"interrupt_id": "req-storm", "type": "approve"},
-	}); err != nil {
-		t.Fatalf("baseline approval/respond: %v", err)
-	}
-	frc.mu.Lock()
-	baseStarts, baseCancels, baseApprovals := len(frc.startCalls), len(frc.cancelCalls), len(frc.approvals)
-	frc.mu.Unlock()
-	if baseStarts != 1 || baseCancels != 1 || baseApprovals != 1 {
-		t.Fatalf("baseline source calls = start:%d cancel:%d approve:%d, want 1/1/1", baseStarts, baseCancels, baseApprovals)
-	}
-
-	// B 显式接管(确定性先行,风暴前提:lease 此刻起永不再回到 conn-A)。
-	fields, err := stackB.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0, "mode": "control"})
-	if err != nil {
-		t.Fatalf("attach B control: %v", err)
-	}
-	if fields["tookOver"] != true {
-		t.Fatalf("attach B tookOver = %v, want true (explicit takeover)", fields["tookOver"])
-	}
-
-	// 风暴:A 轰三类操作(全栈 wire),B 并发反复接管/释放(lease 在 conn-B 与
-	// 空闲之间翻转)。断言:A 的每个操作一律 -32000 + control lease 文案。
-	const iters = 30
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { // B:lease 翻转(直接 source 面,并发修改被操作对象的守卫前提)
-		defer wg.Done()
-		for i := 0; i < iters; i++ {
-			frc.AcquireControl(sid, stackB.handler.connectionID)
-			frc.ReleaseControl(sid, stackB.handler.connectionID)
-		}
-	}()
-	go func() { // A:控制操作轰炸(被接管后的全部控制操作必须明确失败)
-		defer wg.Done()
-		assertWireLeaseLost := func(what string, iter int, err error) {
-			if err == nil {
-				t.Errorf("iteration %d: %s from the evicted holder must fail", iter, what)
-				return
-			}
-			var rpcErr *protocol.RPCError
-			if !errors.As(err, &rpcErr) || rpcErr.Code != xgwErrorCode || !strings.Contains(rpcErr.Message, "control lease") {
-				t.Errorf("iteration %d: %s from the evicted holder err = %v, want -32000 control lease", iter, what, err)
-			}
-		}
-		for i := 0; i < iters; i++ {
-			_, errS := stackA.callRaw(t, XMethodRunStart, map[string]any{
-				"sessionId": sid, "input": "storm", "requestId": "storm-run",
-			})
-			assertWireLeaseLost("run/start", i, errS)
-			_, errC := stackA.callRaw(t, XMethodRunCancel, map[string]any{"sessionId": sid, "runId": runID})
-			assertWireLeaseLost("run/cancel", i, errC)
-			_, errR := stackA.callRaw(t, XMethodApprovalRespond, map[string]any{
-				"sessionId": sid, "requestId": "req-storm",
-				"decision": map[string]any{"interrupt_id": "req-storm", "type": "approve"},
-			})
-			assertWireLeaseLost("approval/respond", i, errR)
-		}
-	}()
-	wg.Wait()
-
-	// 终态:source 三类计数与基线一致——风暴期的全部拒绝零副作用,接管前已
-	// 提交的审批恰好一次(approvals 恒 1)。
-	frc.mu.Lock()
-	gotStarts, gotCancels, gotApprovals := len(frc.startCalls), len(frc.cancelCalls), len(frc.approvals)
-	frc.mu.Unlock()
-	if gotStarts != baseStarts || gotCancels != baseCancels || gotApprovals != baseApprovals {
-		t.Fatalf("source calls after storm = start:%d cancel:%d approve:%d, want baseline %d/%d/%d (风暴拒绝零副作用)",
-			gotStarts, gotCancels, gotApprovals, baseStarts, baseCancels, baseApprovals)
-	}
-}
-
 type fakeSessionTitleSource struct {
 	sessionID string
 	clientID  string
@@ -2400,9 +2165,9 @@ func TestXGWSessionTitleSetValidatesAndFencesSource(t *testing.T) {
 		t.Fatalf("invalid request reached source: title = %q", source.title)
 	}
 
-	source.err = fakeLeaseLostErr("sess-title", "conn-title")
+	source.err = errors.New("title write failed")
 	if _, err := h.xgwSessionTitleSet(context.Background(), json.RawMessage(`{"sessionId":"sess-title","title":"Again"}`)); err == nil {
-		t.Fatal("source fencing error was not propagated")
+		t.Fatal("source error was not propagated")
 	}
 }
 
@@ -2472,9 +2237,9 @@ func TestXGWSessionTitleGenerateDelegatesToFencedSource(t *testing.T) {
 		}
 	}
 
-	source.err = fakeLeaseLostErr("sess-title", "conn-title")
+	source.err = errors.New("title write failed")
 	if _, err := h.xgwSessionTitleGenerate(context.Background(), json.RawMessage(`{"sessionId":"sess-title"}`)); err == nil {
-		t.Fatal("source fencing error was not propagated")
+		t.Fatal("source error was not propagated")
 	}
 }
 

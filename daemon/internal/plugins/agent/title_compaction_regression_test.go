@@ -11,7 +11,7 @@ import (
 func TestGenerateTitleUsesOriginalFirstTurnAfterCompaction(t *testing.T) {
 	p, store := newTitleTestPlugin(t)
 	wireTitleControl(t, p, store)
-	p.AcquireControl(store.SessionID(), "client")
+
 	if err := store.Compact("title-user-1", "title-assistant-1", "summary"); err != nil {
 		t.Fatal(err)
 	}

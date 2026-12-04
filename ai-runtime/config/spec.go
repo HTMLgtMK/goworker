@@ -90,6 +90,18 @@ type LLMConfig struct {
 	Thinking      ThinkingConfig            `yaml:"thinking"`
 }
 
+// ReviewerConfig selects a registered provider/model or a legacy inline provider.
+// When omitted, the host uses the current chat selection with default limits.
+type ReviewerConfig struct {
+	ProviderName   string         `yaml:"provider_name,omitempty"`
+	Provider       ProviderConfig `yaml:"provider,omitempty"`
+	Model          string         `yaml:"model"`
+	TimeoutSeconds int            `yaml:"timeout_seconds"`
+	MaxInputBytes  int            `yaml:"max_input_bytes"`
+	MaxOutputBytes int            `yaml:"max_output_bytes"`
+	MaxConcurrent  int            `yaml:"max_concurrent"`
+}
+
 // MemoryConfig 是 agent 记忆模块（MTM 任务档案 + LTM 事实条目）的配置。
 // 声明式指令层（USER.md + AGENTS.md）与记忆组件同开关：Enabled=false 时两者都关。
 type MemoryConfig struct {
@@ -106,8 +118,9 @@ type MemoryConfig struct {
 
 // SessionConfig 是会话持久化模块的配置。
 type SessionConfig struct {
-	Dir     string `yaml:"dir"`     // 会话 jsonl 存储目录
-	Enabled bool   `yaml:"enabled"` // false = 会话持久化关闭，走纯内存逻辑
+	DefaultApprovalMode string `yaml:"default_approval_mode,omitempty"` // Empty means manual; applies only to new sessions.
+	Dir                 string `yaml:"dir"`                             // 会话 jsonl 存储目录
+	Enabled             bool   `yaml:"enabled"`                         // false = 会话持久化关闭，走纯内存逻辑
 	// 后台 Run 全局并发和排队上限。零值由 WithRunLimits 使用默认值。
 	MaxConcurrentRuns int `yaml:"max_concurrent_runs,omitempty"`
 	MaxPendingRuns    int `yaml:"max_pending_runs,omitempty"`
@@ -130,6 +143,7 @@ type MCPServer struct {
 // Config 是 ai-runtime 的运行配置聚合。
 type Config struct {
 	LLM      LLMConfig             `yaml:"llm"`
+	Reviewer ReviewerConfig        `yaml:"reviewer,omitempty"`
 	Memory   MemoryConfig          `yaml:"memory"`
 	Sandbox  sandbox.SandboxConfig `yaml:"sandbox"`
 	Session  SessionConfig         `yaml:"session"`

@@ -87,11 +87,14 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// linearizing submission against Retire and preventing duplicate active Runs.
 	// Do not touch channels while holding rt.mu; release the pending token after unlock.
 	run := newAgentRun(newRunID(), sessionID) // state 保持 RunQueued(不 transition,queued 状态由此启用),execute 内再推进 running
-	sess, reject := rt.reserveRun(run)
+	sess, securitySnapshot, reject := rt.reserveRun(run)
 	if reject != nil {
 		<-m.pending // ③ 预留的令牌原路归还(锁外——runtime admission 已完成)
 		return RunHandle{}, reject
 	}
+
+	// The accepted run keeps this revision even if the approval mode changes before execute gets the gate.
+	req.securitySnapshot = &securitySnapshot
 
 	// Capture one immutable global config generation before acceptance. A later /model
 	// update affects new runs only; this request carries its snapshot through execute.
@@ -359,11 +362,13 @@ func teeRunCallbacks(cb RunCallbacks, hub *EventHub, runID string) RunCallbacks 
 	return teed
 }
 
-// teePublishCallbackEvent maps usage and iteration callbacks to run events.
+// teePublishCallbackEvent maps usage, iteration and Auto decision callbacks to run events.
 func teePublishCallbackEvent(hub *EventHub, runID, event string, data any) {
 	switch event {
 	case runtimeconfig.EventUsage, runtimeconfig.EventIteration:
 		teePublish(hub, runID, session.EventUsageProgress, data)
+	case session.EventAutoDecision:
+		teePublish(hub, runID, session.EventAutoDecision, data)
 	}
 }
 

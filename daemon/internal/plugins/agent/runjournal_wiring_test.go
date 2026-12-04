@@ -391,7 +391,7 @@ func TestReleasedSessionRecoveryPrecedesRuntimePublication(t *testing.T) {
 	<-secondStarted
 
 	const connectionID = "run-during-reopen"
-	p.AcquireControl(sessionID, connectionID)
+
 	runDuringReopenID, _, runDuringReopenErr := p.StartRun(sessionID, connectionID, "should wait for recovery", "during-reopen", model.RunToolOptions{})
 
 	recovery.unblock()
@@ -453,7 +453,6 @@ func TestLoadBoundSessionDoesNotInterruptLiveRun(t *testing.T) {
 	defer close(gated.release)
 	p := newPersistedPlugin(t, gated)
 	sid := p.CurrentSessionID()
-	p.AcquireControl(sid, "connection-live")
 
 	runID, _, err := p.StartRun(sid, "connection-live", "keep running", "request-live", model.RunToolOptions{})
 	if err != nil {

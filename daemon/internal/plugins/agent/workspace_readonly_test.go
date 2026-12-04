@@ -55,10 +55,7 @@ func TestMissingWorkspaceAllowsHistoryButRejectsMutations(t *testing.T) {
 	if _, err := p.StartRunSync(id, runtimeagent.RunRequest{Input: "hello"}, runtimeagent.RunCallbacks{}); err == nil {
 		t.Fatal("run on unavailable workspace must fail")
 	}
-	p.AcquireControl(id, "client")
-	if !p.HoldControl(id, "client") {
-		t.Fatal("historical session control was not acquired")
-	}
+
 	if _, _, err := p.StartRun(id, "client", "hello", "request-1", model.RunToolOptions{}); err == nil || !strings.Contains(err.Error(), "read-only") {
 		t.Fatalf("x-goworker run on unavailable workspace = %v, want read-only error", err)
 	}
@@ -137,10 +134,7 @@ func TestWorkspaceRemovedAfterLoadFencesPromptAndRunStarts(t *testing.T) {
 	if err := os.Remove(workspace); err != nil {
 		t.Fatal(err)
 	}
-	p.AcquireControl(id, "client")
-	if !p.HoldControl(id, "client") {
-		t.Fatal("session control was not acquired")
-	}
+
 	if _, _, err := p.StartRun(id, "client", "hello", "request-removed-workspace", model.RunToolOptions{}); err == nil || !strings.Contains(err.Error(), "read-only") {
 		t.Fatalf("background start after workspace removal = %v, want read-only error", err)
 	}

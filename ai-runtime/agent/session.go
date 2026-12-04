@@ -23,22 +23,19 @@ import (
 // NewSession 创建一个会话。usage 初始清零，conversation 从空开始。
 // 有 store 时从持久化恢复会话（重启恢复），无 store（nil）时纯内存。
 func NewSession(deps SessionDeps) *Session {
-	var toolAllowRules []sandbox.ToolAllowRule
-	if deps.Config != nil {
-		toolAllowRules = cloneToolAllowRules(sandbox.NewFromConfig(&deps.Config.Sandbox).ToolAllowRules)
-	}
 	s := &Session{
-		usage:          core.NewUsageTracker(),
-		deps:           deps,
-		workDir:        deps.CWD,
-		toolAllowRules: toolAllowRules,
+		usage:         core.NewUsageTracker(),
+		deps:          deps,
+		workDir:       deps.CWD,
+		securityState: session.SecurityState{ApprovalMode: session.ApprovalModeManual},
+	}
+	if deps.SecurityStore != nil {
+		s.securityState = normalizedSecurityState(deps.SecurityStore.SecurityState())
+	} else if validAgentApprovalMode(deps.InitialApprovalMode) {
+		s.securityState.ApprovalMode = deps.InitialApprovalMode
 	}
 	_ = s.refreshConversation() // 构造时无并发，锁无害；与运行时共用统一刷新路径
 	return s
-}
-
-func cloneToolAllowRules(rules []sandbox.ToolAllowRule) []sandbox.ToolAllowRule {
-	return append([]sandbox.ToolAllowRule(nil), rules...)
 }
 
 func cloneRuntimeConfig(cfg *runtimeconfig.Config) *runtimeconfig.Config {
@@ -47,6 +44,7 @@ func cloneRuntimeConfig(cfg *runtimeconfig.Config) *runtimeconfig.Config {
 	}
 	clone := *cfg
 	clone.LLM = cfg.LLM.Clone()
+	clone.Reviewer = cfg.Reviewer.Clone()
 	clone.Sandbox.DeniedPatterns = append([]string(nil), cfg.Sandbox.DeniedPatterns...)
 	clone.Sandbox.RiskyPatterns = append(cfg.Sandbox.RiskyPatterns[:0:0], cfg.Sandbox.RiskyPatterns...)
 	clone.Sandbox.SafeCommands = append([]string(nil), cfg.Sandbox.SafeCommands...)
@@ -92,25 +90,11 @@ func (s *Session) cwd() string {
 	return s.workDir
 }
 
-func (s *Session) toolAllowRulesSnapshot() []sandbox.ToolAllowRule {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return cloneToolAllowRules(s.toolAllowRules)
-}
-
-func (s *Session) updateToolAllowRule(next sandbox.ToolAllowRule) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, rule := range s.toolAllowRules {
-		if rule.Key != next.Key {
-			continue
-		}
-		updated := cloneToolAllowRules(s.toolAllowRules)
-		updated[i] = next
-		s.toolAllowRules = updated
-		return
-	}
-	s.toolAllowRules = append(append([]sandbox.ToolAllowRule(nil), s.toolAllowRules...), next)
+func sessionSandboxConfig(cfg *runtimeconfig.Config) *sandbox.Config {
+	compiled := sandbox.NewFromConfig(&cfg.Sandbox)
+	compiled.AllowRules = nil
+	compiled.ToolAllowRules = nil
+	return compiled
 }
 
 // Run 执行一轮对话并提交历史。模型错误作为消息写入后按 Failed/Cancelled 记账；
@@ -125,6 +109,16 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 		// 未进入 ReAct，不创建 AgentRun：记取消态，成功/失败/持久化均无从谈起。
 		return RunResult{State: RunCancelled}, nil
 	}
+
+	// A run observes one immutable session-security revision. Changes made while it
+	// executes are visible only to a later Run.
+	var securitySnapshot session.SecurityState
+	if req.securitySnapshot != nil {
+		securitySnapshot = cloneSecurityState(*req.securitySnapshot)
+	} else {
+		securitySnapshot = s.SecurityState()
+	}
+	ctx = withSecurityStateSnapshot(ctx, securitySnapshot)
 
 	cfg := req.Config
 	if cfg == nil {
@@ -141,8 +135,8 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	}
 
 	// usage 是会话累计账本：跨多次 /agent 累计，直到 /new 用新对象替换当前会话才清零。
-	sandboxCfg := *sandbox.NewFromConfig(&cfg.Sandbox)
-	sandboxCfg.ToolAllowRules = s.toolAllowRulesSnapshot()
+	// Session rules are independent of legacy global allow-lists; old rules require explicit import.
+	sandboxCfg := sessionSandboxConfig(cfg)
 	// 会话工作目录渗透：client 声明经宿主校验，并在每轮按本轮 cfg 快照重新验证，
 	// 避免 Sandbox 边界收紧后沿用旧声明。通过后才优先作为工具执行目录 —— bash 的
 	// cmd.Dir 与 read/write 的相对路径基准都取自 AllowedWorkDir；为空则回退现行为
@@ -159,12 +153,23 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 		}
 		sandboxCfg.AllowedWorkDir = cwd
 	}
-	tools := s.deps.CollectTools(&sandboxCfg, req.ToolOptions)
+	hostTools := &core.HostToolCollector{}
+	req.ToolOptions.HostTools = hostTools
+	tools := s.deps.CollectTools(sandboxCfg, req.ToolOptions)
 	// 连接级工具源惰性合并：probe 只在本轮确实收集工具时发生一次，probe 失败
 	// 返回空切片，不影响 bash/mcp 工具。
 	if req.ToolSource != nil {
 		tools = append(tools, req.ToolSource(ctx)...)
 	}
+	toolSet, err := core.NewToolSet(hostTools.Tools(), tools)
+	if err != nil {
+		err = fmt.Errorf("agent: assemble tools: %w", err)
+		if cb.Write != nil {
+			cb.Write(fmt.Sprintf("✘ %v\n", err))
+		}
+		return RunResult{State: RunFailed, Err: err}, nil
+	}
+	tools = toolSet.Definitions()
 
 	// 命令决策审计：配置开启时首次 Run 惰性打开，复用文件句柄（不每轮重开）。
 	if s.audit == nil && cfg.Sandbox.AuditLog {
@@ -187,11 +192,12 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	// 每 Run 一实例的错误捕获(AC-1):捕获 AfterAgentEvent.Err 供最终记账,
 	// 见 errcapture.go 的 happens-before 论证。
 	errCap := &runErrorCapture{}
-	mws := s.buildMiddlewareChain(cb, provider, &sandboxCfg, cfg, decisions, errCap)
+	policy, reviewer, policyEnabled := s.autoApprovalDependencies(ctx, securitySnapshot, sandboxCfg, cfg)
+	mws := s.buildMiddlewareChain(cb, provider, sandboxCfg, cfg, decisions, errCap, policy, reviewer, policyEnabled, securitySnapshot.ApprovalMode == session.ApprovalModeAuto, toolSet)
 	systemPrompt := s.buildSystemPrompt(cfg, tools)
 
 	opts := []coreagent.Option{coreagent.WithMaxIterations(cfg.LLM.MaxIterations)}
-	agent := coreagent.NewAgent(provider, systemPrompt, tools, mws, opts...)
+	agent := coreagent.NewAgent(provider, systemPrompt, toolSet, mws, opts...)
 
 	// agentCtx 不设硬超时：多轮 tool call 总耗时不可控，5 分钟硬超时只会在工具循环
 	// 中途切断会话，且超时瞬间 sendToken 会把唯一的错误提示吞掉，前端表现成"莫名停止"。
@@ -313,9 +319,90 @@ func (s *Session) streamTokens(cfg *runtimeconfig.Config, cb RunCallbacks, agent
 	}
 }
 
-// buildMiddlewareChain 组装中间件：HITL、usage、iteration、可选 memory、compression，最后捕获错误。
+func (s *Session) autoApprovalDependencies(ctx context.Context, state session.SecurityState, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config) (sandbox.PolicySnapshot, middlewares.AutoReviewer, bool) {
+	policyEnabled := state.ApprovalMode == session.ApprovalModeManual || state.ApprovalMode == session.ApprovalModeAcceptEdits || state.ApprovalMode == session.ApprovalModeAuto
+	identity, ok := RunIdentityFromContext(ctx)
+	sessionID := "unmanaged-run"
+	if ok {
+		sessionID = identity.SessionID
+	}
+	policyRules := sessionPolicyRules(sessionID, state.Rules)
+	policy, err := sandbox.NewPolicySnapshot(sessionID, sandbox.ApprovalMode(state.ApprovalMode), sandboxCfg, policyRules)
+	if err != nil {
+		slog.Warn("sandbox: build run policy snapshot failed; session approval will deny", "err", err)
+		return sandbox.PolicySnapshot{}, nil, policyEnabled
+	}
+	if state.ApprovalMode != session.ApprovalModeAuto || s.deps.NewReviewer == nil || cfg == nil {
+		return policy, nil, policyEnabled
+	}
+	review, err := s.deps.NewReviewer(cfg)
+	if err != nil {
+		slog.Warn("reviewer: construct reviewer failed; auto approval will deny", "err", err)
+		return policy, nil, policyEnabled
+	}
+	return policy, review, policyEnabled
+}
+
+func sessionPolicyRules(sessionID string, rules []session.ScopedRule) []sandbox.SessionAllowRule {
+	converted := make([]sandbox.SessionAllowRule, 0, len(rules))
+	for _, rule := range rules {
+		if rule.ToolID != "bash" {
+			continue
+		}
+		var scope struct {
+			Kind   string   `json:"kind"`
+			Tokens []string `json:"tokens"`
+		}
+		if err := json.Unmarshal(rule.Scope, &scope); err != nil || scope.Kind != "command_tokens" || len(scope.Tokens) == 0 {
+			continue
+		}
+		maxRisk, err := sandbox.ParseRiskLevel(rule.Risk)
+		if err != nil {
+			continue
+		}
+		effects, ok := sessionRuleEffects(rule.Effects)
+		if !ok || effects == 0 {
+			continue
+		}
+		converted = append(converted, sandbox.SessionAllowRule{
+			ID: rule.ID, SessionID: sessionID, ToolIdentity: "bash",
+			CommandTokens: append([]string(nil), scope.Tokens...), MaxRisk: maxRisk,
+			Effects: effects, Scope: "command_tokens",
+		})
+	}
+	return converted
+}
+
+func sessionRuleEffects(names []string) (sandbox.Effects, bool) {
+	var effects sandbox.Effects
+	for _, name := range names {
+		switch name {
+		case "file_read":
+			effects = effects.Add(sandbox.EffectFileRead)
+		case "file_write":
+			effects = effects.Add(sandbox.EffectFileWrite)
+		case "network":
+			effects = effects.Add(sandbox.EffectNetwork)
+		case "privileged":
+			effects = effects.Add(sandbox.EffectPrivileged)
+		case "destructive":
+			effects = effects.Add(sandbox.EffectDestructive)
+		case "secret_access":
+			effects = effects.Add(sandbox.EffectSecretAccess)
+		case "process_spawn":
+			effects = effects.Add(sandbox.EffectProcessSpawn)
+		case "code_execution":
+			effects = effects.Add(sandbox.EffectCodeExecution)
+		default:
+			return 0, false
+		}
+	}
+	return effects, true
+}
+
+// buildMiddlewareChain 组装中间件；HITL 放在链尾，审批前的参数修改由其他 hook 完成。
 // memory 在 compression 前以便按注入后的历史计量；错误捕获读取 AfterAgentEvent.Err。
-func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture) []core.Middleware {
+func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture, policy sandbox.PolicySnapshot, autoReviewer middlewares.AutoReviewer, policyEnabled, autoMode bool, toolSet *core.ToolSet) []core.Middleware {
 	publish := func(event string, data any) {
 		if cb.Publish != nil {
 			cb.Publish(event, data)
@@ -323,17 +410,27 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 	}
 
 	hitlOptions := []middlewares.HITLOption{middlewares.WithAudit(s.audit)}
-	if s.deps.PersistAllowRule != nil {
-		hitlOptions = append(hitlOptions, middlewares.WithAllowAlways(s.deps.PersistAllowRule))
+	if s.deps.SecurityStore != nil {
+		hitlOptions = append(hitlOptions, middlewares.WithSessionAllowAlways(s.AddScopedRule))
 	}
-	if s.deps.PersistToolAllowRule != nil {
-		hitlOptions = append(hitlOptions, middlewares.WithToolAllowAlways(func(rule sandbox.ToolAllowRule) error {
-			if err := s.deps.PersistToolAllowRule(rule); err != nil {
-				return err
+	if policyEnabled {
+		identity := func(ctx context.Context) (string, string, bool) {
+			runIdentity, ok := RunIdentityFromContext(ctx)
+			if ok {
+				return runIdentity.SessionID, runIdentity.RunID, true
 			}
-			s.updateToolAllowRule(rule)
-			return nil
-		}))
+			if policy.ApprovalMode() == sandbox.ApprovalModeManual {
+				return policy.SessionID(), "unmanaged-run", true
+			}
+			return "", "", false
+		}
+		hitlOptions = append(hitlOptions, middlewares.WithSessionPolicy(policy, identity, autoReviewer, toolSet))
+		// Keep observing fail-closed denials even if snapshot construction failed.
+		if autoMode {
+			hitlOptions = append(hitlOptions, middlewares.WithAutoDecisionObserver(func(event session.AutoDecisionEvent) {
+				publish(session.EventAutoDecision, event)
+			}))
+		}
 	}
 	hitlMw := middlewares.NewHITLMiddleware(*sandboxCfg, hitl.NewChannelDecisionProvider(decisions), hitlOptions...)
 	// usage：观察 AfterModel 记账（累计到会话边界才清零），publish 抛 core.Usage 快照。
@@ -356,7 +453,7 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 		cfg.LLM.CompressAt,
 	)
 
-	mws := []core.Middleware{hitlMw, usageMw, iterationMw}
+	mws := []core.Middleware{usageMw, iterationMw}
 	if s.deps.Memory != nil {
 		memMw := middlewares.NewMemoryMiddleware(&memoryClientAdapter{s.deps.Memory}, cfg.Memory, contextWindow(cfg))
 		mws = append(mws, memMw)
@@ -369,7 +466,8 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 		}
 		mws = append(mws, middlewares.NewTitleMiddleware(s.deps.TitleStore, once, provider, cfg, s.deps.SessionEvent))
 	}
-	return append(mws, compressMw, errCap)
+	// The policy must see the final arguments immediately before dispatch.
+	return append(mws, compressMw, errCap, hitlMw)
 }
 
 func contextWindow(cfg *runtimeconfig.Config) int {

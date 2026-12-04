@@ -259,7 +259,8 @@ type BeforeToolEvent struct {
 	Iteration int
 	History   []Message
 	Tool      *ToolCall
-	ToolDef   *Tool // 命中的工具定义（含 Metadata）；未知工具时为 nil
+	ToolDef   *Tool      // 命中的工具定义（含 Metadata）；未知工具时为 nil
+	Entry     *ToolEntry // Immutable identity shared by policy and dispatch.
 	Emit      TokenEmitter
 	Args      map[string]any
 	Abort     *ToolAbort

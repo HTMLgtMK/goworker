@@ -319,7 +319,9 @@ func (f *StdinFrontend) Run() error {
 			}
 		}
 
-		ctx := model.NewContext(agentcontrol.WithBinding(context.Background(), f.binding), f.Write, f.decide, nil)
+		commandCtx := agentcontrol.WithBinding(context.Background(), f.binding)
+		commandCtx = agentcontrol.WithCLISecurityClientID(commandCtx, f.connectionID)
+		ctx := model.NewContext(commandCtx, f.Write, f.decide, nil)
 
 		// 注入 WriteToken — 所有渲染逻辑收敛至此
 		ctx.WriteToken = f.handleToken
@@ -382,7 +384,11 @@ func (f *StdinFrontend) createDraftSession() error {
 		sessionID string
 		err       error
 	)
-	if creator, ok := value.(model.ConnectionBoundSessionCreator); ok {
+	if creator, ok := value.(model.DraftSessionCreator); ok {
+		sessionID, err = creator.CreateBoundSessionFromDraft("", f.connectionID, f.binding.Draft())
+	} else if f.binding.Draft().ApprovalMode != "" {
+		return fmt.Errorf("session creation does not support draft approval mode")
+	} else if creator, ok := value.(model.ConnectionBoundSessionCreator); ok {
 		sessionID, err = creator.CreateBoundSessionForConnection("", f.connectionID)
 	} else {
 		sessionID, err = source.CreateBoundSession("")
@@ -418,7 +424,9 @@ func (f *StdinFrontend) finishSession(ctx context.Context) error {
 
 func (f *StdinFrontend) releaseSessionReference() {
 	if value, ok := f.engine.Capability(model.SessionSourceCapability); ok {
-		if binder, ok := value.(model.MultiSessionBinder); ok {
+		if releaser, ok := value.(interface{ ReleaseConnection(string) }); ok {
+			releaser.ReleaseConnection(f.connectionID)
+		} else if binder, ok := value.(model.MultiSessionBinder); ok {
 			binder.BindConnectionSessionReference(f.connectionID, "")
 		}
 	}

@@ -20,32 +20,73 @@ func ProviderFactory(client *http.Client) func(*runtimeconfig.Config) (core.Prov
 		if err != nil {
 			return nil, err
 		}
-		switch provider.Type {
-		case runtimeconfig.ProviderTypeOpenAI:
-			return runtimeopenai.NewProvider(
-				cfg.LLM.Current.Provider,
-				provider.Endpoint,
-				provider.APIKey,
-				cfg.LLM.Current.Model,
-				client,
-				runtimeopenai.WithThinkingOptions(runtimeprovider.ThinkingOptions{
-					RequestMode: model.Thinking.RequestMode,
-					Effort:      model.Thinking.Effort,
-				}),
-			), nil
+		return newConfiguredProvider(client, cfg.LLM.Current.Provider, cfg.LLM.Current.Model, provider, model)
+	}
+}
 
-		case runtimeconfig.ProviderTypeAnthropic:
-			return runtimeanthropic.NewProvider(
-				cfg.LLM.Current.Provider,
-				provider.Endpoint,
-				provider.APIKey,
-				cfg.LLM.Current.Model,
-				client,
-				runtimeanthropic.AnthropicAuthType(provider.AuthType),
-				runtimeanthropic.WithAnthropicMaxTokens(model.MaxTokens),
-			), nil
-		default:
-			return nil, fmt.Errorf("unsupported provider type %q", provider.Type)
+// ReviewerProviderFactory creates an isolated reviewer provider from the explicit
+// reviewer configuration, or from the current chat selection when it is omitted.
+func ReviewerProviderFactory(client *http.Client) func(*runtimeconfig.Config) (core.Provider, error) {
+	return func(cfg *runtimeconfig.Config) (core.Provider, error) {
+		if cfg == nil {
+			return nil, fmt.Errorf("reviewer provider: runtime config is required")
 		}
+		if client == nil {
+			return nil, fmt.Errorf("reviewer provider: HTTP client is required")
+		}
+		if err := cfg.Reviewer.Validate(); err != nil {
+			return nil, err
+		}
+		if !cfg.Reviewer.Configured() {
+			provider, model, err := cfg.LLM.ResolveCurrent()
+			if err != nil {
+				return nil, fmt.Errorf("reviewer: resolve current chat provider: %w", err)
+			}
+			return newConfiguredProvider(client, "reviewer", cfg.LLM.Current.Model, provider, model)
+		}
+		if cfg.Reviewer.ProviderName != "" {
+			selection := cfg.LLM
+			selection.Current = runtimeconfig.CurrentConfig{Provider: cfg.Reviewer.ProviderName, Model: cfg.Reviewer.Model}
+			provider, model, err := selection.ResolveCurrent()
+			if err != nil {
+				return nil, fmt.Errorf("reviewer: %w", err)
+			}
+			return newConfiguredProvider(client, "reviewer", cfg.Reviewer.Model, provider, model)
+		}
+		provider, model, err := cfg.Reviewer.Resolve()
+		if err != nil {
+			return nil, err
+		}
+		return newConfiguredProvider(client, "reviewer", cfg.Reviewer.Model, provider, model)
+	}
+}
+
+func newConfiguredProvider(client *http.Client, name, modelID string, provider runtimeconfig.ProviderConfig, model runtimeconfig.ModelConfig) (core.Provider, error) {
+	switch provider.Type {
+	case runtimeconfig.ProviderTypeOpenAI:
+		return runtimeopenai.NewProvider(
+			name,
+			provider.Endpoint,
+			provider.APIKey,
+			modelID,
+			client,
+			runtimeopenai.WithThinkingOptions(runtimeprovider.ThinkingOptions{
+				RequestMode: model.Thinking.RequestMode,
+				Effort:      model.Thinking.Effort,
+			}),
+		), nil
+
+	case runtimeconfig.ProviderTypeAnthropic:
+		return runtimeanthropic.NewProvider(
+			name,
+			provider.Endpoint,
+			provider.APIKey,
+			modelID,
+			client,
+			runtimeanthropic.AnthropicAuthType(provider.AuthType),
+			runtimeanthropic.WithAnthropicMaxTokens(model.MaxTokens),
+		), nil
+	default:
+		return nil, fmt.Errorf("unsupported provider type %q", provider.Type)
 	}
 }

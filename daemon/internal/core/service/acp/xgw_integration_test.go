@@ -33,6 +33,10 @@ import (
 // seam for background events, cross-connection approvals, and idempotency; companion xgw_test.go
 // focuses on scripted sources and wire errors. The real supervisor tee supplies run events.
 
+func approveDeviceTestTool(req *hitl.InterruptRequest) hitl.Decision {
+	return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionApprove}
+}
+
 // xgwDeviceToolName 是 ④ 的 fake 设备工具注册名(sys_ 前缀 + 客户端原名)。
 const xgwDeviceToolName = "sys_vibrate"
 
@@ -69,17 +73,11 @@ func (p *xgwScriptedProvider) ChatStream(context.Context, *core.ChatRequest) (<-
 	return nil, errors.New("not implemented")
 }
 
-// xgwLiveControl mirrors the production run-control contract with in-memory idempotency and
-// leases, while using a real runtime for runs, approvals, and event subscriptions. Its only
-// test-specific part is session/lease bookkeeping.
 type xgwLiveControl struct {
 	*fakeSessionSource
 
 	m   *runtimeagent.SessionManager
 	sid string // runtime id(manager 注册键 = StartRun/EnsureHub 的会话键)
-
-	leaseMu sync.Mutex
-	leases  map[string]string // sessionID → connectionID(I3 per-session 租约)
 
 	reqMu     sync.Mutex
 	runByReq  map[string]runtimeagent.RunHandle
@@ -110,7 +108,7 @@ func newXGWLiveControl(t *testing.T, id string, pv core.Provider, collect func(*
 	if err := m.Register(rt); err != nil {
 		t.Fatalf("register runtime: %v", err)
 	}
-	return &xgwLiveControl{fakeSessionSource: &fakeSessionSource{}, m: m, sid: id, leases: map[string]string{}}
+	return &xgwLiveControl{fakeSessionSource: &fakeSessionSource{}, m: m, sid: id}
 }
 
 // SetSession 覆写:Plan A2b1 起 handler 的 session/new 不再调用 SetSession
@@ -168,9 +166,6 @@ func (f *xgwLiveControl) SessionArchived(sessionID string) bool {
 	return ok
 }
 
-// ArchiveSession in this fixture marks the session archived and rejects active runs. It does
-// not simulate lease fencing, which is covered by plugin-level tests. The run check uses the
-// manager lock before taking f.mu; production serializes check and archive under its lease guard.
 func (f *xgwLiveControl) ArchiveSession(sessionID, clientID string) error {
 	if rt := f.m.Get(f.sid); rt != nil {
 		if run := rt.Active(); run != nil {
@@ -201,15 +196,9 @@ func (f *xgwLiveControl) requireCurrent(sessionID string) error {
 	return nil
 }
 
-// StartRun mirrors runcontrol.go: lease validation, idempotency, and submission are one operation.
 func (f *xgwLiveControl) StartRun(sessionID, connectionID, input, requestID string, options model.RunToolOptions) (string, string, error) {
 	if err := f.requireCurrent(sessionID); err != nil {
 		return "", "", err
-	}
-	f.leaseMu.Lock()
-	defer f.leaseMu.Unlock()
-	if connectionID == "" || f.leases[sessionID] != connectionID {
-		return "", "", fmt.Errorf("xgwLiveControl: session %q: connection %q: %w", sessionID, connectionID, errFakeLeaseLost)
 	}
 	f.reqMu.Lock()
 	defer f.reqMu.Unlock()
@@ -236,16 +225,9 @@ func (f *xgwLiveControl) StartRun(sessionID, connectionID, input, requestID stri
 	return h.RunID, string(h.SubmitState()), nil
 }
 
-// CancelRun mirror runcontrol.go(fencing 同 StartRun):直转 manager(未知 run
-// → ErrRunNotFound)。
 func (f *xgwLiveControl) CancelRun(sessionID, connectionID, runID string) error {
 	if err := f.requireCurrent(sessionID); err != nil {
 		return err
-	}
-	f.leaseMu.Lock()
-	defer f.leaseMu.Unlock()
-	if connectionID == "" || f.leases[sessionID] != connectionID {
-		return fmt.Errorf("xgwLiveControl: session %q: connection %q: %w", sessionID, connectionID, errFakeLeaseLost)
 	}
 	return f.m.CancelRun(f.sid, runID)
 }
@@ -308,17 +290,9 @@ func (f *xgwLiveControl) PendingApprovals(sessionID string) ([]model.PendingAppr
 	return out, nil
 }
 
-// ResolveApproval mirrors production fencing: under one lease lock it verifies the holder and
-// server-recorded approval owner before submission. The owner is compared with the runtime
-// session ID; unknown, cross-session, or stale-holder requests fail.
 func (f *xgwLiveControl) ResolveApproval(sessionID, connectionID, requestID string, decision hitl.Decision) error {
 	if err := f.requireCurrent(sessionID); err != nil {
 		return err
-	}
-	f.leaseMu.Lock()
-	defer f.leaseMu.Unlock()
-	if connectionID == "" || f.leases[sessionID] != connectionID {
-		return fmt.Errorf("xgwLiveControl: session %q: connection %q: %w", sessionID, connectionID, errFakeLeaseLost)
 	}
 	owner, ok := f.m.ApprovalOwner(requestID)
 	if !ok {
@@ -382,43 +356,7 @@ func (f *xgwLiveControl) ActiveRun(sessionID string) (string, string, bool) {
 	return "", "", false
 }
 
-func (f *xgwLiveControl) AcquireControl(sessionID, connectionID string) bool {
-	if connectionID == "" {
-		return false
-	}
-	f.leaseMu.Lock()
-	defer f.leaseMu.Unlock()
-	if f.leases[sessionID] == connectionID {
-		return false
-	}
-	tookOver := f.leases[sessionID] != ""
-	f.leases[sessionID] = connectionID
-	return tookOver
-}
-
-func (f *xgwLiveControl) ReleaseControl(sessionID, connectionID string) {
-	f.leaseMu.Lock()
-	defer f.leaseMu.Unlock()
-	if f.leases[sessionID] == connectionID {
-		delete(f.leases, sessionID)
-	}
-}
-
-func (f *xgwLiveControl) HoldControl(sessionID, connectionID string) bool {
-	f.leaseMu.Lock()
-	defer f.leaseMu.Unlock()
-	return f.leases[sessionID] == connectionID
-}
-
-func (f *xgwLiveControl) ReleaseConnection(connectionID string) {
-	f.leaseMu.Lock()
-	defer f.leaseMu.Unlock()
-	for sessionID, holder := range f.leases {
-		if holder == connectionID {
-			delete(f.leases, sessionID)
-		}
-	}
-}
+func (f *xgwLiveControl) ReleaseConnection(string) {}
 
 func (f *xgwLiveControl) UnbindCapabilities(connectionID string) {
 	f.m.Capabilities().UnbindConnection(connectionID)
@@ -493,7 +431,7 @@ func newXGWToolPolicyControl(t *testing.T, id string, pv core.Provider) *xgwLive
 			if options.DisableDefaultTools {
 				return nil
 			}
-			return runtimeagent.DefaultTools(sb)
+			return runtimeagent.DefaultTools(sb, options.HostTools)
 		},
 		NewProvider: func(*runtimeconfig.Config) (core.Provider, error) { return pv, nil },
 		RunEvents:   &memEventJournal{},
@@ -502,7 +440,7 @@ func newXGWToolPolicyControl(t *testing.T, id string, pv core.Provider) *xgwLive
 	if err := m.Register(rt); err != nil {
 		t.Fatalf("register runtime: %v", err)
 	}
-	return &xgwLiveControl{fakeSessionSource: &fakeSessionSource{}, m: m, sid: id, leases: map[string]string{}}
+	return &xgwLiveControl{fakeSessionSource: &fakeSessionSource{}, m: m, sid: id}
 }
 
 type xgwToolCaptureProvider struct {
@@ -739,9 +677,6 @@ func TestXGWIntegrationBackgroundRunEventsAndIdempotency(t *testing.T) {
 	if fields["latestSeq"] != float64(0) {
 		t.Fatalf("attach latestSeq = %v, want 0 (no events yet)", fields["latestSeq"])
 	}
-	if !l.src.HoldControl(sid, l.handler.connectionID) {
-		t.Fatal("attach(mode=control) did not acquire the lease")
-	}
 
 	// run/start(持照):{runId,state} 立即返回,不等 LLM。
 	raw, err := l.liveCallRaw(t, XMethodRunStart, map[string]any{
@@ -813,7 +748,6 @@ func TestXGWIntegrationBackgroundRunEventsAndIdempotency(t *testing.T) {
 		t.Fatalf("notification params = %s, want SessionEvent as-is JSON (蛇形 session_id 键)", raws[0])
 	}
 
-	// run/get:completed + latestSeq(只读观察面,无需 lease)。
 	raw, err = l.liveCallRaw(t, XMethodRunGet, map[string]any{"sessionId": sid, "runId": runID})
 	if err != nil {
 		t.Fatalf("run/get: %v", err)
@@ -892,8 +826,8 @@ const (
 	session_event_run_finished = "run.finished"
 )
 
-// This case covers HITL approval across connections: a second control attachment takes over,
-// responds to the approval, and observes the run complete through run/get.
+// This case covers HITL approval across two simultaneous controllers; the first
+// accepted response wins and the duplicate is rejected.
 
 func TestXGWIntegrationApprovalAfterReconnect(t *testing.T) {
 	// 真实 bash + 真实 HITL 中间件链:管道命令命中 DefaultRiskyPatterns 的
@@ -906,8 +840,8 @@ func TestXGWIntegrationApprovalAfterReconnect(t *testing.T) {
 		}}},
 		{Role: "assistant", Content: "approved run done"},
 	}}
-	src := newXGWLiveControl(t, "xgw-proto-hitl", pv, func(cfg *sandbox.Config, _ runtimeagent.ToolCollectionOptions) []core.Tool {
-		return runtimeagent.DefaultTools(cfg)
+	src := newXGWLiveControl(t, "xgw-proto-hitl", pv, func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
+		return runtimeagent.DefaultTools(cfg, options.HostTools)
 	})
 
 	stackA := newXGWLiveStack(t, nil, src)
@@ -946,8 +880,7 @@ func TestXGWIntegrationApprovalAfterReconnect(t *testing.T) {
 		t.Fatalf("permission.requested payload id = %q, want req-N", req.ID)
 	}
 
-	// B:第二连接(只 initialize,不 session/new —— attach 对既有会话)显式
-	// 接管 control:tookOver=true,currentRun 快照 waiting_input。
+	// B joins the existing session and sees its waiting run snapshot.
 	stackB := newXGWLiveStack(t, nil, src)
 	stackB.liveInitialize(t)
 	logB := &xgwEventLog{}
@@ -957,8 +890,8 @@ func TestXGWIntegrationApprovalAfterReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("attach B control: %v", err)
 	}
-	if fields["tookOver"] != true {
-		t.Fatalf("attach B tookOver = %v, want true (显式接管)", fields["tookOver"])
+	if _, ok := fields["tookOver"]; ok {
+		t.Fatalf("shared attach reported takeover: %v", fields)
 	}
 	cur, ok := fields["currentRun"].(map[string]any)
 	if !ok || cur["runId"] != runID || cur["state"] != "waiting_input" {
@@ -971,35 +904,51 @@ func TestXGWIntegrationApprovalAfterReconnect(t *testing.T) {
 	}
 	bAttachLatest := uint64(bLatestF)
 
-	// 接管后原 holder 的 approval/respond 被拒(-32000,lease 在 daemon 侧
-	// 强制,不依赖前端 UI 自律),且不触达审批管理面。
-	_, err = stackA.liveCallRaw(t, XMethodApprovalRespond, map[string]any{
-		"sessionId": sid, "requestId": req.ID, "decision": map[string]any{"interrupt_id": req.ID, "type": "approve"},
-	})
-	rpcErr := wantXGWError(t, "respond from evicted holder", err)
-	if !strings.Contains(rpcErr.Message, "control lease") {
-		t.Fatalf("evicted holder message = %q, want control lease mention", rpcErr.Message)
-	}
+	// The first controller remains authorized while the approval is pending.
 	if pending, _ := src.PendingApprovals(sid); len(pending) != 1 {
-		t.Fatalf("pending approvals after evicted respond = %d, want 1 (被拒决策不得触达管理面)", len(pending))
+		t.Fatalf("pending approvals = %d, want 1", len(pending))
 	}
 
-	// 新 holder 应答 approve → 审批链路打通,run 真实完成(工具真实执行)。
-	raw, err = stackB.liveCallRaw(t, XMethodApprovalRespond, map[string]any{
-		"sessionId": sid, "requestId": req.ID, "decision": map[string]any{"interrupt_id": req.ID, "type": "approve"},
-	})
-	if err != nil {
-		t.Fatalf("respond from new holder: %v", err)
+	// Both attached controllers race over the wire; exactly one response wins.
+	type approvalResult struct {
+		raw json.RawMessage
+		err error
 	}
-	var accepted map[string]any
-	if err := json.Unmarshal(raw, &accepted); err != nil || accepted["accepted"] != true {
-		t.Fatalf("respond result = %s (%v), want {accepted:true}", raw, err)
+	approvalStart := make(chan struct{})
+	approvalCtx, cancelApprovals := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelApprovals()
+	results := make(chan approvalResult, 2)
+	for _, stack := range []*xgwLiveStack{stackA, stackB} {
+		go func() {
+			<-approvalStart
+			var result json.RawMessage
+			err := stack.client.Call(approvalCtx, XMethodApprovalRespond, map[string]any{
+				"sessionId": sid, "requestId": req.ID, "decision": map[string]any{"interrupt_id": req.ID, "type": "approve"},
+			}, &result)
+			results <- approvalResult{raw: result, err: err}
+		}()
+	}
+	close(approvalStart)
+	successes := 0
+	for range 2 {
+		result := <-results
+		if result.err != nil {
+			var rpcErr *protocol.RPCError
+			if !errors.As(result.err, &rpcErr) {
+				t.Fatalf("approval request failed outside server rejection: %v", result.err)
+			}
+			continue
+		}
+		var accepted map[string]any
+		if err := json.Unmarshal(result.raw, &accepted); err != nil || accepted["accepted"] != true {
+			t.Fatalf("respond result = %s (%v), want {accepted:true}", result.raw, err)
+		}
+		successes++
+	}
+	if successes != 1 {
+		t.Fatalf("accepted %d concurrent controller responses, want one", successes)
 	}
 
-	// run 完成:run/get(B,观察面无需 lease)返回 completed + latestSeq,且
-	// latestSeq 与 A 收到的事件流末位一致(同一会话游标)。run.finished 事件
-	// 先于终态 state 记录发布,交付到 A 的泵是异步的——以「A 的日志末位是
-	// run.finished」为收齐锚点。
 	deadline := time.Now().Add(5 * time.Second)
 	var status map[string]any
 	for {
@@ -1137,7 +1086,7 @@ func TestXGWIntegrationTokenEventWireShapes(t *testing.T) {
 	if _, err := stack.attachRaw(t, map[string]any{"sessionId": sid, "afterSeq": 0}); err != nil {
 		t.Fatalf("attach: %v", err)
 	}
-	stack.runs.AcquireControl(sid, stack.handler.connectionID)
+
 	if _, err := stack.callRaw(t, XMethodRunStart, map[string]any{
 		"sessionId": sid, "input": "x", "requestId": "wire-shape-1",
 	}); err != nil {
@@ -1337,10 +1286,6 @@ func TestXGWJSONRPCRejectsSessionAfterWorkspaceRemoval(t *testing.T) {
 	if _, err := client.SessionLoad(context.Background(), runSessionID, runWorkspace); err != nil {
 		t.Fatalf("session/load run session: %v", err)
 	}
-	plugin.AcquireControl(runSessionID, handler.connectionID)
-	if !plugin.HoldControl(runSessionID, handler.connectionID) {
-		t.Fatal("test setup: failed to acquire session control")
-	}
 	for _, dir := range []string{workspace, runWorkspace} {
 		if err := os.Remove(dir); err != nil {
 			t.Fatal(err)
@@ -1409,9 +1354,6 @@ func TestXGWIntegrationStandardMethodShapes(t *testing.T) {
 	}
 }
 
-// TestXGWIntegrationSessionArchive checks the archive response, error normalization, busy gate,
-// and read-only load after archival. Active-run rejection and lease fencing are covered by the
-// plugin-level archive tests.
 func TestXGWIntegrationSessionArchive(t *testing.T) {
 	src := newXGWLiveControl(t, "xgw-proto-archive", &xgwScriptedProvider{}, nil)
 	l := newXGWLiveStack(t, nil, src)
@@ -1488,7 +1430,7 @@ func TestXGWIntegrationDeviceToolBinderProbeAndDisconnectUnbind(t *testing.T) {
 		if reqCtx == nil {
 			reqCtx = context.Background()
 		}
-		cb := runtimeagent.RunCallbacks{Write: ctx.Writer, Decide: ctx.Decide}
+		cb := runtimeagent.RunCallbacks{Write: ctx.Writer, Decide: approveDeviceTestTool}
 		if ctx.FrontendContext.EmitToken != nil {
 			cb.EmitToken = ctx.FrontendContext.EmitToken
 		}

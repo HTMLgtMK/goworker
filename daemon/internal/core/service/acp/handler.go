@@ -12,20 +12,34 @@ import (
 	aiacp "github.com/tinguo/goworker/ai-acp"
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/session"
 	aisession "github.com/tinguo/goworker/ai-session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
+	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
 // Evaluator 执行一条用户输入（装配层通常注入 Engine.Eval）。
 type Evaluator = func(ctx *model.Context, input string) error
 
-// ProviderWriteAuthorizer decides whether one ACP connection may mutate the
-// daemon-wide provider registry. It is independent of session control leases.
-// The authorizer may be called concurrently for accepted connections. A nil
-// authorizer denies provider writes.
+// ProviderWriteAuthorizer decides whether one ACP connection may mutate global
+// configuration, including the provider registry and default approval mode. It is
+// independent of session control leases. A nil authorizer denies config writes.
+// The authorizer may be called concurrently for accepted connections.
 type ProviderWriteAuthorizer func(connectionID string) bool
+
+type sessionSecurityNotificationSource interface {
+	SessionSecurityNotificationsAvailable() bool
+}
+
+type legacyRulesPreviewSource interface {
+	PreviewLegacyRules(sessionID, clientID string) ([]xgwprotocol.XLegacyRuleCandidate, error)
+}
+
+type legacyRulesImportSource interface {
+	ImportLegacyRules(sessionID, clientID string, expectedRevision uint64, ruleIDs []string) (session.SecurityState, []xgwprotocol.XLegacyRuleImportResult, error)
+}
 
 // FrontendHandler 实现 daemon 的 ACP 会话操作。每个连接使用独立 handler，
 // 会话选择通过连接级 Binding 路由；BoundSessionSource 不可用时兼容单会话后端。
@@ -56,18 +70,25 @@ type FrontendHandler struct {
 	// titleGenerator is optional: only backends that can create a title advertise title/generate.
 	titleGenerator model.SessionTitleGeneratorSource
 
-	// connectionID 是本连接的稳定句柄(工厂内 crypto/rand 生成):x-goworker
-	// control lease 的持有者寻址面,连接退出时经 Close 归还(订阅泵清理与能力
-	// 解绑同钩子)。仅在本连接内自洽,跨连接无意义。
+	// connectionID identifies this connection for bindings and cleanup.
 	connectionID string
-	// providerWriteAllowed is granted once per connection by the transport's
-	// injected authorizer. It never follows from session lease ownership/revision.
+	// providerWriteAllowed governs global config writes for this connection,
+	// including provider management and the default approval mode. It never follows
+	// from session access or revision.
 	providerWriteAllowed bool
 	// runs 是 x-goworker 扩展协议的消费面(model.RunControlSource,工厂内
 	// 对 sessions type-assert 获得)。nil = 后端无 run control 能力(纯
 	// SessionSource 插件/测试桩):全部 x-goworker 方法诚实报错,与 loader/lister
 	// 降级同型。
 	runs model.RunControlSource
+	// security is optional and exposes only revision-fenced, session-scoped controls.
+	// securityNotifications is true only for sources that emit invalidations after their
+	// documented revision-fenced ACP security writes succeed.
+	security                    model.SessionSecuritySource
+	securityNotifications       bool
+	clientSecurityNotifications bool
+	legacyRules                 legacyRulesPreviewSource
+	legacyRuleImporter          legacyRulesImportSource
 	// events 是 x-goworker 订阅泵的下行通知面:registerXGWMethods 注入本
 	// 连接的 *aiacp.Server。nil = 无 RunControlSource，订阅方法不会注册。
 	events xgwEventSink
@@ -77,14 +98,10 @@ type FrontendHandler struct {
 
 	// subs 保存本连接每个会话的当前订阅。替换、detach 和 Close 都在 h.mu 下
 	// 更新表；泵退出按句柄身份清理，避免旧泵删除新订阅。
-	// 锁序：attach/detach/Close 可在持有 h.mu 时获取 source 的会话 guard，方向
-	// 仅为 h.mu → session guard。source 不回调 handler、不获取 h.mu，避免锁环。
+	// attach/detach commit under h.mu and may acquire the source lifecycle lock.
 	subs map[string]*xgwSubscription
 
-	// closed 是连接生命周期屏障:Close 在 h.mu 内置位,此后 attach 的提交
-	// 段一律拒绝——Close 返回之后不会再发生新的订阅提交或 control lease 获取
-	// (不复活订阅与 lease;Close/Attach 竞态:attach 的提交段与
-	// Close 的「closed 置位 + 清表」同以 h.mu 串行,二者必有一个全序)。
+	// closed prevents subscriptions from being committed after connection cleanup.
 	closed           bool
 	closedForBinding atomic.Bool
 
@@ -124,6 +141,13 @@ var (
 
 type frontendSessionLifecycle struct{ handler *FrontendHandler }
 
+func (a *frontendSessionLifecycle) SessionCreatorCapabilities() []protocol.Capability {
+	if _, ok := a.handler.multi.(model.DraftTransactionalBoundSessionCreator); ok {
+		return []protocol.Capability{xgwprotocol.XSessionCreateCapability{}}
+	}
+	return nil
+}
+
 func (a *frontendSessionLifecycle) CreateSession(ctx context.Context, req protocol.NewSessionRequest, reporter aiacp.Reporter) (aisession.ID, error) {
 	return a.handler.CreateManagedSession(ctx, req, reporter)
 }
@@ -132,6 +156,7 @@ func (a *frontendSessionLifecycle) LoadSession(ctx context.Context, id aisession
 	return a.handler.loadCanonicalSession(ctx, id, req, reporter)
 }
 
+// NewFrontendHandlerFactory constructs a handler per connection. Sessions and commands may be
 // nil (session capabilities degrade honestly; command completion is omitted); evaluate and the
 // shared SessionGate are required. Each handler gets a connection ID and optional RunControlSource
 // capability; nil session sources skip the assertion. Provider writes are denied unless an
@@ -157,8 +182,18 @@ func NewFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Comma
 			toolsReady:           make(chan struct{}),
 		}
 		if sessions != nil {
-			// RunControlSource deliberately excludes host-only synchronous methods, so ACP
-			// run/start and run/cancel cannot bypass the connection-lease fencing path.
+			if legacyRules, ok := sessions.(legacyRulesPreviewSource); ok {
+				handler.legacyRules = legacyRules
+			}
+			if importer, ok := sessions.(legacyRulesImportSource); ok {
+				handler.legacyRuleImporter = importer
+			}
+			if security, ok := sessions.(model.SessionSecuritySource); ok {
+				handler.security = security
+			}
+			if notifier, ok := sessions.(sessionSecurityNotificationSource); ok {
+				handler.securityNotifications = notifier.SessionSecurityNotificationsAvailable()
+			}
 			if runs, ok := sessions.(model.RunControlSource); ok {
 				handler.runs = runs
 			}
@@ -192,8 +227,10 @@ func (h *FrontendHandler) InitializeReady(ctx context.Context, reporter aiacp.Re
 	if capable, ok := reporter.(interface {
 		ClientCapabilities() protocol.ClientCapabilities
 	}); ok {
+		clientCapabilities := capable.ClientCapabilities()
 		h.mu.Lock()
-		h.mobileClient = isMobileClient(capable.ClientCapabilities())
+		h.mobileClient = isMobileClient(clientCapabilities)
+		h.clientSecurityNotifications = supportsSessionSecurityNotifications(clientCapabilities)
 		h.mu.Unlock()
 	}
 	h.initializeOnce.Do(func() { h.initializeDeviceTools(ctx, reporter) })
@@ -514,9 +551,15 @@ func (h *FrontendHandler) CreateManagedSession(ctx context.Context, req protocol
 	var rollback func() error
 	var responseAbort func() error
 	var err error
-	if creator, ok := h.multi.(model.ConnectionScopedTransactionalBoundSessionCreator); ok {
-		id, rollback, err = creator.CreateBoundSessionWithRollbackForConnection(req.Cwd, h.connectionID)
+	draft, hasDraft, err := sessionCreateDraft(req)
+	if err != nil {
+		return "", err
+	}
+	if creator, ok := h.multi.(model.DraftTransactionalBoundSessionCreator); ok {
+		id, rollback, err = creator.CreateBoundSessionWithRollbackFromDraft(req.Cwd, h.connectionID, draft)
 		responseAbort = rollback
+	} else if hasDraft {
+		return "", &protocol.RPCError{Code: -32000, Message: "acp frontend: initial session options not supported"}
 	} else {
 		creator, ok := h.multi.(model.TransactionalBoundSessionCreator)
 		if !ok {
@@ -680,7 +723,7 @@ func (h *FrontendHandler) Prompt(ctx context.Context, sessionID string, prompt [
 	requestClientID := h.connectionID + "\x00acp-session\x00" + sessionID
 	commandContext := &model.Context{
 		Ctx: agentcontrol.WithProviderWriteAuthorization(
-			agentcontrol.WithClientID(agentcontrol.WithBinding(ctx, requestBinding), requestClientID),
+			agentcontrol.WithSecurityClientID(agentcontrol.WithClientID(agentcontrol.WithBinding(ctx, requestBinding), requestClientID), h.connectionID),
 			h.providerWriteAllowed,
 		),
 		FrontendContext: model.FrontendContext{
