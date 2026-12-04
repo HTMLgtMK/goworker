@@ -256,6 +256,32 @@ func TestSessionDoesNotActivateLegacyGlobalToolAllowRules(t *testing.T) {
 	}
 }
 
+func TestSessionMiddlewareChainPlacesHITLAfterBeforeToolHooks(t *testing.T) {
+	cfg := runtimeconfig.Default()
+	s := NewSession(SessionDeps{Config: cfg})
+	set, err := core.NewToolSet(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mws := s.buildMiddlewareChain(RunCallbacks{}, &captureProvider{}, sessionSandboxConfig(cfg), cfg, make(chan hitl.Decision, 1), &runErrorCapture{}, sandbox.PolicySnapshot{}, nil, false, false, set)
+	found := false
+	for _, mw := range mws {
+		if _, ok := mw.(*middlewares.HITLMiddleware); ok {
+			if found {
+				t.Fatal("multiple HITL middlewares")
+			}
+			found = true
+			continue
+		}
+		if _, ok := mw.(core.BeforeTool); ok && found {
+			t.Fatalf("before-tool middleware %q runs after HITL", mw.Name())
+		}
+	}
+	if !found {
+		t.Fatal("HITL middleware missing")
+	}
+}
+
 func TestSessionDoesNotUseLegacyGlobalAllowAlwaysPersistence(t *testing.T) {
 	cfg := runtimeconfig.Default()
 	persisted := 0

@@ -400,7 +400,7 @@ func sessionRuleEffects(names []string) (sandbox.Effects, bool) {
 	return effects, true
 }
 
-// buildMiddlewareChain 组装中间件：HITL、usage、iteration、可选 memory、compression，最后捕获错误。
+// buildMiddlewareChain 组装中间件；HITL 放在链尾，审批前的参数修改由其他 hook 完成。
 // memory 在 compression 前以便按注入后的历史计量；错误捕获读取 AfterAgentEvent.Err。
 func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture, policy sandbox.PolicySnapshot, autoReviewer middlewares.AutoReviewer, policyEnabled, autoMode bool, toolSet *core.ToolSet) []core.Middleware {
 	publish := func(event string, data any) {

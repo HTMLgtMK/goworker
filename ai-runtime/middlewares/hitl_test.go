@@ -182,6 +182,33 @@ func TestHITL_MCPAllowedInAutoMode(t *testing.T) {
 	}
 }
 
+func TestHITL_LegacyPolicyUsesEntryDefinition(t *testing.T) {
+	tool := core.Tool{
+		Name: "external_write",
+		Metadata: map[string]string{
+			sandbox.ToolMetadataRequiresPermission: "true",
+			sandbox.ToolMetadataRiskLevel:          "critical",
+		},
+		Execute: func(context.Context, map[string]any) (string, error) { return "", nil },
+	}
+	set := testToolSet(t, nil, []core.Tool{tool})
+	entry, _ := set.Lookup(tool.Name)
+	for _, metadata := range []map[string]string{
+		{},
+		{sandbox.ToolMetadataRequiresPermission: "true", sandbox.ToolMetadataRiskLevel: "low"},
+	} {
+		cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "strict"})
+		mw := NewHITLMiddleware(*cfg, nil)
+		ev, _ := newToolEvent(tool.Name, nil)
+		ev.Entry = entry
+		ev.ToolDef.Metadata = metadata
+		mw.OnBeforeTool(ev)
+		if ev.Abort == nil {
+			t.Fatalf("legacy policy allowed tool with modified metadata %v", metadata)
+		}
+	}
+}
+
 func TestHITL_ForceHumanNeverOffersOrAcceptsAllowAlways(t *testing.T) {
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
 	decisions := make(chan hitl.Decision, 1)

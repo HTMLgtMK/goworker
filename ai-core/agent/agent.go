@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
@@ -24,20 +25,11 @@ func NewAgent(provider core.Provider, systemPrompt string, set *core.ToolSet, mw
 	if set == nil {
 		err = fmt.Errorf("agent: tool set is required")
 	}
-	authorizers := 0
-	for _, mw := range mws {
-		if _, ok := mw.(core.ToolAuthorizer); ok {
-			authorizers++
-		}
-	}
-	if authorizers > 1 && err == nil {
-		err = fmt.Errorf("agent: multiple tool authorizers are not supported")
-	}
 	a := &Agent{
 		provider:      provider,
 		toolSet:       set,
 		toolSetErr:    err,
-		middlewares:   mws,
+		middlewares:   append([]core.Middleware(nil), mws...),
 		maxIterations: defaultMaxIterations,
 		systemPrompt:  systemPrompt,
 	}
@@ -225,59 +217,44 @@ func (a *Agent) chat(ctx context.Context, req *core.ChatRequest, ch chan<- core.
 	return nil, false, fmt.Errorf("stream ended without a complete response")
 }
 
-// fireBeforeTool keeps authorization last and rejects identity changes by hooks.
-func (a *Agent) fireBeforeTool(ev *core.BeforeToolEvent, entry *core.ToolEntry, call core.ToolCall) {
+// fireBeforeToolHook protects a single hook's tool identity.
+func fireBeforeToolHook(ev *core.BeforeToolEvent, mw core.BeforeTool) bool {
+	if ev == nil {
+		return false
+	}
+	var call core.ToolCall
+	if ev.Tool != nil {
+		call = *ev.Tool
+	}
 	deny := func(message string) {
 		ev.Abort = &core.ToolAbort{Messages: []core.Message{{Role: "tool", ToolCallID: call.ID, Content: message}}}
 	}
-	for _, final := range []bool{false, true} {
-		for _, mw := range a.middlewares {
-			m, ok := mw.(core.BeforeTool)
-			_, authorizer := mw.(core.ToolAuthorizer)
-			if !ok || authorizer != final {
-				continue
-			}
-			if ev.Tool == nil || *ev.Tool != call || ev.Entry != entry {
-				deny("tool identity changed before execution")
-				return
-			}
-			if authorizer {
-				definition := entry.Definition()
-				ev.ToolDef = &definition
-			}
-			resp := m.OnBeforeTool(ev)
-			if ev.Abort != nil {
-				return
-			}
-			if resp != nil && resp.Err != nil {
-				deny("tool authorization failed")
-				return
-			}
+	if ev.Tool == nil || ev.Entry == nil {
+		deny("tool identity missing before execution")
+		return false
+	}
+	entry := ev.Entry
+	resp := mw.OnBeforeTool(ev)
+	if resp != nil && resp.Err != nil {
+		slog.Error("agent: before-tool middleware failed", "middleware", mw.Name(), "tool", call.Function.Name, "tool_call_id", call.ID, "err", resp.Err)
+		if ev.Abort == nil {
+			deny("tool middleware failed")
 		}
+		return false
+	}
+	if ev.Abort != nil {
+		return false
 	}
 	if ev.Tool == nil || *ev.Tool != call || ev.Entry != entry {
 		deny("tool identity changed before execution")
+		return false
 	}
+	return true
 }
 
 // fireMiddlewareEvent 统一分发 middleware 事件到各 hook 接口。
 // event 必须是 *core.{Before,After}{Agent,Model,Tool}Event 的指针。
 func (a *Agent) fireMiddlewareEvent(event any) {
-	if ev, ok := event.(*core.BeforeToolEvent); ok {
-		if ev == nil {
-			return
-		}
-		if ev.Tool == nil || ev.Entry == nil {
-			var callID string
-			if ev.Tool != nil {
-				callID = ev.Tool.ID
-			}
-			ev.Abort = &core.ToolAbort{Messages: []core.Message{{Role: "tool", ToolCallID: callID, Content: "tool identity missing before execution"}}}
-			return
-		}
-		a.fireBeforeTool(ev, ev.Entry, *ev.Tool)
-		return
-	}
 	for _, mw := range a.middlewares {
 		switch ev := event.(type) {
 		case *core.BeforeAgentEvent:
@@ -295,6 +272,12 @@ func (a *Agent) fireMiddlewareEvent(event any) {
 		case *core.AfterModelEvent:
 			if m, ok := mw.(core.AfterModel); ok {
 				m.OnAfterModel(ev)
+			}
+		case *core.BeforeToolEvent:
+			if m, ok := mw.(core.BeforeTool); ok {
+				if !fireBeforeToolHook(ev, m) {
+					return
+				}
 			}
 		case *core.AfterToolEvent:
 			if m, ok := mw.(core.AfterTool); ok {

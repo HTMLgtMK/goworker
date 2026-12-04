@@ -115,6 +115,21 @@ func TestAutoApprovalForceHumanNeverRoutesThroughReviewerOrHITL(t *testing.T) {
 	assertAutoToolResult(t, ev, "human approval")
 }
 
+func TestSessionPolicyUsesEntryInsteadOfMutableToolDefinition(t *testing.T) {
+	fake := &fakeAutoReviewer{verdict: reviewer.VerdictAllow}
+	mw, bash := newAutoMiddleware(t, sandbox.ModeNormal, fake)
+	bash.Metadata = map[string]string{"permission_policy": "always_hitl"}
+	mw.toolSet = testToolSet(t, []core.Tool{bash}, nil)
+	ev, _ := newToolEvent("bash", map[string]any{"command": "python -c 'print(1)'"})
+	ev.ToolDef = &core.Tool{Name: "bash", Metadata: map[string]string{}}
+	ev.Entry, _ = mw.toolSet.Lookup("bash")
+	mw.OnBeforeTool(ev)
+	if ev.Abort == nil || fake.calls != 0 {
+		t.Fatalf("abort=%v reviewer calls=%d, want force-human denial", ev.Abort, fake.calls)
+	}
+	assertAutoToolResult(t, ev, "human approval")
+}
+
 func TestAutoApprovalReviewsDeclaredExternalTools(t *testing.T) {
 	for _, name := range []string{"mcp_filesystem", "sys_camera", "other_tool"} {
 		for _, tc := range []struct {

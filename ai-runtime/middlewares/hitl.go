@@ -166,8 +166,6 @@ func NewHITLMiddleware(cfg sandbox.Config, dp hitl.DecisionProvider, opts ...HIT
 
 func (mw *HITLMiddleware) Name() string { return "HITLMiddleware" }
 
-func (*HITLMiddleware) ToolAuthorization() {}
-
 func (mw *HITLMiddleware) OnBeforeModel(ev *core.BeforeModelEvent) *core.MiddlewareResponse {
 	return &core.MiddlewareResponse{}
 }
@@ -187,6 +185,10 @@ func (mw *HITLMiddleware) OnBeforeTool(ev *core.BeforeToolEvent) *core.Middlewar
 	name := ev.Tool.Function.Name
 	if mw.policyEnabled {
 		return mw.checkSessionPolicy(ev)
+	}
+	if ev.Entry != nil {
+		definition := ev.Entry.Definition()
+		ev.ToolDef = &definition
 	}
 	if name == "bash" {
 		return mw.checkBash(ev)

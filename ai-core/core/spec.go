@@ -304,13 +304,6 @@ type BeforeTool interface {
 	OnBeforeTool(*BeforeToolEvent) *MiddlewareResponse
 }
 
-// ToolAuthorizer runs after other BeforeTool hooks, immediately before dispatch.
-// Only one authorizer may be registered on an agent.
-type ToolAuthorizer interface {
-	BeforeTool
-	ToolAuthorization()
-}
-
 type AfterTool interface {
 	Middleware
 	OnAfterTool(*AfterToolEvent) *MiddlewareResponse
