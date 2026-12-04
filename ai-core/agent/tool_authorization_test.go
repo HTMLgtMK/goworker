@@ -24,6 +24,38 @@ func (h toolAuthorizationHook) OnBeforeTool(ev *core.BeforeToolEvent) *core.Midd
 	return nil
 }
 
+func TestBeforeToolUsesMiddlewareEventDispatcher(t *testing.T) {
+	set := testToolSet(t, []core.Tool{{Name: "test", Execute: func(context.Context, map[string]any) (string, error) { return "", nil }}})
+	entry, _ := set.Lookup("test")
+	call := core.ToolCall{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: "test"}}
+	var order []string
+	a := NewAgent(nil, "", set, []core.Middleware{
+		toolAuthorizationHook{f: func(*core.BeforeToolEvent) { order = append(order, "authorize") }},
+		toolHook{f: func(*core.BeforeToolEvent) { order = append(order, "before") }},
+	})
+	ev := &core.BeforeToolEvent{Tool: &call, Entry: entry}
+	a.fireMiddlewareEvent(ev)
+	if len(order) != 2 || order[0] != "before" || order[1] != "authorize" || ev.Abort != nil {
+		t.Fatalf("order=%v abort=%v", order, ev.Abort)
+	}
+}
+
+func TestBeforeToolDispatcherRejectsMissingIdentity(t *testing.T) {
+	a := NewAgent(nil, "", testToolSet(t, nil), nil)
+	for _, ev := range []*core.BeforeToolEvent{
+		{},
+		{Tool: &core.ToolCall{ID: "call"}},
+	} {
+		a.fireMiddlewareEvent(ev)
+		if ev.Abort == nil {
+			t.Fatal("missing tool identity was not rejected")
+		}
+		if ev.Tool != nil && ev.Abort.Messages[0].ToolCallID != ev.Tool.ID {
+			t.Fatalf("abort is not correlated with tool call: %+v", ev.Abort)
+		}
+	}
+}
+
 func TestAuthorizationSeesFinalArgsAndSameEntry(t *testing.T) {
 	var approved, executed string
 	tool := core.Tool{Name: "test", Execute: func(_ context.Context, args map[string]any) (string, error) {

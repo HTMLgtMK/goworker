@@ -155,7 +155,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 						tool := entry.Definition()
 						btEv := &core.BeforeToolEvent{Ctx: ctx, Iteration: iter, History: messages, Tool: &tc, ToolDef: &tool, Entry: entry, Emit: tokenEmitter{ch: ch}, Args: args}
 						originalCall := tc
-						a.fireBeforeTool(btEv, entry, originalCall)
+						a.fireMiddlewareEvent(btEv)
 						tc = originalCall
 						args = btEv.Args
 						if btEv.Abort != nil {
@@ -263,6 +263,21 @@ func (a *Agent) fireBeforeTool(ev *core.BeforeToolEvent, entry *core.ToolEntry, 
 // fireMiddlewareEvent 统一分发 middleware 事件到各 hook 接口。
 // event 必须是 *core.{Before,After}{Agent,Model,Tool}Event 的指针。
 func (a *Agent) fireMiddlewareEvent(event any) {
+	if ev, ok := event.(*core.BeforeToolEvent); ok {
+		if ev == nil {
+			return
+		}
+		if ev.Tool == nil || ev.Entry == nil {
+			var callID string
+			if ev.Tool != nil {
+				callID = ev.Tool.ID
+			}
+			ev.Abort = &core.ToolAbort{Messages: []core.Message{{Role: "tool", ToolCallID: callID, Content: "tool identity missing before execution"}}}
+			return
+		}
+		a.fireBeforeTool(ev, ev.Entry, *ev.Tool)
+		return
+	}
 	for _, mw := range a.middlewares {
 		switch ev := event.(type) {
 		case *core.BeforeAgentEvent:
