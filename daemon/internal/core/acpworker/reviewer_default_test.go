@@ -23,7 +23,7 @@ func TestWorkerReviewerDefaultsToChatProvider(t *testing.T) {
 		}
 		requests <- request.Model
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"verdict\":\"allow\"}"},"finish_reason":"stop"}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"submit_review","arguments":"{\"verdict\":\"allow\"}"}}]},"finish_reason":"tool_calls"}]}`))
 	}))
 	defer server.Close()
 	cfg := runtimeconfig.Default()

@@ -24,7 +24,7 @@ func TestRegisteredReviewerUsesSelectedEndpointAndCredentials(t *testing.T) {
 		}
 		requests <- body
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"verdict\":\"allow\"}"},"finish_reason":"stop"}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"submit_review","arguments":"{\"verdict\":\"allow\"}"}}]},"finish_reason":"tool_calls"}]}`))
 	}))
 	defer server.Close()
 
@@ -48,9 +48,10 @@ func TestRegisteredReviewerUsesSelectedEndpointAndCredentials(t *testing.T) {
 		t.Fatalf("review = %q, %v", verdict, err)
 	}
 	req := <-requests
-	if req["model"] != "review-model" || req["tools"] != nil {
+	if req["model"] != "review-model" || req["tool_choice"] != "required" {
 		t.Fatalf("unexpected reviewer request: %v", req)
 	}
+	assertDecisionTool(t, req)
 }
 
 func TestDefaultReviewerUsesChatProviderWithIndependentRequest(t *testing.T) {
@@ -63,7 +64,7 @@ func TestDefaultReviewerUsesChatProviderWithIndependentRequest(t *testing.T) {
 		}
 		requests <- body
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"verdict\":\"allow\"}"},"finish_reason":"stop"}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"submit_review","arguments":"{\"verdict\":\"allow\"}"}}]},"finish_reason":"tool_calls"}]}`))
 	}))
 	defer server.Close()
 
@@ -89,7 +90,24 @@ func TestDefaultReviewerUsesChatProviderWithIndependentRequest(t *testing.T) {
 	if req["model"] != cfg.LLM.Current.Model {
 		t.Fatalf("review model = %v, want %q", req["model"], cfg.LLM.Current.Model)
 	}
-	if tools, ok := req["tools"]; ok && tools != nil {
-		t.Fatalf("review request unexpectedly contains tools: %v", tools)
+	if req["tool_choice"] != "required" {
+		t.Fatalf("tool choice = %v", req["tool_choice"])
+	}
+	assertDecisionTool(t, req)
+}
+
+func assertDecisionTool(t *testing.T, req map[string]any) {
+	t.Helper()
+	tools, ok := req["tools"].([]any)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("review tools = %v", req["tools"])
+	}
+	tool, ok := tools[0].(map[string]any)
+	if !ok {
+		t.Fatalf("invalid tool: %v", tools[0])
+	}
+	function, ok := tool["function"].(map[string]any)
+	if !ok || function["name"] != "submit_review" {
+		t.Fatalf("invalid decision tool: %v", tool)
 	}
 }

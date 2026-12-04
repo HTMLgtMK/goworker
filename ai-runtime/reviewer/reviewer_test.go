@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,7 +13,7 @@ import (
 	"github.com/tinguo/goworker/ai-core/core"
 )
 
-func TestReviewParsesOnlySupportedVerdictsWithoutTools(t *testing.T) {
+func TestReviewParsesOnlySupportedVerdictsFromDecisionTool(t *testing.T) {
 	for _, verdict := range []Verdict{VerdictAllow, VerdictDeny, VerdictUncertain} {
 		t.Run(string(verdict), func(t *testing.T) {
 			provider := &stubProvider{response: response(`{"verdict":"` + string(verdict) + `"}`)}
@@ -29,11 +30,28 @@ func TestReviewParsesOnlySupportedVerdictsWithoutTools(t *testing.T) {
 			if provider.request == nil {
 				t.Fatal("provider did not receive a request")
 			}
-			if len(provider.request.Tools) != 0 || provider.request.ToolChoice != core.ToolChoiceNone {
-				t.Fatalf("review request exposed tools: %+v", provider.request)
+			if len(provider.request.Tools) != 1 || provider.request.ToolChoice != core.ToolChoiceRequired || provider.request.JSONMode {
+				t.Fatalf("unexpected review tool settings: %+v", provider.request)
 			}
-			if !provider.request.JSONMode {
-				t.Fatal("review request did not request JSON mode")
+			tool := provider.request.Tools[0]
+			if tool.Name != "submit_review" || tool.Execute != nil {
+				t.Fatalf("unexpected decision tool: %+v", tool)
+			}
+			encoded, err := json.Marshal(tool.Parameters)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var schema map[string]any
+			if err := json.Unmarshal(encoded, &schema); err != nil {
+				t.Fatal(err)
+			}
+			want := `{"type":"object","properties":{"verdict":{"type":"string","enum":["allow","deny","uncertain"]}},"required":["verdict"],"additionalProperties":false}`
+			var expected map[string]any
+			if err := json.Unmarshal([]byte(want), &expected); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(schema, expected) {
+				t.Fatalf("schema = %s, want %s", encoded, want)
 			}
 			if provider.request.Stream {
 				t.Fatal("review request unexpectedly enabled streaming")
@@ -53,7 +71,7 @@ func TestReviewParsesOnlySupportedVerdictsWithoutTools(t *testing.T) {
 }
 
 func TestReviewRequiresNormalFinishReason(t *testing.T) {
-	for _, finishReason := range []string{"", "length", "tool_calls", "content_filter", "error", "unknown"} {
+	for _, finishReason := range []string{"", "length", "stop", "content_filter", "error", "unknown"} {
 		t.Run(finishReason, func(t *testing.T) {
 			providerResponse := response(`{"verdict":"allow"}`)
 			providerResponse.Choices[0].FinishReason = finishReason
@@ -468,5 +486,43 @@ func (*stubProvider) ChatStream(context.Context, *core.ChatRequest) (<-chan core
 }
 
 func response(content string) *core.ChatResponse {
-	return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Content: strings.TrimSpace(content)}, FinishReason: "stop"}}}
+	return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Role: "assistant", ToolCalls: []core.ToolCall{{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: "submit_review", Arguments: strings.TrimSpace(content)}}}}, FinishReason: "tool_calls"}}}
+}
+
+func TestReviewRejectsInvalidToolCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		modify func(*core.ResponseChoice)
+	}{
+		{"plain text", func(c *core.ResponseChoice) {
+			c.Message.ToolCalls = nil
+			c.Message.Content = `{"verdict":"allow"}`
+			c.FinishReason = "stop"
+		}},
+		{"missing call", func(c *core.ResponseChoice) { c.Message.ToolCalls = nil }},
+		{"multiple calls", func(c *core.ResponseChoice) {
+			c.Message.ToolCalls = append(c.Message.ToolCalls, c.Message.ToolCalls[0])
+		}},
+		{"wrong type", func(c *core.ResponseChoice) { c.Message.ToolCalls[0].Type = "other" }},
+		{"wrong name", func(c *core.ResponseChoice) { c.Message.ToolCalls[0].Function.Name = "execute" }},
+		{"oversized content", func(c *core.ResponseChoice) { c.Message.Content = strings.Repeat("x", 129) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := response(`{"verdict":"allow"}`)
+			tc.modify(&resp.Choices[0])
+			r := newTestReviewer(t, &stubProvider{response: resp}, Config{})
+			if verdict, err := r.Review(context.Background(), "input"); err == nil {
+				t.Fatalf("accepted invalid response: %q", verdict)
+			}
+		})
+	}
+}
+
+func TestReviewIgnoresBoundedTextAlongsideToolCall(t *testing.T) {
+	resp := response(`{"verdict":"allow"}`)
+	resp.Choices[0].Message.Content = "Review complete"
+	r := newTestReviewer(t, &stubProvider{response: resp}, Config{})
+	if verdict, err := r.Review(context.Background(), "input"); err != nil || verdict != VerdictAllow {
+		t.Fatalf("verdict=%q err=%v", verdict, err)
+	}
 }

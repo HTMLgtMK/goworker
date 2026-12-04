@@ -2,11 +2,25 @@ package provider
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 )
+
+// APIError preserves the status and sanitized diagnostic returned by an upstream API.
+type APIError struct {
+	StatusCode int
+	Detail     string
+}
+
+func (e *APIError) Error() string {
+	if e.Detail == "" {
+		return fmt.Sprintf("API %d", e.StatusCode)
+	}
+	return fmt.Sprintf("API %d: %s", e.StatusCode, e.Detail)
+}
 
 // upstreamErrorLimit caps how many bytes of an upstream error body we read before
 // giving up on extracting a structured message. Error bodies are diagnostics and

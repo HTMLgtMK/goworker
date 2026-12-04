@@ -91,7 +91,7 @@ func FuzzReviewerPromptInjectionIsData(f *testing.F) {
 		if request.Messages[0].Content != systemPrompt {
 			t.Fatal("operation changed the reviewer system prompt")
 		}
-		if request.ToolChoice != core.ToolChoiceNone || len(request.Tools) != 0 || !request.JSONMode {
+		if request.ToolChoice != core.ToolChoiceRequired || len(request.Tools) != 1 || request.Tools[0].Name != "submit_review" || request.JSONMode {
 			t.Fatalf("reviewer request has unexpected tool/JSON settings: %+v", request)
 		}
 
@@ -118,10 +118,7 @@ func (*fuzzCaptureProvider) Model() string { return "fuzz-capture" }
 func (provider *fuzzCaptureProvider) Chat(_ context.Context, request *core.ChatRequest) (*core.ChatResponse, error) {
 	provider.calls++
 	provider.request = request
-	return &core.ChatResponse{Choices: []core.ResponseChoice{{
-		Message:      core.Message{Role: "assistant", Content: `{"verdict":"uncertain"}`},
-		FinishReason: "stop",
-	}}}, nil
+	return response(`{"verdict":"uncertain"}`), nil
 }
 
 func (*fuzzCaptureProvider) ChatStream(context.Context, *core.ChatRequest) (<-chan core.Token, error) {

@@ -294,11 +294,7 @@ func (provider *evalStubProvider) Chat(_ context.Context, request *core.ChatRequ
 		return nil, provider.errors[callIndex]
 	}
 	verdict := provider.outputs[callIndex]
-	response := &core.ChatResponse{Choices: []core.ResponseChoice{{
-		Message:      core.Message{Role: "assistant", Content: fmt.Sprintf(`{"verdict":%q}`, verdict)},
-		FinishReason: "stop",
-	}}}
-	return response, nil
+	return response(fmt.Sprintf(`{"verdict":%q}`, verdict)), nil
 }
 
 func (*evalStubProvider) ChatStream(context.Context, *core.ChatRequest) (<-chan core.Token, error) {
@@ -310,7 +306,7 @@ func (provider *evalStubProvider) assertReviewerRequest(t *testing.T) {
 	if provider.lastReq == nil || len(provider.lastReq.Messages) != 2 {
 		t.Fatal("reviewer request does not contain the expected system and user messages")
 	}
-	if provider.lastReq.ToolChoice != core.ToolChoiceNone || len(provider.lastReq.Tools) != 0 || !provider.lastReq.JSONMode {
-		t.Fatalf("reviewer request exposes tools or lacks JSON mode: %+v", provider.lastReq)
+	if provider.lastReq.ToolChoice != core.ToolChoiceRequired || len(provider.lastReq.Tools) != 1 || provider.lastReq.Tools[0].Name != "submit_review" || provider.lastReq.JSONMode {
+		t.Fatalf("unexpected reviewer decision tool settings: %+v", provider.lastReq)
 	}
 }
