@@ -55,7 +55,7 @@ func TestApprovalModeDecisionMatrix(t *testing.T) {
 		{
 			name: "accept edits asks on compound shell with unknown segment", mode: ApprovalModeAcceptEdits,
 			request: Request{SessionID: "session-1", RunID: "run-1", ToolCallID: "call-1", ToolName: "bash", Command: "pwd && mystery-thing"},
-			want:    EngineAsk, wantReason: "complex_command_requires_approval",
+			want:    EngineAsk, wantReason: "above_reviewer_max_risk",
 		},
 		{
 			name: "manual allows verified public GET", mode: ApprovalModeManual,
@@ -73,9 +73,9 @@ func TestApprovalModeDecisionMatrix(t *testing.T) {
 			want:    EngineAsk, wantReason: "approval_required",
 		},
 		{
-			name: "accept edits asks on network write", mode: ApprovalModeAcceptEdits,
+			name: "accept edits reviews on network write", mode: ApprovalModeAcceptEdits,
 			request: networkOperationRequest(networkCapability, "https://api.example/v1/data", HTTPMethodPOST),
-			want:    EngineAsk, wantReason: "approval_required",
+			want:    EngineReview, wantReason: "accept_edits_reviewer_required",
 		},
 		{
 			name: "manual asks on unclassified registered tool", mode: ApprovalModeManual,
@@ -83,7 +83,7 @@ func TestApprovalModeDecisionMatrix(t *testing.T) {
 		},
 		{
 			name: "accept edits asks on unclassified registered tool", mode: ApprovalModeAcceptEdits,
-			request: unclassifiedReadRequest(t), want: EngineAsk, wantReason: "approval_required",
+			request: unclassifiedReadRequest(t), want: EngineAsk, wantReason: "above_reviewer_max_risk",
 		},
 	}
 
@@ -91,7 +91,7 @@ func TestApprovalModeDecisionMatrix(t *testing.T) {
 		for _, mode := range []ApprovalMode{ApprovalModeManual, ApprovalModeAcceptEdits} {
 			want, reason := EngineAsk, "approval_required"
 			if mode == ApprovalModeAcceptEdits {
-				want, reason = EngineAllow, "accept_edits_workspace_edit"
+				want, reason = EngineReview, "accept_edits_reviewer_required"
 			}
 			cases = append(cases, approvalModeCase{
 				name: string(mode) + " " + string(operation), mode: mode,
@@ -101,10 +101,14 @@ func TestApprovalModeDecisionMatrix(t *testing.T) {
 		}
 	}
 	for _, mode := range []ApprovalMode{ApprovalModeManual, ApprovalModeAcceptEdits} {
+		reason := "approval_required"
+		if mode == ApprovalModeAcceptEdits {
+			reason = "above_reviewer_max_risk"
+		}
 		cases = append(cases, approvalModeCase{
 			name: string(mode) + " delete remains approval-gated", mode: mode,
 			request: fileOperationRequest(destructiveCapability, filepath.Join(workspace, "notes.txt"), FileOperationDelete),
-			want:    EngineAsk, wantReason: "approval_required",
+			want:    EngineAsk, wantReason: reason,
 		})
 		cases = append(cases, approvalModeCase{
 			name: string(mode) + " force-human requires a person", mode: mode,

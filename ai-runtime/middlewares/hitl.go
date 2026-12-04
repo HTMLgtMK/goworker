@@ -64,7 +64,7 @@ func WithSessionPolicy(snapshot sandbox.PolicySnapshot, identity AutoIdentity, r
 	}
 }
 
-// WithAutoDecisionObserver observes final Auto decisions without granting authority.
+// WithAutoDecisionObserver observes non-human Auto and Accept Edits decisions without granting authority.
 func WithAutoDecisionObserver(observer func(session.AutoDecisionEvent)) HITLOption {
 	return func(mw *HITLMiddleware) { mw.autoObserver = observer }
 }
@@ -236,9 +236,20 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 		return deny("missing_tool_definition", "⛔ session approval requires an assembled tool definition")
 	}
 	ev.ToolDef = &definition
+	metadata := ev.ToolDef.Metadata
+	if strings.HasPrefix(toolName, "mcp_") && mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAcceptEdits {
+		metadata = make(map[string]string, len(ev.ToolDef.Metadata)+1)
+		for key, value := range ev.ToolDef.Metadata {
+			metadata[key] = value
+		}
+		delete(metadata, sandbox.ToolMetadataRiskLevel)
+		if risk, ok := ev.ToolDef.Metadata["x-goworker/risk_level"]; ok {
+			metadata[sandbox.ToolMetadataRiskLevel] = risk
+		}
+	}
 	request := sandbox.Request{
 		SessionID: sessionID, RunID: runID, ToolCallID: ev.Tool.ID,
-		ToolName: toolName, DeclaredMetadata: ev.ToolDef.Metadata,
+		ToolName: toolName, DeclaredMetadata: metadata,
 	}
 	command := ""
 	if toolName == "bash" {
@@ -264,8 +275,8 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 		request.ParameterSummary = string(operation)
 		command = string(operation)
 	}
-	metadata := sandbox.NormalizeToolMetadata(ev.ToolDef.Metadata)
-	if toolName == "bash" && metadata.ForceHITL {
+	policyMetadata := sandbox.NormalizeToolMetadata(ev.ToolDef.Metadata)
+	if toolName == "bash" && policyMetadata.ForceHITL {
 		scope, err := sandbox.NewToolScope()
 		if err != nil {
 			return deny("invalid_tool_policy", "⛔ session approval could not verify the tool policy")
@@ -291,7 +302,7 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 		mw.recordSessionAudit(ev, started, outcome, "allow", "", "executed")
 		return &core.MiddlewareResponse{}
 	case sandbox.EngineReview:
-		if mw.autoPolicy.ApprovalMode() != sandbox.ApprovalModeAuto || mw.autoReviewer == nil {
+		if (mw.autoPolicy.ApprovalMode() != sandbox.ApprovalModeAuto && mw.autoPolicy.ApprovalMode() != sandbox.ApprovalModeAcceptEdits) || mw.autoReviewer == nil {
 			outcome.ReasonCode = "reviewer_unavailable"
 			mw.recordSessionAudit(ev, started, outcome, "review", "", "blocked")
 			return mw.block(ev, "⛔ automatic approval denied this operation: reviewer is not configured")
@@ -327,7 +338,7 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 			Command:    command,
 			RiskReason: engineRiskReason(assessment),
 			RiskLevel:  assessment.Level.String(),
-			ForceHITL:  metadata.ForceHITL,
+			ForceHITL:  policyMetadata.ForceHITL,
 			Effects:    assessment.Effects.Names(),
 			CreatedAt:  now,
 			ExpiresAt:  now.Add(hitl.DefaultTimeout),
@@ -433,7 +444,7 @@ func (mw *HITLMiddleware) toolDecision(policy sandbox.ToolPolicyMetadata) string
 		}
 		return "deny"
 	case sandbox.ModeAuto:
-		if !policy.ForceHITL && level <= mw.sandboxCfg.AutoMaxRisk {
+		if !policy.ForceHITL && level <= sandbox.RiskLow {
 			return "allow"
 		}
 		return "hitl"
@@ -586,7 +597,8 @@ func (mw *HITLMiddleware) recordAudit(out sandbox.Outcome, userDec, outcome stri
 }
 
 func (mw *HITLMiddleware) recordSessionAudit(ev *core.BeforeToolEvent, started time.Time, result sandbox.EngineOutcome, engineDecision, userDecision, outcome string) {
-	if mode := mw.autoPolicy.ApprovalMode(); (mode == sandbox.ApprovalModeAuto || mode == "") && mw.autoObserver != nil {
+	mode := mw.autoPolicy.ApprovalMode()
+	if mw.autoObserver != nil && engineDecision != "hitl" && (mode == sandbox.ApprovalModeAuto || mode == sandbox.ApprovalModeAcceptEdits || mode == "") {
 		event := session.AutoDecisionEvent{Decision: "deny", Source: "policy", ReasonCode: result.ReasonCode}
 		if outcome == "executed" {
 			event.Decision = "allow"

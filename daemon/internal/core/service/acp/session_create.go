@@ -15,8 +15,8 @@ func sessionCreateDraft(req protocol.NewSessionRequest) (agentcontrol.SessionDra
 		return agentcontrol.SessionDraft{}, false, nil
 	}
 	var options xgwprotocol.SessionCreateOptions
-	if err := json.Unmarshal(raw, &options); err != nil || options.Version != xgwprotocol.SessionCreateVersion || (options.ApprovalMode != "manual" && options.ApprovalMode != "auto") {
-		return agentcontrol.SessionDraft{}, true, &protocol.RPCError{Code: -32602, Message: "invalid x-goworker.session-create: expected version 1 and approvalMode manual or auto"}
+	if err := json.Unmarshal(raw, &options); err != nil || options.Version != xgwprotocol.SessionCreateVersion || (options.ApprovalMode != "manual" && options.ApprovalMode != "accept_edits" && options.ApprovalMode != "auto") {
+		return agentcontrol.SessionDraft{}, true, &protocol.RPCError{Code: -32602, Message: "invalid x-goworker.session-create: expected version 1 and approvalMode manual, accept_edits, or auto"}
 	}
 	return agentcontrol.SessionDraft{ApprovalMode: session.ApprovalMode(options.ApprovalMode)}, true, nil
 }

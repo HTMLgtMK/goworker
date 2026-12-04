@@ -257,8 +257,8 @@ type XSessionDefaultsSetParams struct {
 }
 
 func (p XSessionDefaultsSetParams) Validate() error {
-	if p.ApprovalMode != SessionApprovalModeManual && p.ApprovalMode != SessionApprovalModeAuto {
-		return fmt.Errorf("x-goworker: approvalMode must be manual or auto")
+	if p.ApprovalMode != SessionApprovalModeManual && p.ApprovalMode != SessionApprovalModeAcceptEdits && p.ApprovalMode != SessionApprovalModeAuto {
+		return fmt.Errorf("x-goworker: approvalMode must be manual, accept_edits, or auto")
 	}
 	return nil
 }

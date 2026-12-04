@@ -78,7 +78,7 @@ func (p *AgentPlugin) DefaultApprovalModeWriteAvailable() bool {
 
 // SetDefaultApprovalMode atomically persists the default for future sessions.
 func (p *AgentPlugin) SetDefaultApprovalMode(mode session.ApprovalMode) (session.ApprovalMode, error) {
-	if mode != session.ApprovalModeManual && mode != session.ApprovalModeAuto {
+	if mode != session.ApprovalModeManual && mode != session.ApprovalModeAcceptEdits && mode != session.ApprovalModeAuto {
 		return "", fmt.Errorf("agent: unsupported default approval mode %q", mode)
 	}
 	if !p.DefaultApprovalModeWriteAvailable() {
@@ -110,7 +110,7 @@ func (p *AgentPlugin) initialApprovalMode(override session.ApprovalMode) (sessio
 	if mode == "" {
 		mode = session.ApprovalModeManual
 	}
-	if mode != session.ApprovalModeManual && mode != session.ApprovalModeAuto {
+	if mode != session.ApprovalModeManual && mode != session.ApprovalModeAcceptEdits && mode != session.ApprovalModeAuto {
 		return "", fmt.Errorf("agent: unsupported initial approval mode %q", mode)
 	}
 	return mode, nil

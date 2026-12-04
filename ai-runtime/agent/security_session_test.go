@@ -418,7 +418,7 @@ func TestLegacySessionCommandRuleIsIgnoredAfterStoreReopen(t *testing.T) {
 	}
 }
 
-func TestSessionPolicyDependenciesEnableAcceptEditsWithoutReviewer(t *testing.T) {
+func TestSessionPolicyDependenciesConstructReviewerForAcceptEdits(t *testing.T) {
 	calls := 0
 	s := NewSession(SessionDeps{
 		NewReviewer: func(*config.Config) (middlewares.AutoReviewer, error) {
@@ -439,8 +439,8 @@ func TestSessionPolicyDependenciesEnableAcceptEditsWithoutReviewer(t *testing.T)
 	if !enabled || policy.ApprovalMode() != sandbox.ApprovalModeAcceptEdits {
 		t.Fatalf("Accept edits policy: enabled=%t mode=%q", enabled, policy.ApprovalMode())
 	}
-	if review != nil || calls != 0 {
-		t.Fatalf("Accept edits constructed reviewer %T %d times; want none", review, calls)
+	if review == nil || calls != 1 {
+		t.Fatalf("Accept edits reviewer = %T, factory calls = %d; want configured reviewer", review, calls)
 	}
 }
 

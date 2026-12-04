@@ -26,9 +26,11 @@
 
 工具 metadata 通过 `core.Tool` 在 runtime 内部传递，但 provider 序列化工具定义时不发送策略字段，避免模型修改或伪造授权元数据。
 
-## Decision 4: auto 是阈值策略，不是无条件放行
+## Decision 4: auto 是阈值策略，不是无条件放行（历史方案，已被取代）
 
-新增 `auto_max_risk`，建议默认 low：
+以下是需求阶段的历史提案，不是当前配置契约。实现后的 Accept Edits 使用 `reviewer_min_risk` / `reviewer_max_risk` 划分确定性放行、reviewer 与 HITL 区间；`auto_max_risk` 不应作为当前配置项或实现依据。保留本节仅用于记录方案演进。
+
+历史提案曾建议新增 `auto_max_risk`，默认 low：
 
 ```text
 risk <= auto_max_risk  → allow

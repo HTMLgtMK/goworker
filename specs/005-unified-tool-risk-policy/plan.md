@@ -2,15 +2,17 @@
 
 **Branch**: `005-unified-tool-risk-policy` | **Date**: 2026-09-27 | **Spec**: [spec.md](spec.md)
 
+**Implementation update (2026-12-05)**: This historical plan is superseded where it describes `sandbox.auto_max_risk` or session `accept_edits`. Legacy `sandbox.mode: auto` is fixed at benign/low; `sandbox.auto_max_risk` is removed and rejected. Session `accept_edits` uses the inclusive `sandbox.reviewer_min_risk..reviewer_max_risk` range (default medium..medium) for reviewer routing. See the current [risk-policy contract](contracts/risk-policy.md).
+
 ## Summary
 
-在 001 的 bash 命令决策引擎之上，为所有受策略控制的工具统一 `benign-reserved` 风险分类；把 critical 从“天然 deny”改成可 HITL；把 denylist hard-deny、运行模式、auto 阈值、HITL 和用户持久化批准拆成独立层。新增外部工具 metadata 接入和 tool allow rule，不污染 bash `AllowRule`。
+在 001 的 bash 命令决策引擎之上，为所有受策略控制的工具统一 `benign-reserved` 风险分类；把 critical 从“天然 deny”改成可 HITL；把 denylist hard-deny、运行模式、session reviewer 区间、HITL 和用户持久化批准拆成独立层。新增外部工具 metadata 接入和 tool allow rule，不污染 bash `AllowRule`。
 
 ## Technical Context
 
 **Language**: Go 1.26 workspace（ai-core、ai-runtime、ai-sandbox、daemon）
 
-**Storage**: 现有 config.yaml；新增 `sandbox.auto_max_risk` 和 `sandbox.tool_allow_rules`。Agent plugin 写回配置；ACP worker 至少更新进程内配置，是否落盘取决于其宿主配置能力。
+**Storage**: 现有 config.yaml；`sandbox.reviewer_min_risk` / `sandbox.reviewer_max_risk` 控制 session `accept_edits` reviewer 范围（缺省 medium..medium）。`sandbox.auto_max_risk` 已移除，出现时拒绝加载。旧 `sandbox.mode: auto` 固定 benign/low。Agent plugin 和 ACP worker 使用各自宿主的 run policy snapshot。
 
 **Protocol**: 现有 `session/request_permission`；runtime interrupt payload additive 增加 allow_always 能力 key，旧客户端缺字段时只显示 once 选项。
 

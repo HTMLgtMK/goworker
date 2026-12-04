@@ -14,7 +14,7 @@ func TestAcceptEditsAllowsOnlyTrustedWorkspaceCreateAndModify(t *testing.T) {
 		t.Run(string(operation), func(t *testing.T) {
 			request := fileOperationRequest(capability, filepath.Join(workspace, "notes.txt"), operation)
 			outcome := decideResourceRequest(t, request, ApprovalModeAcceptEdits, nil)
-			if outcome.Decision != EngineAllow || outcome.ReasonCode != "accept_edits_workspace_edit" {
+			if outcome.Decision != EngineReview || outcome.ReasonCode != "accept_edits_reviewer_required" {
 				t.Fatalf("decision = %+v, want trusted workspace edit allow", outcome)
 			}
 		})
@@ -34,16 +34,16 @@ func TestAcceptEditsDoesNotAutoAllowSensitiveOrUnclassifiedFileTargets(t *testin
 		t.Run(target, func(t *testing.T) {
 			request := fileOperationRequest(capability, target, FileOperationModify)
 			outcome := decideResourceRequest(t, request, ApprovalModeAcceptEdits, nil)
-			if outcome.Decision != EngineAsk {
-				t.Fatalf("decision = %+v, want ask for sensitive path", outcome)
+			if outcome.Decision != EngineReview {
+				t.Fatalf("decision = %+v, want reviewer for declared medium risk", outcome)
 			}
 		})
 	}
 
 	request := fileOperationRequest(capability, filepath.Join(workspace, "notes.txt"), FileOperation("unknown"))
 	outcome := decideResourceRequest(t, request, ApprovalModeAcceptEdits, nil)
-	if outcome.Decision != EngineAsk {
-		t.Fatalf("decision = %+v, want ask for unknown file operation", outcome)
+	if outcome.Decision != EngineReview {
+		t.Fatalf("decision = %+v, want reviewer for medium risk and unverified operation", outcome)
 	}
 
 	for _, tc := range []struct {
@@ -59,8 +59,8 @@ func TestAcceptEditsDoesNotAutoAllowSensitiveOrUnclassifiedFileTargets(t *testin
 			request.Targets[0].Method = tc.method
 			request.Targets[0].SecondaryValue = tc.second
 			outcome := decideResourceRequest(t, request, ApprovalModeAcceptEdits, nil)
-			if outcome.Decision != EngineAsk {
-				t.Fatalf("decision = %+v, want ask for mismatched target fields", outcome)
+			if outcome.Decision != EngineReview {
+				t.Fatalf("decision = %+v, want reviewer for mismatched target fields", outcome)
 			}
 		})
 	}
@@ -140,7 +140,7 @@ func TestNetworkWriteUnknownMethodAndUntrustedPublicScopeDoNotAutoAllow(t *testi
 		mode   ApprovalMode
 		want   EngineDecision
 	}{
-		{name: "post", method: HTTPMethodPOST, mode: ApprovalModeAcceptEdits, want: EngineAsk},
+		{name: "post", method: HTTPMethodPOST, mode: ApprovalModeAcceptEdits, want: EngineReview},
 		{name: "missing method", mode: ApprovalModeAcceptEdits, want: EngineAsk},
 		{name: "unknown method", method: HTTPMethod("TRACE"), mode: ApprovalModeAuto, want: EngineReview},
 	} {
@@ -171,7 +171,7 @@ func TestNetworkWriteUnknownMethodAndUntrustedPublicScopeDoNotAutoAllow(t *testi
 	request := networkOperationRequest(genericCapability, "https://api.example/v1/data", HTTPMethodGET)
 	outcome := decideResourceRequest(t, request, ApprovalModeAcceptEdits, nil)
 	if outcome.Decision != EngineAsk {
-		t.Fatalf("decision = %+v, want ask for origin without trusted public declaration", outcome)
+		t.Fatalf("decision = %+v, want ask for unclassified network scope without trusted public declaration", outcome)
 	}
 }
 

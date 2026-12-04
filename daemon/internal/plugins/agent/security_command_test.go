@@ -55,8 +55,12 @@ func TestSecurityCommandSessionRules(t *testing.T) {
 	if err := invoke("cli", "mode", "manual", "0"); err == nil {
 		t.Fatal("stale revision succeeded")
 	}
-	if err := invoke("cli", "mode", "accept_edits", "1"); err == nil {
-		t.Fatal("unsupported mode succeeded")
+	if err := invoke("cli", "mode", "accept_edits", "1"); err != nil {
+		t.Fatalf("accept_edits mode update: %v", err)
+	}
+	state, err := p.GetSecurityState("one", "cli")
+	if err != nil || state.ApprovalMode != session.ApprovalModeAcceptEdits || state.Revision != 2 {
+		t.Fatalf("accept_edits state = %+v, err = %v", state, err)
 	}
 	if err := invoke("cli", "legacy"); err != nil {
 		t.Fatal(err)
@@ -68,10 +72,10 @@ func TestSecurityCommandSessionRules(t *testing.T) {
 	if !strings.Contains(output.String(), candidates[0].ID) {
 		t.Fatalf("preview omitted candidate: %s", output.String())
 	}
-	if err := invoke("cli", "import", "1", candidates[0].ID); err != nil {
+	if err := invoke("cli", "import", "2", candidates[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	state, err := p.GetSecurityState("one", "cli")
+	state, err = p.GetSecurityState("one", "cli")
 	if err != nil || len(state.Rules) != 1 {
 		t.Fatalf("state = %+v, err = %v", state, err)
 	}
@@ -107,6 +111,12 @@ func TestSecurityCommandSessionRules(t *testing.T) {
 		}
 	}
 	binding.Set("")
+	if err := invoke("cli", "mode", "accept_edits"); err != nil {
+		t.Fatalf("select draft approval mode: %v", err)
+	}
+	if binding.Draft().ApprovalMode != session.ApprovalModeAcceptEdits {
+		t.Fatalf("draft mode = %q", binding.Draft().ApprovalMode)
+	}
 	if err := invoke("cli", "take-control"); err == nil {
 		t.Fatal("draft acquired control")
 	}

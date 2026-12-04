@@ -40,19 +40,21 @@ RiskAssessment.HardDeny = independent bool
 Decide(assessment, policyConfig, toolAllowRules) -> allow | hitl | deny
 ```
 
-- normal：benign/low allow，medium-reserved HITL。
-- auto：当前等级 `<= auto_max_risk` allow，否则 HITL；无 responder 时拒绝。
-- strict/readonly：benign/low allow，medium-reserved deny。
-- tool allow rule 只在 normal 下把相同 key 且风险不超上限的 HITL 降级为 allow。
-- HardDeny 和 strict/readonly 优先于所有 allow rule。
-- `auto_max_risk` 缺省 low，比较为闭区间 `<=`。
+- legacy `sandbox.mode: auto`：benign/low allow；medium-reserved HITL；不配置阈值。
+- session `accept_edits`：普通有界操作按 `reviewer_min_risk..reviewer_max_risk` 闭区间路由 reviewer，低于下限 allow，高于上限 HITL；缺省 medium..medium。复杂 shell 命令在风险不高于上限时仍进入 reviewer（包括低于下限），高于上限及 unclassified/reserved 进入 HITL。
+- session `auto`：待处理操作进入 reviewer；拒绝、uncertain、错误及超时均拒绝，不转人工。
+- strict/readonly：保留既有拒绝边界；hard deny 优先。没有宿主可信能力和副作用证明的外部工具无论自报风险等级为何均拒绝。
+- tool allow rule 仅在匹配 session grant 且身份、scope、risk、effects 均验证通过时放行。
+
+`reviewer_min_risk` 与 `reviewer_max_risk` 只接受 benign..critical，按闭区间比较且 `min <= max`；字段省略时默认为 medium，显式空值、null 和非法类型必须报错。旧 `sandbox.auto_max_risk` 已移除，配置出现该字段必须报错。
 
 ## Configuration Contract
 
 ```yaml
 sandbox:
-  mode: auto
-  auto_max_risk: low
+  mode: auto # legacy auto 固定 benign/low 自动放行
+  reviewer_min_risk: medium
+  reviewer_max_risk: medium
   allow_rules:
     - match: "git push"
       max_risk: high
@@ -63,7 +65,9 @@ sandbox:
       desc: "trusted filesystem writer"
 ```
 
-`allow_rules` 继续只表示 bash 命令规则；`tool_allow_rules` 是新增的外部工具批准状态。
+`reviewer_min_risk` / `reviewer_max_risk` 控制 session `accept_edits` 的 reviewer 区间；旧 `auto_max_risk` 不再接受。`allow_rules` 继续只表示 bash 命令规则；`tool_allow_rules` 是旧工具授权配置。
+
+Go SDK 调用 `NewPolicySnapshot` 时，`sandbox.Config.ReviewerRisk` 为 `nil` 使用默认区间；显式区间使用 `&sandbox.ReviewerRiskRange{Min: sandbox.RiskLow, Max: sandbox.RiskLow}`。快照独立复制并校验区间；原 `ReviewerMinRisk`、`ReviewerMaxRisk` 和 `ReviewerRiskConfigured` 字段已移除，直接构造 `Config` 的调用方需要迁移。
 
 旧 command-only `allow_rules` 必须原样解析。旧 sys `risk_level` 值 `never/mode/always` 只能由兼容 adapter 处理，不得进入新的 canonical metadata。
 

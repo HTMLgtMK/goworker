@@ -258,23 +258,6 @@ func (scope ToolScope) hasPublicNetworkTarget(target string) bool {
 	return false
 }
 
-func isAcceptEditsWorkspaceEdit(request Request, assessment RiskAssessment) bool {
-	if request.ToolName == "bash" || len(request.Targets) == 0 || assessment.Level > RiskMedium || assessment.Source == SourceUnclassified {
-		return false
-	}
-	if assessment.Effects == 0 || assessment.Effects&^Effects(EffectFileRead|EffectFileWrite) != 0 || !assessment.Effects.Has(EffectFileWrite) {
-		return false
-	}
-	capability := request.TrustedCapability
-	for _, target := range request.Targets {
-		if target.Kind != TargetFilePath || target.Method != "" || target.SecondaryValue != "" || (target.Operation != FileOperationCreate && target.Operation != FileOperationModify) ||
-			!containsFileOperation(capability.fileOperations, target.Operation) || isSensitiveFileTarget(target.Value) {
-			return false
-		}
-	}
-	return true
-}
-
 func isSensitiveFileTarget(target string) bool {
 	canonical, err := resolveTargetPath(target)
 	if err != nil {

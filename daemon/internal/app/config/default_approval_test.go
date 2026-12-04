@@ -10,7 +10,7 @@ func TestDefaultApprovalModeConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		value string
 		valid bool
-	}{{"", true}, {"manual", true}, {"auto", true}, {"accept_edits", false}, {"typo", false}} {
+	}{{"", true}, {"manual", true}, {"auto", true}, {"accept_edits", true}, {"typo", false}} {
 		t.Run(tc.value, func(t *testing.T) {
 			cfg := Default()
 			cfg.Session.DefaultApprovalMode = tc.value

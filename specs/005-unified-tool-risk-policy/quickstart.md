@@ -6,12 +6,13 @@
 
 ```yaml
 sandbox:
-  mode: auto
-  auto_max_risk: low
+  mode: auto # legacy auto 固定 benign/low
+  reviewer_min_risk: medium
+  reviewer_max_risk: medium
   tool_allow_rules: []
 ```
 
-benign/low 工具在 auto 模式直接执行；medium-reserved 进入 HITL。critical 不再因为等级本身被硬拒。
+Legacy `sandbox.mode: auto` 固定只自动放行 benign/low；medium-reserved 及以上进入 HITL。Session `accept_edits` 使用 reviewer min/max 闭区间（默认 medium..medium）；普通有界命令低于下限确定性放行，区间内进入 reviewer，高于上限进入 HITL。复杂 shell 命令在风险不高于上限时仍进入 reviewer（包括低于下限），高于上限或 unknown/reserved 进入 HITL。`auto_max_risk` 已移除，旧配置会被拒绝。critical 不会仅因等级本身被硬拒。
 
 ## Tool Metadata
 
@@ -42,8 +43,12 @@ go vet ./ai-core/... ./ai-dispatch/... ./ai-memory/... ./ai-runtime/... ./ai-san
 - normal + low → no interrupt
 - normal + critical without hard deny → interrupt
 - deny pattern + critical + HardDeny → deny without interrupt
-- auto + `auto_max_risk=low` + low → allow
-- auto + medium/critical/unclassified/reserved → HITL, no responder → reject
+- legacy auto + benign/low → allow; medium-reserved and above → HITL
+- accept_edits + ordinary bounded request below reviewer minimum → deterministic allow
+- accept_edits + complex shell command at or below reviewer maximum (even below minimum) → reviewer
+- accept_edits + inclusive reviewer range → reviewer; denial/error → deny
+- accept_edits + above reviewer maximum, unclassified, reserved (including complex shell) → HITL
+- old `sandbox.auto_max_risk` config → load error
 - strict/readonly + persisted tool rule + medium → reject
 - custom tool without `requires_permission` → existing pass-through
 - custom tool with `allow_always_key` → ACP includes allow_always

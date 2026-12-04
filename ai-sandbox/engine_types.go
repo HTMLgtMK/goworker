@@ -339,6 +339,18 @@ func NewPolicySnapshot(sessionID string, approvalMode ApprovalMode, config *Conf
 	if compiled.Mode == ModeReadOnly {
 		compiled.ReadOnly = true
 	}
+	if compiled.ReviewerRisk == nil {
+		compiled.ReviewerRisk = &ReviewerRiskRange{Min: RiskMedium, Max: RiskMedium}
+	}
+	if !validRiskLevel(compiled.ReviewerRisk.Min) || compiled.ReviewerRisk.Min > RiskCritical {
+		return PolicySnapshot{}, fmt.Errorf("sandbox: reviewer_min_risk must be benign through critical")
+	}
+	if !validRiskLevel(compiled.ReviewerRisk.Max) || compiled.ReviewerRisk.Max > RiskCritical {
+		return PolicySnapshot{}, fmt.Errorf("sandbox: reviewer_max_risk must be benign through critical")
+	}
+	if compiled.ReviewerRisk.Min > compiled.ReviewerRisk.Max {
+		return PolicySnapshot{}, fmt.Errorf("sandbox: reviewer_min_risk must not exceed reviewer_max_risk")
+	}
 	if len(compiled.DeniedPatterns) == 0 {
 		compiled.DeniedPatterns = MustCompile(DefaultDeniedPatterns)
 	}
@@ -435,9 +447,13 @@ func (r Request) Validate(snapshot PolicySnapshot) error {
 
 func cloneConfig(config *Config) Config {
 	if config == nil {
-		return Config{Mode: ModeNormal, AutoMaxRisk: RiskLow}
+		return Config{Mode: ModeNormal}
 	}
 	copy := *config
+	if config.ReviewerRisk != nil {
+		risk := *config.ReviewerRisk
+		copy.ReviewerRisk = &risk
+	}
 	copy.DeniedPatterns = append([]*regexp.Regexp(nil), config.DeniedPatterns...)
 	copy.RiskyPatterns = append([]*regexp.Regexp(nil), config.RiskyPatterns...)
 	copy.PatternDescs = cloneStringMap(config.PatternDescs)

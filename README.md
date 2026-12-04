@@ -76,26 +76,30 @@ interpreter `-c`, eval) and newline-joined commands are flagged. With
 
 Session security stores an approval mode per session: `manual` (default),
 `accept_edits`, or `auto`; the value is independent of `sandbox.mode`. The policy
-engine defines all three, but the current ACP control plane supports setting
+engine implements all three, but the current ACP control plane supports setting
 `manual` and `auto` only; it rejects `accept_edits`. Manual bash calls use the
 session policy engine; permission-gated external tools use their declared legacy
-risk policy. The new Auto
-review path is currently wired only for host-bound `bash`; unsupported or
-untrusted tools are denied, not sent to the reviewer. Do not rely on
-`accept_edits` to auto-approve edits. In Auto's new-engine path, hard denies, host
-execution boundaries, and applicable legacy `strict`/`readonly` restrictions take
-precedence over grants and reviewer decisions. A reviewer `allow` permits only the
-current bash call. Force-human operations and reviewer/configuration failures are
-denied in Auto, without a human-approval fallback or persistent grant.
+risk policy. Auto and Accept Edits can use the reviewer on policy-routed calls;
+external tools need a valid risk declaration in Accept Edits. `sandbox.reviewer_min_risk`
+and `sandbox.reviewer_max_risk` set its inclusive reviewer range (both default to
+`medium`): ordinary bounded commands below the minimum are deterministically allowed;
+commands in range go to the reviewer. Complex shell commands at or below the maximum
+still go to the reviewer, even below the minimum. Higher-risk and missing or invalid
+external declarations go to HITL. Legacy `sandbox.mode: auto` is separate and always
+allows only benign/low; all higher risks go to HITL. Hard denies, host execution
+boundaries, and applicable legacy `strict`/`readonly` restrictions take precedence.
+Reviewer denial, errors, or unavailable configuration fail closed without a human-
+approval fallback.
 
 The `reviewer` configuration is independent of `llm`: it does not inherit the
-agent's provider or model. When omitted, review is disabled; Auto bash calls that
-need review fail closed. If configured with a remote endpoint, the bash command
-text being reviewed leaves the machine. Configure only an endpoint whose data
-handling is acceptable; avoid sending sensitive commands to an untrusted provider.
-`max_input_bytes` checks the operation before the provider call. `max_output_bytes`
-checks the response after the provider returns; it is not a transport-level response
-size cap. Provider calls also have a configured timeout and concurrency limit.
+agent's provider or model. When omitted, review is disabled; calls routed to
+review fail closed. If configured with a remote endpoint, command text or external
+tool arguments being reviewed leave the machine. Configure only an endpoint whose
+data handling is acceptable; avoid sending sensitive operations to an untrusted
+provider. `max_input_bytes` checks the operation before the provider call.
+`max_output_bytes` checks the response after the provider returns; it is not a
+transport-level response size cap. Provider calls also have a configured timeout
+and concurrency limit.
 
 Legacy `sandbox.mode` values (`normal`, `auto`, `strict`, `readonly`, `off`) are
 not session approval modes. `sandbox.mode: off` bypasses the legacy `Evaluate`
@@ -169,7 +173,7 @@ MCP servers:
   ```
 - Server tools register as `mcp_<server>_<tool>` and are available to the agent
 - MCP bridges attach `risk_level=unclassified`, `requires_permission=true`, and a stable `allow_always_key` by default when the server provides no trusted classification
-- normal/auto/strict/readonly sandbox modes apply to MCP tools; `auto_max_risk` controls automatic execution in auto mode
+- normal/auto/strict/readonly sandbox modes apply to MCP tools; legacy `auto` always allows only benign/low risk and requires HITL above low
 - Bash command rules remain compatible with the `001-command-decision-engine`; external-tool approval uses independent `tool_allow_rules`
 - Full policy contract: `specs/005-unified-tool-risk-policy/`
 - `/mcp` — check server connection status

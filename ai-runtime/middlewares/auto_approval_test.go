@@ -985,6 +985,38 @@ func TestAcceptEditsPreservesLegacyHardDenials(t *testing.T) {
 	}
 }
 
+func TestAcceptEditsExternalToolsCannotBypassLegacyHardDenials(t *testing.T) {
+	for _, mode := range []sandbox.Mode{sandbox.ModeStrict, sandbox.ModeReadOnly, sandbox.ModeNormal} {
+		for _, tool := range []core.Tool{
+			{Name: "mcp_server_write", Metadata: map[string]string{"risk_level": "unclassified", "x-goworker/risk_level": "low", "requires_permission": "true"}},
+			{Name: "sys_write", Metadata: map[string]string{"risk_level": "low", "requires_permission": "true"}},
+		} {
+			t.Run(string(mode)+"/"+tool.Name, func(t *testing.T) {
+				cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: string(mode)})
+				policy, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeAcceptEdits, cfg, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				review := &fakeAutoReviewer{verdict: reviewer.VerdictAllow}
+				mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(make(chan hitl.Decision)), WithSessionPolicy(
+					policy, func(context.Context) (string, string, bool) { return "session-1", "run-1", true }, review, nil,
+				))
+				ev, emitter := newToolEvent(tool.Name, map[string]any{"path": "file.txt"})
+				ev.ToolDef = &tool
+				prepareTestPolicyEvent(t, mw, ev)
+				mw.OnBeforeTool(ev)
+				wantDenied := mode != sandbox.ModeNormal
+				if (ev.Abort != nil) != wantDenied || review.calls != 0 {
+					t.Fatalf("abort = %v, reviewer calls = %d; want denied=%t without review", ev.Abort, review.calls, wantDenied)
+				}
+				if _, ok := interruptFor(t, emitter.tokens, tool.Name); ok {
+					t.Fatal("hard restriction requested human approval")
+				}
+			})
+		}
+	}
+}
+
 func TestAcceptEditsForceHumanRequiresHumanWithoutAllowAlways(t *testing.T) {
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: string(sandbox.ModeNormal)})
 	policy, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeAcceptEdits, cfg, nil)
@@ -1045,6 +1077,58 @@ func TestAcceptEditsPreservesExternalForceHuman(t *testing.T) {
 	}
 }
 
+func TestAcceptEditsComplexBashRespectsRiskRangeEndToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		command      string
+		wantHITL     bool
+		wantReviewer int
+		wantAborted  bool
+	}{
+		{name: "high risk complex command requires human", command: "git push --force origin main && pwd", wantHITL: true, wantAborted: true},
+		{name: "unknown complex command requires human", command: "mystery-command && pwd", wantHITL: true, wantAborted: true},
+		{name: "low risk complex command still uses reviewer", command: "ls && pwd", wantReviewer: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{
+				Mode: string(sandbox.ModeNormal), ReviewerMinRisk: "medium", ReviewerMaxRisk: "medium",
+			})
+			policy, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeAcceptEdits, cfg, nil)
+			if err != nil {
+				t.Fatalf("NewPolicySnapshot: %v", err)
+			}
+			bash := hosttools.DefaultBashTool(nil)
+			registry := testToolSet(t, []core.Tool{bash}, nil)
+			decisions := make(chan hitl.Decision, 1)
+			review := &fakeAutoReviewer{verdict: reviewer.VerdictAllow}
+			mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionPolicy(
+				policy,
+				func(context.Context) (string, string, bool) { return "session-1", "run-1", true },
+				review,
+				registry,
+			))
+			ev, emitter := newToolEvent("bash", map[string]any{"command": tc.command})
+			ev.ToolDef = &bash
+			if tc.wantHITL {
+				pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionReject})
+			}
+			prepareTestPolicyEvent(t, mw, ev)
+			mw.OnBeforeTool(ev)
+
+			_, gotHITL := interruptFor(t, emitter.tokens, "bash")
+			if gotHITL != tc.wantHITL {
+				t.Fatalf("HITL interrupt found=%t, want %t; abort=%v", gotHITL, tc.wantHITL, ev.Abort)
+			}
+			if (ev.Abort != nil) != tc.wantAborted {
+				t.Fatalf("abort=%v, want aborted=%t", ev.Abort, tc.wantAborted)
+			}
+			if review.calls != tc.wantReviewer {
+				t.Fatalf("reviewer calls=%d, want %d", review.calls, tc.wantReviewer)
+			}
+		})
+	}
+}
+
 func TestAcceptEditsRoutesTrustedBashThroughSessionPolicy(t *testing.T) {
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: string(sandbox.ModeOff)})
 	policy, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeAcceptEdits, cfg, nil)
@@ -1054,10 +1138,11 @@ func TestAcceptEditsRoutesTrustedBashThroughSessionPolicy(t *testing.T) {
 	bash := hosttools.DefaultBashTool(nil)
 	registry := testToolSet(t, []core.Tool{bash}, nil)
 	decisions := make(chan hitl.Decision, 1)
+	reviewer := &fakeAutoReviewer{verdict: reviewer.VerdictDeny}
 	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions), WithSessionPolicy(
 		policy,
 		func(context.Context) (string, string, bool) { return "session-1", "run-1", true },
-		nil,
+		reviewer,
 		registry,
 	))
 
@@ -1069,14 +1154,13 @@ func TestAcceptEditsRoutesTrustedBashThroughSessionPolicy(t *testing.T) {
 	mw.OnBeforeTool(ev)
 
 	if ev.Abort == nil {
-		t.Fatal("Accept edits allowed a shell write without a human decision")
+		t.Fatal("reviewer denial did not block the shell write")
 	}
-	request, ok := interruptFor(t, emitter.tokens, "bash")
-	if !ok {
-		t.Fatal("Accept edits did not emit a human approval request")
+	if reviewer.calls != 1 || reviewer.operation != command {
+		t.Fatalf("reviewer calls = %d, operation = %q; want one review of the command", reviewer.calls, reviewer.operation)
 	}
-	if request.AllowAlways || request.ForceHITL {
-		t.Fatalf("write request exposed unsafe approval options: %#v", request)
+	if request, ok := interruptFor(t, emitter.tokens, "bash"); ok {
+		t.Fatalf("accept_edits reviewer path unexpectedly requested HITL: %#v", request)
 	}
 }
 

@@ -37,11 +37,22 @@ func NewFromConfig(cfg *SandboxConfig) *Config {
 		}
 	}
 
-	autoMaxRisk := RiskLow
-	if cfg.AutoMaxRisk != "" {
-		parsed, err := ParseRiskLevel(cfg.AutoMaxRisk)
-		if err == nil {
-			autoMaxRisk = parsed
+	minRisk := RiskMedium
+	if cfg.ReviewerMinRisk != "" {
+		parsed, err := ParseRiskLevel(cfg.ReviewerMinRisk)
+		if err != nil || parsed > RiskCritical {
+			minRisk = RiskUnclassified
+		} else {
+			minRisk = parsed
+		}
+	}
+	maxRisk := RiskMedium
+	if cfg.ReviewerMaxRisk != "" {
+		parsed, err := ParseRiskLevel(cfg.ReviewerMaxRisk)
+		if err != nil || parsed > RiskCritical {
+			maxRisk = RiskUnclassified
+		} else {
+			maxRisk = parsed
 		}
 	}
 
@@ -56,7 +67,7 @@ func NewFromConfig(cfg *SandboxConfig) *Config {
 
 	return &Config{
 		Mode:           Mode(cfg.Mode),
-		AutoMaxRisk:    autoMaxRisk,
+		ReviewerRisk:   &ReviewerRiskRange{Min: minRisk, Max: maxRisk},
 		AllowedWorkDir: workDir,
 		DeniedPatterns: MustCompile(denied),
 		RiskyPatterns:  MustCompile(riskyStrs),
