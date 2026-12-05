@@ -34,16 +34,16 @@ func TestAcceptEditsDoesNotAutoAllowSensitiveOrUnclassifiedFileTargets(t *testin
 		t.Run(target, func(t *testing.T) {
 			request := fileOperationRequest(capability, target, FileOperationModify)
 			outcome := decideResourceRequest(t, request, ApprovalModeAcceptEdits, nil)
-			if outcome.Decision != EngineReview {
-				t.Fatalf("decision = %+v, want reviewer for declared medium risk", outcome)
+			if outcome.Decision != EngineAsk {
+				t.Fatalf("decision = %+v, want human approval for sensitive target", outcome)
 			}
 		})
 	}
 
 	request := fileOperationRequest(capability, filepath.Join(workspace, "notes.txt"), FileOperation("unknown"))
 	outcome := decideResourceRequest(t, request, ApprovalModeAcceptEdits, nil)
-	if outcome.Decision != EngineReview {
-		t.Fatalf("decision = %+v, want reviewer for medium risk and unverified operation", outcome)
+	if outcome.Decision != EngineAsk || outcome.Assessment.Level != RiskUnclassified {
+		t.Fatalf("decision = %+v, want human approval for unverified operation", outcome)
 	}
 
 	for _, tc := range []struct {
@@ -59,8 +59,8 @@ func TestAcceptEditsDoesNotAutoAllowSensitiveOrUnclassifiedFileTargets(t *testin
 			request.Targets[0].Method = tc.method
 			request.Targets[0].SecondaryValue = tc.second
 			outcome := decideResourceRequest(t, request, ApprovalModeAcceptEdits, nil)
-			if outcome.Decision != EngineReview {
-				t.Fatalf("decision = %+v, want reviewer for mismatched target fields", outcome)
+			if outcome.Decision != EngineAsk || outcome.Assessment.Level != RiskUnclassified {
+				t.Fatalf("decision = %+v, want human approval for mismatched target fields", outcome)
 			}
 		})
 	}

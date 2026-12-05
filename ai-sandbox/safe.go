@@ -227,7 +227,7 @@ func splitShellSegments(cmd string) []string {
 			cur.WriteRune(r)
 			esc = false
 			continue
-		case r == '\\':
+		case r == '\\' && !inSingle:
 			cur.WriteRune(r)
 			esc = true
 		case r == '\'' && !inDouble:

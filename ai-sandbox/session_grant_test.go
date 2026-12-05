@@ -129,8 +129,8 @@ func TestSessionToolGrantWithoutVerifiableResourceScopeDoesNotAllow(t *testing.T
 	if err != nil {
 		t.Fatalf("Engine.Decide: %v", err)
 	}
-	if outcome.Decision != EngineReview {
-		t.Fatalf("Engine.Decide = %s, want reviewer without a verifiable session resource scope", outcome.Decision)
+	if outcome.Decision != EngineAsk || outcome.Assessment.Level != RiskUnclassified {
+		t.Fatalf("Engine.Decide = %+v, want human approval for an unverified operation", outcome)
 	}
 }
 

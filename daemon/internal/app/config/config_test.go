@@ -703,13 +703,24 @@ func TestLoad_RejectsRemovedAutoMaxRisk(t *testing.T) {
 }
 
 func TestLoad_RejectsInvalidReviewerRange(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("sandbox:\\n  reviewer_min_risk: high\\n  reviewer_max_risk: medium\\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if cfg := Load(path); cfg != nil {
-		t.Fatalf("Load(invalid reviewer range) = %+v, want nil", cfg)
+	for _, tc := range []struct {
+		name, min, max string
+		valid          bool
+	}{
+		{name: "valid", min: "medium", max: "high", valid: true},
+		{name: "inverted", min: "high", max: "medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			data := "sandbox:\n  reviewer_min_risk: " + tc.min + "\n  reviewer_max_risk: " + tc.max + "\n"
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := Load(path)
+			if (cfg != nil) != tc.valid {
+				t.Fatalf("Load(%q) = %+v, want valid=%t", data, cfg, tc.valid)
+			}
+		})
 	}
 }
 

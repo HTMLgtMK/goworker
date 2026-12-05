@@ -75,9 +75,8 @@ interpreter `-c`, eval) and newline-joined commands are flagged. With
 `audit/audit.jsonl`; see the security quickstart for coverage and limitations.
 
 Session security stores an approval mode per session: `manual` (default),
-`accept_edits`, or `auto`; the value is independent of `sandbox.mode`. The policy
-engine implements all three, but the current ACP control plane supports setting
-`manual` and `auto` only; it rejects `accept_edits`. Manual bash calls use the
+`accept_edits`, or `auto`; the value is independent of `sandbox.mode`. The ACP
+control plane supports setting all three modes. Manual bash calls use the
 session policy engine; permission-gated external tools use their declared legacy
 risk policy. Auto and Accept Edits can use the reviewer on policy-routed calls;
 external tools need a valid risk declaration in Accept Edits. `sandbox.reviewer_min_risk`
@@ -88,15 +87,18 @@ still go to the reviewer, even below the minimum. Higher-risk and missing or inv
 external declarations go to HITL. Legacy `sandbox.mode: auto` is separate and always
 allows only benign/low; all higher risks go to HITL. Hard denies, host execution
 boundaries, and applicable legacy `strict`/`readonly` restrictions take precedence.
+In `accept_edits`, host-trusted structured file writes to sensitive paths require
+human approval even when a session grant exists. In `auto`, they remain subject to
+the Auto policy and may be approved by the reviewer. Unverified file operations are
+unclassified. This does not infer capabilities from MCP or device declarations.
 Reviewer denial, errors, or unavailable configuration fail closed without a human-
 approval fallback.
 
-The `reviewer` configuration is independent of `llm`: it does not inherit the
-agent's provider or model. When omitted, review is disabled; calls routed to
-review fail closed. If configured with a remote endpoint, command text or external
-tool arguments being reviewed leave the machine. Configure only an endpoint whose
-data handling is acceptable; avoid sending sensitive operations to an untrusted
-provider. `max_input_bytes` checks the operation before the provider call.
+When no reviewer provider or model is configured, review uses the current chat
+provider and model in a separate request. A reviewer may instead use a registered
+provider/model or an independent inline provider. Commands or external tool
+arguments being reviewed are sent to that provider and may leave the machine.
+Choose a provider whose data handling is acceptable. `max_input_bytes` checks the operation before the provider call.
 `max_output_bytes` checks the response after the provider returns; it is not a
 transport-level response size cap. Provider calls also have a configured timeout
 and concurrency limit.
@@ -108,12 +110,11 @@ bypass: hard-deny and applicable host restrictions remain in force. Manual
 permission-gated external tools with `off` require human approval. Old
 `sandbox.allow_rules` and `sandbox.tool_allow_rules` are not
 automatically applied to sessions. The daemon's capability-gated ACP control
-currently accepts `manual` and `auto` mode changes, exposes session state and rule
+currently accepts `manual`, `accept_edits`, and `auto` mode changes, exposes session state and rule
 listing/revocation, plus legacy-rule preview and explicit selection for import into
 the current session. CLI users can run `/security help` after creating a session;
 control lease acquisition is explicit and changes require a current revision.
-`accept_edits` is rejected and Android mode/rule-management flows are not yet
-complete. This policy layer is not an OS sandbox:
+This policy layer is not an OS sandbox:
 tools/hosts must enforce real filesystem, network, and device boundaries.
 
 Multiple LLM providers are supported per config (`llm.providers.<name>.type`: `openai` or `anthropic`, with `auth_type`/`max_tokens`/thinking options for Anthropic); `/model` edits the default one.
@@ -242,11 +243,12 @@ reviewer:
   max_concurrent: 2
 ```
 
-The selected `reviewer.model` must exist under `reviewer.provider.models`. Keep
-credentials out of checked-in files. The current runtime calls this reviewer only
-for unresolved Auto bash operations bound to a host executor; external tools that
-lack a trusted capability are denied instead. The endpoint receives the bash command
-text, so treat remote review as data outbound and choose an endpoint accordingly.
+The selected `reviewer.model` must exist under `reviewer.provider.models` for this
+inline form. A registered provider can instead be selected with `provider_name`
+and `model`; omitting the reviewer selection uses the current chat provider/model.
+Keep credentials out of checked-in files. Policy-routed bash and external tool
+calls can be reviewed in Auto and Accept Edits. The selected provider receives the
+command text or external tool arguments, so treat remote review as data outbound.
 `max_output_bytes` is checked after the provider returns and does not cap response
 transfer size.
 

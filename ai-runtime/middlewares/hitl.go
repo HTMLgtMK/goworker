@@ -598,7 +598,7 @@ func (mw *HITLMiddleware) recordAudit(out sandbox.Outcome, userDec, outcome stri
 
 func (mw *HITLMiddleware) recordSessionAudit(ev *core.BeforeToolEvent, started time.Time, result sandbox.EngineOutcome, engineDecision, userDecision, outcome string) {
 	mode := mw.autoPolicy.ApprovalMode()
-	if mw.autoObserver != nil && engineDecision != "hitl" && (mode == sandbox.ApprovalModeAuto || mode == sandbox.ApprovalModeAcceptEdits || mode == "") {
+	if mw.autoObserver != nil && engineDecision != "hitl" && userDecision == "" && (mode == sandbox.ApprovalModeAuto || mode == sandbox.ApprovalModeAcceptEdits || mode == "") {
 		event := session.AutoDecisionEvent{Decision: "deny", Source: "policy", ReasonCode: result.ReasonCode}
 		if outcome == "executed" {
 			event.Decision = "allow"

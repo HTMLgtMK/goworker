@@ -86,6 +86,12 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 
 	assessment.Level = level
 	outcome.Assessment = assessment
+	if snapshot.approvalMode == ApprovalModeAcceptEdits && hasSensitiveFileWrite(request) {
+		outcome.Assessment.Reasons = append([]Reason{{Code: "sensitive_file_requires_approval", Detail: "sensitive file write requires human approval"}}, outcome.Assessment.Reasons...)
+		outcome.Decision = EngineAsk
+		outcome.ReasonCode = "sensitive_file_requires_approval"
+		return outcome, nil
+	}
 	if matchesSessionCommandGrant(request, assessment, level, snapshot) {
 		outcome.Decision = EngineAllow
 		outcome.ReasonCode = "session_command_grant"

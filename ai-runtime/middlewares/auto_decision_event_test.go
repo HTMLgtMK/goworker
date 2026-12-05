@@ -172,6 +172,31 @@ func TestAcceptEditsDecisionEventsIdentifyPolicyAndReviewer(t *testing.T) {
 	}
 }
 
+func TestAcceptEditsEditedCommandDoesNotEmitAutoDecision(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		blocked bool
+	}{
+		{"printf edited", false},
+		{"rm -rf /", true},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			decisions := make(chan hitl.Decision, 1)
+			mw, bash := newSessionPolicyMiddleware(t, sandbox.ModeNormal, sandbox.ApprovalModeAcceptEdits, decisions)
+			var events []session.AutoDecisionEvent
+			WithAutoDecisionObserver(func(event session.AutoDecisionEvent) { events = append(events, event) })(mw)
+			ev, emitter := newToolEvent("bash", map[string]any{"command": "chmod 600 file"})
+			ev.ToolDef = &bash
+			pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionEdit, Command: tc.command})
+			prepareTestPolicyEvent(t, mw, ev)
+			mw.OnBeforeTool(ev)
+			if (ev.Abort != nil) != tc.blocked || len(events) != 0 {
+				t.Fatalf("abort=%v events=%+v", ev.Abort, events)
+			}
+		})
+	}
+}
+
 func TestAcceptEditsHumanApprovalDoesNotEmitAutoDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
