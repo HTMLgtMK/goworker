@@ -109,7 +109,7 @@ func TestHITL_BashRiskyConfirmsAndApproves(t *testing.T) {
 func TestHITL_BashReadonlyPassesWithoutConfirm(t *testing.T) {
 	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
 	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(make(chan hitl.Decision)))
-	ev, em := newToolEvent("bash", map[string]any{"command": `curl -s "https://wttr.in/Changsha?format=3&lang=zh" || echo "failed"`})
+	ev, em := newToolEvent("bash", map[string]any{"command": `ls -la /tmp || echo "failed"`})
 
 	mw.OnBeforeTool(ev)
 
@@ -118,6 +118,21 @@ func TestHITL_BashReadonlyPassesWithoutConfirm(t *testing.T) {
 	}
 	if _, ok := interruptFor(t, em.tokens, "bash"); ok {
 		t.Fatal("readonly bash should not trigger interrupt")
+	}
+}
+
+func TestHITL_CurlConservativeRuleRequiresConfirmation(t *testing.T) {
+	cfg := sandbox.NewFromConfig(&sandbox.SandboxConfig{Mode: "normal"})
+	decisions := make(chan hitl.Decision, 1)
+	mw := NewHITLMiddleware(*cfg, hitl.NewChannelDecisionProvider(decisions))
+	ev, em := newToolEvent("bash", map[string]any{"command": "curl -s https://example.com"})
+	pushDecisionFor(decisions, em, hitl.Decision{Type: hitl.DecisionApprove})
+	mw.OnBeforeTool(ev)
+	if ev.Abort != nil {
+		t.Fatalf("approved curl should not abort: %v", ev.Abort)
+	}
+	if _, ok := interruptFor(t, em.tokens, "bash"); !ok {
+		t.Fatal("curl should require confirmation under its conservative rule")
 	}
 }
 

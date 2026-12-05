@@ -479,7 +479,7 @@ func TestManualBashUsesSessionPolicyEndToEnd(t *testing.T) {
 		Type: "function",
 		Function: core.ToolCallFunction{
 			Name:      "bash",
-			Arguments: `{"command":"printf manual-engine-ok"}`,
+			Arguments: `{"command":"echo manual-engine-ok"}`,
 		},
 	}}}
 
@@ -503,7 +503,7 @@ func TestManualEditRechecksEditedCommandAgainstSessionPolicy(t *testing.T) {
 		edited     string
 		wantAbort  bool
 	}{
-		{name: "safe command is allowed", legacyMode: sandbox.ModeNormal, edited: "printf edited-ok"},
+		{name: "safe command is allowed", legacyMode: sandbox.ModeNormal, edited: "echo edited-ok"},
 		{name: "new command requiring approval is blocked", legacyMode: sandbox.ModeNormal, edited: "touch /tmp/goworker-edited-command", wantAbort: true},
 		{name: "hard deny survives legacy off", legacyMode: sandbox.ModeOff, edited: "rm -rf /", wantAbort: true},
 	} {
@@ -612,7 +612,7 @@ func TestManualBashKeepsHardRestrictionsAndForceHuman(t *testing.T) {
 			nil,
 			registry,
 		))
-		ev, emitter := newToolEvent("bash", map[string]any{"command": "printf safe"})
+		ev, emitter := newToolEvent("bash", map[string]any{"command": "echo safe"})
 		ev.ToolDef = &bash
 		pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionReject})
 
@@ -777,7 +777,7 @@ func TestSessionPolicyAuditsEngineDecisions(t *testing.T) {
 			name:        "allow",
 			mode:        sandbox.ApprovalModeManual,
 			legacyMode:  sandbox.ModeNormal,
-			command:     "printf safe",
+			command:     "echo safe",
 			wantEngine:  "allow",
 			wantOutcome: "executed",
 		},
@@ -888,7 +888,7 @@ func TestSessionPolicyAuditFailureDoesNotChangeDecision(t *testing.T) {
 		command    string
 		wantAbort  bool
 	}{
-		{name: "allow", legacyMode: sandbox.ModeNormal, command: "printf safe"},
+		{name: "allow", legacyMode: sandbox.ModeNormal, command: "echo safe"},
 		{name: "deny", legacyMode: sandbox.ModeStrict, command: "touch /tmp/goworker-audit-failure", wantAbort: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1033,7 +1033,7 @@ func TestAcceptEditsForceHumanRequiresHumanWithoutAllowAlways(t *testing.T) {
 		nil,
 		registry,
 	))
-	ev, emitter := newToolEvent("bash", map[string]any{"command": "printf safe"})
+	ev, emitter := newToolEvent("bash", map[string]any{"command": "echo safe"})
 	ev.ToolDef = &bash
 	pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionReject})
 
@@ -1200,7 +1200,7 @@ func TestSessionPolicyRejectsExternalBash(t *testing.T) {
 		return "", nil
 	}}
 	mw.toolSet = testToolSet(t, nil, []core.Tool{tool})
-	ev, _ := newToolEvent("bash", map[string]any{"command": "printf safe"})
+	ev, _ := newToolEvent("bash", map[string]any{"command": "echo safe"})
 	ev.Entry, _ = mw.toolSet.Lookup("bash")
 	mw.OnBeforeTool(ev)
 	if ev.Abort == nil || fake.calls != 0 {

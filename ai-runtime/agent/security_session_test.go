@@ -500,7 +500,7 @@ func TestUnmanagedManualSessionRunExecutesTrustedLowRiskBash(t *testing.T) {
 				Type: "function",
 				Function: core.ToolCallFunction{
 					Name:      "bash",
-					Arguments: `{"command":"printf unmanaged-manual-ok"}`,
+					Arguments: `{"command":"echo unmanaged-manual-ok"}`,
 				},
 			}},
 		},

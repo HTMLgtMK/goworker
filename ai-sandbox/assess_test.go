@@ -15,8 +15,8 @@ func TestAssess_KnownCommands(t *testing.T) {
 		{"git status", RiskLow, nil},
 		{"ls -la /tmp", RiskLow, nil},
 		{"cat /etc/hosts", RiskLow, nil},
-		{"curl -s https://example.com", RiskLow, nil},
-		{"env FOO=bar /usr/bin/curl -s URL", RiskLow, nil}, // env 解析保留
+		{"curl -s https://example.com", RiskMedium, []Effect{EffectNetwork, EffectFileWrite}},
+		{"env FOO=bar /usr/bin/curl -s URL", RiskMedium, []Effect{EffectNetwork, EffectFileWrite}},
 		{"echo hi", RiskLow, nil},
 		{"go version", RiskLow, nil},
 		{"git status && ls", RiskLow, nil},
@@ -24,7 +24,7 @@ func TestAssess_KnownCommands(t *testing.T) {
 		// 写操作 → medium+ 且带副作用
 		{"curl -s URL -o /tmp/x", RiskMedium, []Effect{EffectFileWrite, EffectNetwork}},
 		{"echo hi > /tmp/x", RiskMedium, []Effect{EffectFileWrite}},
-		{"sed -i 's/a/b/' f", RiskMedium, []Effect{EffectFileWrite}},
+		{"sed -i 's/a/b/' f", RiskUnclassified, []Effect{EffectFileWrite}}, // sed scripts require semantic verification
 		{"touch /tmp/x", RiskMedium, []Effect{EffectFileWrite}},
 
 		// 提升级

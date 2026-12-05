@@ -3,7 +3,6 @@ package sandbox
 import (
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 )
 
@@ -153,19 +152,4 @@ func Check(cmd string, cfg *Config) error {
 		return nil
 	}
 	return Evaluate(CommandRequest{Command: cmd}, cfg).Error()
-}
-
-// hasWriteOps 判断命令是否包含写操作。
-func hasWriteOps(cmd string) bool {
-	// 写入特征：重定向 >、dd、mkfs、rm、mv、chmod、chown
-	patterns := []string{
-		`>\s+`, `dd\s+`, `mkfs\.`, `rm\s+`, `mv\s+`, `chmod\s+`, `chown\s+`,
-		`touch\s+`, `ln\s+`, `cp\s+`,
-	}
-	for _, p := range patterns {
-		if regexp.MustCompile(p).MatchString(cmd) {
-			return true
-		}
-	}
-	return false
 }

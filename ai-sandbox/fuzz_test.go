@@ -1,9 +1,9 @@
 package sandbox
 
 import (
-	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func FuzzSplitShellSegments(f *testing.F) {
@@ -19,17 +19,14 @@ func FuzzSplitShellSegments(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, command string) {
-		first := splitShellSegments(command)
-		second := splitShellSegments(command)
-		if len(first) != len(second) {
-			t.Fatalf("splitShellSegments is not deterministic for %q", command)
+		first, firstErr := parseShell(command)
+		second, secondErr := parseShell(command)
+		if (firstErr == nil) != (secondErr == nil) || len(first.commands) != len(second.commands) {
+			t.Fatalf("parseShell is not deterministic for %q", command)
 		}
-		for i, segment := range first {
-			if segment == "" || strings.TrimSpace(segment) != segment {
-				t.Fatalf("segment %d is empty or untrimmed for %q: %q", i, command, segment)
-			}
-			if first[i] != second[i] {
-				t.Fatalf("splitShellSegments changed segment %d for %q: %q != %q", i, command, first[i], second[i])
+		for i, segment := range first.commands {
+			if segment.raw == "" || strings.TrimSpace(segment.raw) != segment.raw || segment.raw != second.commands[i].raw {
+				t.Fatalf("parseShell changed command %d for %q", i, command)
 			}
 		}
 		_ = mainTokens(command)
@@ -48,10 +45,13 @@ func FuzzQuotedShellOperatorsStayInOneSegment(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, payload string) {
-		command := "printf %s " + strconv.Quote(payload)
-		segments := splitShellSegments(command)
-		if len(segments) != 1 {
-			t.Fatalf("quoted payload split into %d segments: command=%q segments=%q", len(segments), command, segments)
+		if !utf8.ValidString(payload) || strings.ContainsRune(payload, '\x00') {
+			return
+		}
+		command := "printf %s '" + strings.ReplaceAll(payload, "'", `'\''`) + "'"
+		program, err := parseShell(command)
+		if err != nil || len(program.commands) != 1 {
+			t.Fatalf("quoted payload parsed as %d commands: command=%q err=%v", len(program.commands), command, err)
 		}
 	})
 }

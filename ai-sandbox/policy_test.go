@@ -150,7 +150,7 @@ func TestPolicy_EvaluateEndToEnd(t *testing.T) {
 	readonly := newTestConfig("readonly")
 
 	// 只读命令在三个模式都放行
-	for _, cmd := range []string{"git status", "ls", "curl -s URL"} {
+	for _, cmd := range []string{"git status", "ls"} {
 		if out := Evaluate(CommandRequest{Command: cmd}, normal); out.Decision != DecisionAllow {
 			t.Errorf("normal %q = %v, want allow", cmd, out.Decision)
 		}
@@ -179,7 +179,7 @@ func TestPolicy_AllowRuleOverride(t *testing.T) {
 		return NewFromConfig(&SandboxConfig{
 			Mode: mode,
 			AllowRules: []AllowRuleConfig{
-				{Match: "git push origin main", MaxRisk: "high", Effects: []string{"network", "file_write"}, Desc: "trusted push"},
+				{Match: "git push origin main", MaxRisk: "high", Effects: []string{"network", "file_write", "destructive"}, Desc: "trusted push"},
 			},
 		})
 	}
@@ -203,12 +203,12 @@ func TestPolicy_AllowRuleOverride(t *testing.T) {
 		}
 	})
 
-	t.Run("git push --force exceeds effects subset", func(t *testing.T) {
-		// destructive 不在 rule.Effects 允许子集 → 规则不放过 → 仍 hitl
+	t.Run("git push exceeds effects subset", func(t *testing.T) {
 		cfg := mkCfg("normal")
-		out := Evaluate(CommandRequest{Command: "git push --force origin main"}, cfg)
+		cfg.AllowRules[0].Effects = Effects(EffectNetwork | EffectFileWrite)
+		out := Evaluate(CommandRequest{Command: "git push origin main"}, cfg)
 		if out.Decision != DecisionHitl {
-			t.Errorf("git push --force = %v, want hitl (destructive outside effects)", out.Decision)
+			t.Errorf("git push = %v, want hitl (destructive outside effects)", out.Decision)
 		}
 	})
 

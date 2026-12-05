@@ -18,11 +18,11 @@ func TestCompoundCommandRiskIncludesEverySegment(t *testing.T) {
 		{"touch a && rm b", RiskElevated, Effects(EffectFileWrite | EffectDestructive), EngineAsk},
 		{"touch a && mystery-command", RiskUnclassified, Effects(EffectFileWrite), EngineAsk},
 		{"touch a && touch b", RiskMedium, Effects(EffectFileWrite), EngineReview},
-		{"printf safe | mystery-command", RiskUnclassified, Effects(EffectFileRead), EngineAsk},
-		{"touch a && env chmod 600 a", RiskUnclassified, Effects(EffectFileWrite), EngineAsk},
-		{"touch a && bash -c 'rm b'", RiskUnclassified, Effects(EffectFileWrite | EffectCodeExecution), EngineAsk},
+		{"printf safe | mystery-command", RiskUnclassified, 0, EngineAsk},
+		{"touch a && env chmod 600 a", RiskHigh, Effects(EffectFileWrite | EffectPrivileged), EngineAsk},
+		{"touch a && bash -c 'rm b'", RiskHigh, Effects(EffectFileWrite | EffectCodeExecution), EngineAsk},
 		{"touch a\nrm b", RiskElevated, Effects(EffectFileWrite | EffectDestructive), EngineAsk},
-		{"touch a && printf '%s' 'x;y'", RiskMedium, Effects(EffectFileWrite | EffectFileRead), EngineReview},
+		{"touch a && printf '%s' 'x;y'", RiskUnclassified, Effects(EffectFileWrite), EngineAsk},
 		{"touch a && printf safe > file", RiskUnclassified, Effects(EffectFileWrite), EngineAsk},
 		{"printf safe && rm -rf /", RiskCritical, 0, EngineDeny},
 	} {
@@ -56,8 +56,8 @@ func TestShellQuotingCannotHideRisk(t *testing.T) {
 		{"compound quoted flag", `touch a && find . '-exec' chmod 600 a ';'`, ModeNormal, EngineAsk, RiskUnclassified},
 		{"escaped flag", `find . \-exec chmod 600 a \;`, ModeNormal, EngineAsk, RiskUnclassified},
 		{"quoted env flag", `env find . '-exec' chmod 600 a ';'`, ModeNormal, EngineAsk, RiskUnclassified},
-		{"quoted git subcommand", `git -C /tmp 'push'`, ModeNormal, EngineAsk, RiskUnclassified},
-		{"quoted read-only URL", `curl -s "https://example.com/"`, ModeNormal, EngineAllow, RiskLow},
+		{"quoted git subcommand", `git -C /tmp 'push'`, ModeNormal, EngineAsk, RiskElevated},
+		{"quoted URL", `curl -s "https://example.com/"`, ModeNormal, EngineReview, RiskMedium},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := NewFromConfig(&SandboxConfig{Mode: string(tc.mode)})

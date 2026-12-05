@@ -17,6 +17,8 @@ func TestRegression_EnvNoBypass(t *testing.T) {
 		`env -i curl -s URL -X POST`,
 		`env -u HOME curl -s URL -o /tmp/out.html`,
 		`env -- curl -s URL -d 'a=b'`,
+		`env FOO=bar curl -s URL`,
+		`env curl -s URL`,
 	}
 	for _, cmd := range confirm {
 		if err := Check(cmd, cfg); !isNeedsConf(err) {
@@ -25,8 +27,8 @@ func TestRegression_EnvNoBypass(t *testing.T) {
 	}
 	// env 包只读命令应放行
 	allow := []string{
-		`env FOO=bar curl -s URL`,
-		`env curl -s URL`,
+		`env FOO=bar pwd`,
+		`env ls`,
 	}
 	for _, cmd := range allow {
 		if err := Check(cmd, cfg); err != nil {
@@ -58,18 +60,11 @@ func TestRegression_CurlRequestLongForm(t *testing.T) {
 		`curl -s --request POST https://example.com`,
 		`curl -s --request=DELETE https://example.com`,
 		`curl -s --request PUT -H 'Content-Type: application/json' https://example.com`,
+		`curl -s --request GET https://example.com`,
 	}
 	for _, cmd := range confirm {
 		if err := Check(cmd, cfg); !isNeedsConf(err) {
 			t.Errorf("Check(%q) = %v, want NeedsConfirmationError", cmd, err)
-		}
-	}
-	allow := []string{
-		`curl -s --request GET https://example.com`,
-	}
-	for _, cmd := range allow {
-		if err := Check(cmd, cfg); err != nil {
-			t.Errorf("Check(%q) = %v, want nil", cmd, err)
 		}
 	}
 }

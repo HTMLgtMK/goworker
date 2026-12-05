@@ -67,7 +67,7 @@ func TestAcceptEditsEditedCommandAuditIsRetained(t *testing.T) {
 	for _, tc := range []struct {
 		command, outcome string
 	}{
-		{"printf edited", "executed"},
+		{"echo edited", "executed"},
 		{"rm -rf /", "blocked"},
 	} {
 		t.Run(tc.outcome, func(t *testing.T) {
@@ -112,7 +112,7 @@ func TestSessionAuditWriteFailureLogsWarningWithoutChangingDecision(t *testing.T
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	mw, bash := newSessionPolicyMiddlewareWithAudit(t, sandbox.ModeNormal, sandbox.ApprovalModeManual, make(chan hitl.Decision), logger, nil)
-	ev, _ := newToolEvent("bash", map[string]any{"command": "printf safe"})
+	ev, _ := newToolEvent("bash", map[string]any{"command": "echo safe"})
 	ev.ToolDef = &bash
 	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)

@@ -230,17 +230,6 @@ type AuditLogger struct {
 	f  *os.File
 }
 
-// ---- 只读三态分类 ----
-
-// safeVerdict 只读安全命令的三态判定结果。
-type safeVerdict int
-
-const (
-	verdictUnknown safeVerdict = iota
-	verdictSafe
-	verdictUnsafe
-)
-
 // ---- 错误 ----
 
 // NeedsConfirmationError 由 Check 返回，表示命令匹配风险模式，调用方应请求用户确认。

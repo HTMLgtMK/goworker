@@ -19,7 +19,7 @@ func TestAutoDecisionEvents(t *testing.T) {
 		name, command, decision, source, reason string
 		fake                                    *fakeAutoReviewer
 	}{
-		{"policy allow", "printf safe", "allow", "policy", "deterministic_low_risk", nil},
+		{"policy allow", "echo safe", "allow", "policy", "deterministic_low_risk", nil},
 		{"policy deny", "rm -rf /", "deny", "policy", "hard_deny", nil},
 		{"review allow", "python -c 'print(1)'", "allow", "reviewer", "reviewer_allow", &fakeAutoReviewer{verdict: reviewer.VerdictAllow}},
 		{"review deny", "python -c 'print(1)'", "deny", "reviewer", "reviewer_deny", &fakeAutoReviewer{verdict: reviewer.VerdictDeny}},
@@ -117,7 +117,7 @@ func TestDecisionEventEmissionByApprovalMode(t *testing.T) {
 			mw.autoPolicy = policy
 			var events []session.AutoDecisionEvent
 			WithAutoDecisionObserver(func(e session.AutoDecisionEvent) { events = append(events, e) })(mw)
-			ev, _ := newToolEvent("bash", map[string]any{"command": "printf safe"})
+			ev, _ := newToolEvent("bash", map[string]any{"command": "echo safe"})
 			ev.ToolDef = &bash
 			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
@@ -133,7 +133,7 @@ func TestAcceptEditsDecisionEventsIdentifyPolicyAndReviewer(t *testing.T) {
 		name, toolName, command, decision, source, reason string
 		reviewer                                          *fakeAutoReviewer
 	}{
-		{name: "deterministic allow", toolName: "bash", command: "printf safe", decision: "allow", source: "policy", reason: "deterministic_low_risk"},
+		{name: "deterministic allow", toolName: "bash", command: "echo safe", decision: "allow", source: "policy", reason: "deterministic_low_risk"},
 		{name: "deterministic deny", toolName: "bash", command: "rm -rf /", decision: "deny", source: "policy", reason: "deny_pattern"},
 		{name: "reviewer allow", toolName: "sys_camera", decision: "allow", source: "reviewer", reason: "reviewer_allow", reviewer: &fakeAutoReviewer{verdict: reviewer.VerdictAllow}},
 		{name: "reviewer deny", toolName: "sys_camera", decision: "deny", source: "reviewer", reason: "reviewer_deny", reviewer: &fakeAutoReviewer{verdict: reviewer.VerdictDeny}},
@@ -177,7 +177,7 @@ func TestAcceptEditsEditedCommandDoesNotEmitAutoDecision(t *testing.T) {
 		command string
 		blocked bool
 	}{
-		{"printf edited", false},
+		{"echo edited", false},
 		{"rm -rf /", true},
 	} {
 		t.Run(tc.command, func(t *testing.T) {

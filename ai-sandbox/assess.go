@@ -1,10 +1,6 @@
 package sandbox
 
-import (
-	"path/filepath"
-	"regexp"
-	"strings"
-)
+import "path/filepath"
 
 // writeCommandLevels 结构化写命令表：命令 → 风险等级 + 副作用。
 // 这是"规则 ≠ 模型"方向：结构化命令知识替代纯字符串正则，同时喂给 Effects。
@@ -23,281 +19,136 @@ var writeCommandLevels = map[string]struct {
 	"ln":       {RiskMedium, Effects(EffectFileWrite)},
 	"tee":      {RiskMedium, Effects(EffectFileWrite)},
 	"truncate": {RiskMedium, Effects(EffectFileWrite)},
+	"sudo":     {RiskHigh, Effects(EffectPrivileged)},
 	"chmod":    {RiskHigh, Effects(EffectPrivileged)},
 	"chown":    {RiskHigh, Effects(EffectPrivileged)},
 	"kill":     {RiskHigh, Effects(EffectProcessSpawn)},
 	"pkill":    {RiskHigh, Effects(EffectProcessSpawn)},
 	"killall":  {RiskHigh, Effects(EffectProcessSpawn)},
 	"mkfs":     {RiskCritical, Effects(EffectDestructive)},
+	"init":     {RiskHigh, Effects(EffectProcessSpawn)},
 	"shutdown": {RiskHigh, Effects(EffectProcessSpawn)},
 	"reboot":   {RiskHigh, Effects(EffectProcessSpawn)},
 }
 
-var fdDuplication = regexp.MustCompile(`(^|[ \t])[0-9]+>&[0-9]+([ \t]|$)`)
-
-// readNetworkCmds 只读但跨网络的命令 → 审计标 Network 副作用。
-var readNetworkCmds = map[string]bool{"curl": true, "wget": true}
-
-// Assess 对整条命令输出风险评估。纯函数，无 I/O。
-// 检测顺序（只升不降，绝不把已拒绝的命令放行）：
-//
-//	denylist → 三态分类(safe/unsafe) → 写命令表 → readonly 扫描 → risky pattern → unclassified
+// Assess applies the same risk assessment to every command in a Bash AST.
 func Assess(cmd string, cfg *Config) RiskAssessment {
 	if cfg == nil || cfg.Mode == ModeOff {
 		return RiskAssessment{Level: RiskBenign, Source: SourceBypass, Confidence: 1}
 	}
-
-	// 1. denylist：硬拒。伪设备豁免只作用于内置 `>\s*/dev/` 规则。
-	for _, p := range cfg.DeniedPatterns {
-		if !p.MatchString(cmd) {
-			continue
-		}
-		if isBuiltinDevWritePattern(p) && pseudoDevRedirectOnly(cmd) {
-			continue
-		}
-		// denylist 保守双标副作用：破坏 + 代码执行都可能。审计偏保守无害，决策不受影响（恒 deny）。
-		return RiskAssessment{
-			Level:      RiskCritical,
-			Effects:    Effects(EffectDestructive).Add(EffectCodeExecution),
-			Reasons:    []Reason{{Code: "deny_pattern", Pattern: p.String(), Detail: "拒绝执行的危险命令"}},
-			Source:     SourceRule,
-			Confidence: 1,
-			HardDeny:   true,
-		}
+	program, err := parseShell(cmd)
+	if denied, ok := assessDenyPatterns(cmd, cfg); ok {
+		return denied
 	}
-
-	segments := splitShellSegments(cmd)
-	if len(segments) <= 1 {
-		return assessSingleCommand(cmd, cfg)
+	if err != nil {
+		return markAssessmentUnclassified(RiskAssessment{}, "shell_parse_error", "shell command cannot be parsed")
 	}
-
-	// A whole-command fallback cannot prove the risk of its individual segments.
-	combined := assessSingleCommand(cmd, cfg)
-	if combined.Level == RiskUnclassified {
-		combined = RiskAssessment{Level: RiskBenign, Confidence: 1}
-	}
-	for _, segment := range segments {
-		part := assessSingleCommand(segment, cfg)
-		_, _, injection := assessInjection(segment)
-		if injection || !isCommandScopeBounded(fdDuplication.ReplaceAllString(segment, "${1}${2}")) {
-			part = markAssessmentUnclassified(part, "shell_segment_unverified", "shell segment cannot be safely bounded")
+	combined := RiskAssessment{Level: RiskBenign, Source: SourceClassifier, Confidence: 1}
+	for _, command := range program.commands {
+		if denied, ok := assessDenyPatterns(command.raw, cfg); ok {
+			return denied
 		}
-		combined.Level = maxLevel(combined.Level, part.Level)
+		if command.invocation != command.raw {
+			if denied, ok := assessDenyPatterns(command.invocation, cfg); ok {
+				return denied
+			}
+		}
+		if command.assignments && command.commandWords != "" {
+			if denied, ok := assessDenyPatterns(command.commandWords, cfg); ok {
+				return denied
+			}
+		}
+		part := assessShellCommand(cmd, command, cfg)
+		if part.Level > combined.Level {
+			combined.Level, combined.Source, combined.Confidence = part.Level, part.Source, part.Confidence
+		}
 		combined.Effects |= part.Effects
 		combined.Reasons = append(combined.Reasons, part.Reasons...)
-		if part.Level >= RiskUnclassified {
-			combined.Source = SourceUnclassified
-			combined.Confidence = 0
-		}
+	}
+	if writes, _ := shellRedirectWrites(cmd, program.redirs); writes {
+		combined.Effects = combined.Effects.Add(EffectFileWrite)
+	}
+	if program.unsupported {
+		combined.Effects = combined.Effects.Add(EffectCodeExecution)
+		combined = markAssessmentUnclassified(combined, "shell_construct_unverified", "shell construct cannot be safely classified")
 	}
 	return combined
 }
 
-func assessSingleCommand(cmd string, cfg *Config) RiskAssessment {
-	// 1.5 命令注入向量（子shell/解释器 -c/eval/heredoc）。denylist 之后、classify 之前——
-	//    否则 `echo hi` 会因分类 safe 提前返回，绕过对后段注入的检查。只升不降。
-	if lv, eff, ok := assessInjection(cmd); ok {
-		return RiskAssessment{
-			Level:      lv,
-			Effects:    eff,
-			Reasons:    []Reason{{Code: "injection", Detail: "检测到命令注入向量"}},
-			Source:     SourceHeuristic,
-			Confidence: 1,
-		}
-	}
-
-	// strings.Fields does not remove shell quotes or escapes. Reject disguised
-	// flags and subcommands rather than treating them as verified read-only.
-	name, args := splitMain(cmd)
-	base := filepath.Base(name)
-	if flagCheckCmds[base] || base == "env" {
-		unquote := strings.NewReplacer("'", "", `"`, "", `\`, "")
-		for _, arg := range args {
-			plain := unquote.Replace(arg)
-			if plain != arg && (strings.HasPrefix(plain, "-") || base == "env" || base == "git" || base == "go") {
-				return markAssessmentUnclassified(RiskAssessment{}, "shell_arguments_unverified", "quoted or escaped flags cannot be safely classified")
-			}
-		}
-	}
-
-	// 2. 三态分类：safe 直接放行（low）；unsafe（带写参数/重定向）交给 assessUnsafe。
-	if verdict, reason := classifyCmd(cmd, cfg.SafeCommands); verdict == verdictSafe {
-		return RiskAssessment{
-			Level:      RiskLow,
-			Effects:    assessReadEffects(cmd),
-			Reasons:    []Reason{{Code: "safe_readonly", Detail: reason}},
-			Source:     SourceClassifier,
-			Confidence: 1,
-		}
-	} else if verdict == verdictUnsafe {
-		return assessUnsafe(cmd)
-	}
-
-	// 3a. 结构化写命令表命中（rm/mv/touch/chmod...）→ 表内等级 + 副作用。
-	if lv, eff, ok := assessWriteCommand(cmd); ok {
-		return RiskAssessment{
-			Level:      lv,
-			Effects:    eff,
-			Reasons:    []Reason{{Code: "write_command", Detail: "写操作命令"}},
-			Source:     SourceHeuristic,
-			Confidence: 1,
-		}
-	}
-
-	// 3b. readonly 模式：覆盖 verdictUnknown 的写特征（cp/mv 等）。
-	if cfg.ReadOnly && hasWriteOps(cmd) {
-		return RiskAssessment{
-			Level:      RiskMedium,
-			Effects:    Effects(EffectFileWrite),
-			Reasons:    []Reason{{Code: "write_op", Detail: "只读模式检测到写操作"}},
-			Source:     SourceHeuristic,
-			Confidence: 1,
-		}
-	}
-
-	// 3c. risky pattern 命中 → 等级/副作用映射（默认 medium）。
-	if lv, eff, pat, ok := assessRiskyPattern(cmd, cfg); ok {
-		return RiskAssessment{
-			Level:      lv,
-			Effects:    eff,
-			Reasons:    []Reason{{Code: "risky_pattern", Pattern: pat, Detail: PatternDesc(pat)}},
-			Source:     SourceRule,
-			Confidence: 1,
-		}
-	}
-
-	// 3d. 什么都没命中 → unclassified unclassified，默认不信任（Unknown ≠ Safe）。
-	return RiskAssessment{
-		Level:      RiskUnclassified,
-		Reasons:    []Reason{{Code: "unclassified", Detail: "无法分类的命令，默认不信任"}},
-		Source:     SourceUnclassified,
-		Confidence: 0,
-	}
-}
-
-// assessReadEffects 给只读命令标副作用：读操作 + 跨网络命令。
-func assessReadEffects(cmd string) Effects {
-	e := Effects(EffectFileRead)
-	for _, seg := range splitShellSegments(cmd) {
-		name, _ := splitMain(seg)
-		if name == "" {
+func assessDenyPatterns(cmd string, cfg *Config) (RiskAssessment, bool) {
+	for _, p := range cfg.DeniedPatterns {
+		if !p.MatchString(cmd) || (isBuiltinDevWritePattern(p) && pseudoDevRedirectOnly(cmd)) {
 			continue
 		}
-		if readNetworkCmds[filepath.Base(name)] {
-			e = e.Add(EffectNetwork)
-		}
+		return RiskAssessment{Level: RiskCritical, Effects: Effects(EffectDestructive).Add(EffectCodeExecution),
+			Reasons: []Reason{{Code: "deny_pattern", Pattern: p.String(), Detail: "拒绝执行的危险命令"}},
+			Source:  SourceRule, Confidence: 1, HardDeny: true}, true
 	}
-	return e
+	return RiskAssessment{}, false
 }
 
-// assessUnsafe 处理已判定 unsafe 的命令（带写参数/重定向）：副作用 + floor 等级。
-func assessUnsafe(cmd string) RiskAssessment {
-	effects := Effects(0)
-	if hasFileRedirect(cmd) {
-		effects = effects.Add(EffectFileWrite)
+func assessShellCommand(source string, command shellCommand, cfg *Config) RiskAssessment {
+	assessment := assessShellInvocation(command, cfg)
+	if command.assignments {
+		assessment = markAssessmentUnclassified(assessment, "shell_assignment_unverified", "shell assignment cannot be safely classified")
 	}
-	level := RiskMedium // unsafe 至少 medium
-
-	for _, seg := range splitShellSegments(cmd) {
-		name, args := splitMain(seg)
-		if name == "" {
-			continue
-		}
-		base := filepath.Base(name)
-		if w, ok := writeCommandLevels[base]; ok {
-			effects = effects | w.effects
-			if w.level > level {
-				level = w.level
-			}
-		}
-		switch base {
-		case "curl":
-			if curlHasWrite(args) {
-				effects = effects.Add(EffectNetwork)
-				if curlSavesFile(args) {
-					effects = effects.Add(EffectFileWrite)
-				}
-			}
-		case "wget":
-			if wgetHasWrite(args) {
-				effects = effects.Add(EffectNetwork)
-				if wgetSavesFile(args) {
-					effects = effects.Add(EffectFileWrite)
-				}
-			}
-		case "sed", "awk":
-			if hasArg(args, "-i", "--in-place") {
-				effects = effects.Add(EffectFileWrite)
-			}
-		case "git":
-			// 能走到 unsafe 说明 gitReadonly 已判 false（写子命令）。
-			// push 更新远端 + 本地 refs；--force 强制覆盖 → destructive。
-			eff := Effects(EffectNetwork).Add(EffectFileWrite)
-			if hasArg(args, "--force", "-f", "--force-with-lease") {
-				eff = eff.Add(EffectDestructive)
-				level = maxLevel(level, RiskElevated)
-			}
-			effects = effects | eff
-			level = maxLevel(level, RiskMedium)
-		}
+	writes, verified := shellRedirectWrites(source, command.redirs)
+	if writes {
+		assessment.Level = maxLevel(assessment.Level, RiskMedium)
+		assessment.Effects = assessment.Effects.Add(EffectFileWrite)
+		assessment.Reasons = append(assessment.Reasons, Reason{Code: "file_redirect", Detail: "输出重定向到文件"})
 	}
-
-	return RiskAssessment{
-		Level:      level,
-		Effects:    effects,
-		Reasons:    []Reason{{Code: "unsafe_args", Detail: "命令带写操作参数"}},
-		Source:     SourceClassifier,
-		Confidence: 1,
+	if !verified {
+		assessment = markAssessmentUnclassified(assessment, "shell_redirect_unverified", "shell redirection cannot be safely classified")
 	}
+	return assessment
 }
 
-// assessWriteCommand 在主命令命中写命令表时返回其等级 + 副作用。
-func assessWriteCommand(cmd string) (RiskLevel, Effects, bool) {
-	for _, seg := range splitShellSegments(cmd) {
-		name, _ := splitMain(seg)
-		if name == "" {
-			continue
-		}
-		if w, ok := writeCommandLevels[filepath.Base(name)]; ok {
-			return w.level, w.effects, true
-		}
+func assessShellInvocation(command shellCommand, cfg *Config) RiskAssessment {
+	if len(command.args) == 0 || command.args[0] == "" {
+		return markAssessmentUnclassified(RiskAssessment{}, "shell_command_unverified", "shell command cannot be safely classified")
 	}
-	return 0, 0, false
+	name, args := filepath.Base(command.args[0]), command.args[1:]
+	bounded := command.argBounded[1:]
+	wrapped := name == "env"
+	if wrapped {
+		resolved, rest, ok := envResolve(args)
+		if !ok || resolved == "" {
+			return markAssessmentUnclassified(RiskAssessment{}, "shell_wrapper_unverified", "shell wrapper cannot be safely classified")
+		}
+		bounded = bounded[len(args)-len(rest):]
+		name, args = filepath.Base(resolved), rest
+	}
+	assessment := assessInvocationRule(name, args, bounded, command.dynamic, command.raw, cfg)
+	if wrapped && command.dynamic {
+		assessment = markAssessmentUnclassified(assessment, "shell_wrapper_unverified", "shell wrapper cannot be safely classified")
+	}
+	return assessment
 }
 
-// curlSavesFile 判断 curl 是否保存文件到本地（-o/-O/-T 及合并短 flag）。
-func curlSavesFile(args []string) bool {
-	for _, a := range args {
-		switch {
-		case a == "-o" || a == "--output" || a == "-O" || a == "--remote-name" ||
-			a == "--remote-name-all" || a == "-T" || a == "--upload-file":
-			return true
-		case strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "--upload-file="):
-			return true
-		}
-		if len(a) > 2 && a[0] == '-' && a[1] != '-' {
-			if short := a[:2]; short == "-o" || short == "-O" || short == "-T" {
-				return true
-			}
+func assessInvocationRule(name string, args []string, bounded []bool, dynamic bool, raw string, cfg *Config) RiskAssessment {
+	if name == "eval" || (interpreterCmds[name] && hasExecFlag(args, "-c", "-e", "--command")) {
+		return knownRisk(RiskHigh, Effects(EffectCodeExecution))
+	}
+	if w, ok := writeCommandLevels[name]; ok {
+		return knownRisk(w.level, w.effects)
+	}
+	if assessment, ok := knownCommandAssessment(name, args, bounded, dynamic); ok {
+		return assessment
+	}
+	if !dynamic {
+		if isSafeCommand(name, args, cfg.SafeCommands) {
+			return RiskAssessment{Level: RiskLow, Effects: Effects(EffectFileRead), Reasons: []Reason{{Code: "safe_readonly", Detail: "explicit read-only command rule"}}, Source: SourceClassifier, Confidence: 1}
 		}
 	}
-	return false
-}
-
-// wgetSavesFile 判断 wget 是否保存文件到本地（-O/--output-document 及合并短 flag）。
-func wgetSavesFile(args []string) bool {
-	for _, a := range args {
-		switch {
-		case a == "-O" || a == "--output-document":
-			return true
-		case strings.HasPrefix(a, "--output-document="):
-			return true
+	if level, effects, pattern, ok := assessRiskyPattern(raw, cfg); ok {
+		assessment := RiskAssessment{Level: level, Effects: effects, Reasons: []Reason{{Code: "risky_pattern", Pattern: pattern, Detail: PatternDesc(pattern)}}, Source: SourceRule, Confidence: 1}
+		if dynamic {
+			return markAssessmentUnclassified(assessment, "shell_arguments_unverified", "shell arguments cannot be safely classified")
 		}
-		if len(a) > 2 && a[0] == '-' && a[1] != '-' && a[:2] == "-O" {
-			return true
-		}
+		return assessment
 	}
-	return false
+	return markAssessmentUnclassified(RiskAssessment{}, "unclassified", "无法分类的命令，默认不信任")
 }
 
 // assessRiskyPattern 命中 risky 模式时返回等级 + 副作用 + 模式原文。
