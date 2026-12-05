@@ -46,7 +46,7 @@ llm:
 #     max_concurrent: 2
 
 session:
-    # 新 session 的默认审批模式：manual（默认）或 auto。
+    # 新 session 的默认审批模式：manual（默认）、accept_edits 或 auto。
     # 只影响创建后的新会话；已有会话继续使用各自保存的模式。
     # default_approval_mode: manual
 
@@ -56,8 +56,10 @@ sandbox:
     # 沙箱模式：off | normal | auto | strict | readonly
     mode: normal
 
-    # auto 模式自动放行的最高风险等级；更高等级进入 HITL，默认 low
-    # auto_max_risk: low
+    # accept_edits 中 reviewer_min_risk..reviewer_max_risk（闭区间）进入 reviewer；低于下限确定性放行，高于上限 HITL。
+    # 复杂/未限定范围的 bash 命令即使低于下限也会进入 reviewer；高于 reviewer_max_risk 则请求 HITL。
+    # reviewer_min_risk: medium
+    # reviewer_max_risk: medium
 
     # 外部工具的永久授权（只保存稳定 key，不保存调用参数）
     # tool_allow_rules:

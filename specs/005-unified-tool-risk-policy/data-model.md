@@ -87,7 +87,8 @@ permission_policy: "always_hitl"  # 仅兼容旧 sys always 或明确注册需�
 | Field | Type | Default |
 |---|---|---|
 | Mode | `normal/auto/strict/readonly/off` | `normal` |
-| AutoMaxRisk | `RiskLevel` | `low` |
+| ReviewerMinRisk | `RiskLevel` | `medium`, `accept_edits` reviewer range lower bound |
+| ReviewerMaxRisk | `RiskLevel` | `medium`, `accept_edits` reviewer range upper bound |
 | AllowRules | `[]AllowRule` | empty，bash 命令规则，继承 001 |
 | ToolAllowRules | `[]ToolAllowRule` | empty，外部工具用户授权 |
 
@@ -120,9 +121,9 @@ ACP 层不得再根据 tool name 判断 allow_always。
 | Mode | benign/low | medium-reserved | HardDeny |
 |---|---|---|---|
 | normal | allow | HITL | deny |
-| auto | allow when `<= AutoMaxRisk`; otherwise HITL | HITL when above threshold | deny |
-| strict | allow | deny | deny |
-| readonly | allow | deny | deny |
+| legacy auto | allow | HITL | deny |
+| accept_edits | ordinary bounded request below reviewer min: allow; range: reviewer; above max: HITL. Complex shell at or below max: reviewer, including below min; above max/unknown: HITL. | reviewer when in configured range | deny |
+| strict/readonly | allow | deny | deny |
 | off | legacy bypass behavior | legacy bypass behavior | legacy behavior must be explicit in contract/test |
 
 `ToolAllowRule` only changes normal `HITL → allow` and never changes the other columns.

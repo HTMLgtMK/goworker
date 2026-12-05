@@ -42,11 +42,11 @@
 
 **Acceptance Scenarios**
 
-1. **Given** `mode=auto`、`auto_max_risk=low`，**When** benign/low 工具执行，**Then** 自动放行。
-2. **Given** 同一配置，**When** medium-reserved 工具执行，**Then** 进入 HITL；若没有可用 responder，则默认拒绝。
-3. **Given** critical 工具，**When** auto 模式执行且没有 hard-deny，**Then** 可以进入 HITL。
-4. **Given** `auto_max_risk` 缺失，**When** 加载配置，**Then** 使用安全默认值 low。
-5. **Given** 工具风险高于阈值，**When** strict/readonly 执行，**Then** 不受 auto 阈值影响，直接按严格模式拒绝。
+1. **Given** `sandbox.mode=auto`，**When** benign/low 工具执行，**Then** 自动放行。
+2. **Given** 相同模式，**When** medium-reserved 工具执行，**Then** 进入 HITL；若没有可用 responder，则默认拒绝。
+3. **Given** critical 工具，**When** auto 模式执行且没有 hard-deny，**Then** 进入 HITL。
+4. **Given** `sandbox.mode=auto`，**When** 配置被加载，**Then** 行为固定，不从风险阈值配置读取。
+5. **Given** 工具风险高于 low，**When** legacy auto 执行，**Then** 进入 HITL；strict/readonly 仍按既有约束直接拒绝。
 
 ### User Story 4 - 外部工具显式接入策略 (Priority: P1)
 
@@ -94,9 +94,9 @@
 - **FR-003**: RiskLevel MUST 只表示风险分类；硬拒 MUST 由独立的 `HardDeny`/deny rule 表示。
 - **FR-004**: deny pattern MUST 在策略启用时保持硬拒，不得因 critical 改为 HITL。
 - **FR-005**: normal 模式 MUST 对 benign/low 自动放行，对 medium-reserved 进入 HITL；硬拒优先。
-- **FR-006**: auto 模式 MUST 对 `risk_level <= auto_max_risk` 自动放行；超出阈值进入 HITL；无 responder 时默认拒绝。
-- **FR-007**: strict/readonly MUST 拒绝 medium-reserved；任何 allow_always 或 auto threshold 都不能覆盖该拒绝。
-- **FR-008**: `auto_max_risk` MUST 可配置，缺省为 low，且 MUST 通过 benign-reserved 校验。
+- **FR-006**: legacy auto MUST 固定只放行 benign/low，其他等级进入 HITL；无 responder 时默认拒绝。
+- **FR-007**: strict/readonly MUST 按既有约束拒绝；任何授权或 reviewer 阈值不能覆盖该拒绝。
+- **FR-008**: session `accept_edits` MUST 支持 `reviewer_min_risk` / `reviewer_max_risk`，默认 medium..medium，闭区间进入 reviewer；普通有界操作低于下限确定性放行，高于上限进入 HITL。复杂 shell 命令在风险不高于上限时 MUST 进入 reviewer（即使低于下限），高于上限及 unknown/reserved MUST 进入 HITL；旧 `auto_max_risk` 配置必须明确报错。
 - **FR-009**: MCP、sys 和显式声明 `requires_permission=true` 的注册工具 MUST 进入统一工具策略；未声明的内部工具保持现有行为。
 - **FR-010**: 工具 metadata MUST 在 default tools、MCP、sys、hub、skill、memory、profile 的包装链路中保持，不得被静默丢弃。
 - **FR-011**: `allow_always_key` MUST 是稳定、非敏感的授权身份；默认不得把 tool args 写入配置。
@@ -113,7 +113,7 @@
 - **RiskAssessment**: 风险等级、副作用、来源、原因和独立 hard-deny 标志。
 - **ToolPolicyMetadata**: 工具的风险、是否进入策略、allow_always 授权 key。
 - **ToolAllowRule**: 用户持久化的外部工具授权身份与批准时风险上限。
-- **PolicyConfig**: mode 与 auto_max_risk 等运行策略。
+- **PolicyConfig**: legacy mode 与 reviewer 区间等运行策略。
 - **PermissionRequest**: ACP/HITL 请求的工具信息、风险信息和授权能力。
 
 ## Success Criteria

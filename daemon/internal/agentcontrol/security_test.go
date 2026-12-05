@@ -74,19 +74,21 @@ func TestSecurityControlRejectsInvalidStoredMode(t *testing.T) {
 	}
 }
 
-func TestSecurityControlRejectsAcceptEditsWithoutWriting(t *testing.T) {
+func TestSecurityControlPersistsAcceptEdits(t *testing.T) {
 	store := newControlSecurityStore()
 	service, runtime := newSecurityTestService(t, "session-a", store, nil)
 
-	_, err := service.SetApprovalModeAtRevision(runtime.ID, "client-a", 0, session.ApprovalModeAcceptEdits)
-	if !errors.Is(err, ErrApprovalModeNotSupported) {
-		t.Fatalf("SetApprovalModeAtRevision(accept_edits) = %v, want unsupported mode error", err)
+	if err := service.SetApprovalMode(runtime.ID, "client-a", session.ApprovalModeAcceptEdits); err != nil {
+		t.Fatalf("SetApprovalMode(accept_edits): %v", err)
 	}
-	if err := service.SetApprovalMode(runtime.ID, "client-a", session.ApprovalModeAcceptEdits); !errors.Is(err, ErrApprovalModeNotSupported) {
-		t.Fatalf("SetApprovalMode(accept_edits) = %v, want unsupported mode error", err)
+	if got := store.SecurityState(); got.ApprovalMode != session.ApprovalModeAcceptEdits {
+		t.Fatalf("persisted state = %+v", got)
 	}
-	if got := store.SecurityState(); got.ApprovalMode != session.ApprovalModeManual || got.Revision != 0 {
-		t.Fatalf("unsupported mode changed security state: %+v", got)
+	if err := service.SetApprovalMode(runtime.ID, "client-a", session.ApprovalModeAuto); err != nil {
+		t.Fatalf("SetApprovalMode(auto): %v", err)
+	}
+	if got := store.SecurityState(); got.ApprovalMode != session.ApprovalModeAuto || got.Revision != 2 {
+		t.Fatalf("state after non-revision update = %+v", got)
 	}
 }
 

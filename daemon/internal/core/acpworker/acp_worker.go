@@ -31,6 +31,10 @@ type ACPWorkerDeps struct {
 	AuditDir string // sandbox 审计目录（可空）
 	// Nil disables persistent Allow always for worker sessions.
 	SecurityStoreForSession func(sessionID string) runtimeagent.SecurityStateStore
+	// NewProvider and NewReviewer override the default factories when the host needs
+	// to supply worker-local provider implementations.
+	NewProvider func(*runtimeconfig.Config) (core.Provider, error)
+	NewReviewer func(*runtimeconfig.Config) (middlewares.AutoReviewer, error)
 }
 
 // acpWorker 实现 dispatch.TaskHandler：一个 ACP session 对应一个 Session 会话。
@@ -89,7 +93,10 @@ func (w *acpWorker) setSession(sessionID, cwd string) {
 		return runtimeagent.DefaultTools(cfg, options.HostTools)
 	}
 	if w.caller != nil && len(w.deviceTools) > 0 {
-		relayed := RelayDeviceTools(w.caller, w.deviceTools)
+		// Session IDs are minted by the dispatch adapter, then used as the worker
+		// runtime ID. Bind the relay to that trusted ID; arbitrary tool contexts
+		// and calls from another session remain fail-closed.
+		relayed := RelayDeviceToolsForSession(w.caller, w.deviceTools, sessionID)
 		collectTools = func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
 			tools := make([]core.Tool, 0, len(relayed)+3)
 			if !options.DisableDefaultTools {
@@ -107,8 +114,19 @@ func (w *acpWorker) setSession(sessionID, cwd string) {
 		w.reviewerLimiter = reviewer.NewLimiter(limit)
 	}
 	initialMode := session.ApprovalModeManual
-	if w.deps.Config != nil && w.deps.Config.Session.ValidateDefaultApprovalMode() == nil && w.deps.Config.Session.DefaultApprovalMode == string(session.ApprovalModeAuto) {
-		initialMode = session.ApprovalModeAuto
+	if w.deps.Config != nil && w.deps.Config.Session.ValidateDefaultApprovalMode() == nil {
+		switch mode := session.ApprovalMode(w.deps.Config.Session.DefaultApprovalMode); mode {
+		case session.ApprovalModeAuto, session.ApprovalModeAcceptEdits:
+			initialMode = mode
+		}
+	}
+	newProvider := w.deps.NewProvider
+	if newProvider == nil {
+		newProvider = ProviderFactory(acpHTTPClient())
+	}
+	newReviewer := w.deps.NewReviewer
+	if newReviewer == nil {
+		newReviewer = workerReviewerFactory(acpHTTPClient(), w.reviewerLimiter)
 	}
 	w.sessions[sessionID] = runtimeagent.NewSession(runtimeagent.SessionDeps{
 		InitialApprovalMode: initialMode,
@@ -117,8 +135,8 @@ func (w *acpWorker) setSession(sessionID, cwd string) {
 		CWD:                 cwd,
 		Memory:              nil,
 		CollectTools:        collectTools,
-		NewProvider:         ProviderFactory(acpHTTPClient()),
-		NewReviewer:         workerReviewerFactory(acpHTTPClient(), w.reviewerLimiter),
+		NewProvider:         newProvider,
+		NewReviewer:         newReviewer,
 		Store:               nil, // worker 会话由调用方管理生命周期，本地不持久化
 		SecurityStore:       securityStore,
 	})

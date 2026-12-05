@@ -10,7 +10,7 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-const securityUsage = "usage: /security status | take-control | release | mode <manual|auto|accept_edits> <revision> | rules | revoke <rule-id> <revision> | legacy | import <revision> <legacy-id>..."
+const securityUsage = "usage: /security status | take-control | release | mode <manual|accept_edits|auto> [revision] | rules | revoke <rule-id> <revision> | legacy | import <revision> <legacy-id>..."
 
 func (p *AgentPlugin) handleSecurity(ctx *model.Context) error {
 	if ctx == nil || ctx.Ctx == nil {
@@ -24,6 +24,17 @@ func (p *AgentPlugin) handleSecurity(ctx *model.Context) error {
 	binding := agentcontrol.BindingFromCtx(ctx.Ctx)
 	if clientID == "" || binding == nil {
 		return fmt.Errorf("security: local CLI session and connection required")
+	}
+	if len(ctx.Args) == 2 && ctx.Args[0] == "mode" && binding.Get() == "" {
+		mode := session.ApprovalMode(ctx.Args[1])
+		if mode != session.ApprovalModeManual && mode != session.ApprovalModeAcceptEdits && mode != session.ApprovalModeAuto {
+			return fmt.Errorf("%s", securityUsage)
+		}
+		if !binding.SetDraftApprovalMode(mode) {
+			return fmt.Errorf("security: draft is unavailable")
+		}
+		ctx.Writer(fmt.Sprintf("Draft approval mode: %s (applies when the session is created)\n", mode))
+		return nil
 	}
 	id := binding.Get()
 	if id == "" || p.control == nil || p.RouteSession(id) == nil {

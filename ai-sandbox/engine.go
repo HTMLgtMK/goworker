@@ -52,6 +52,11 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 		guardConfig.Mode = ModeReadOnly
 	}
 	if isLegacyHardRestriction(guardConfig.Mode) {
+		if request.DeclaredTool {
+			outcome.Decision = EngineDeny
+			outcome.ReasonCode = "legacy_mode_deny"
+			return outcome, nil
+		}
 		legacy := NewPolicy(&guardConfig).Decide(
 			CommandRequest{Command: request.Command},
 			&guardConfig,
@@ -64,7 +69,8 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 		}
 	}
 
-	if request.TrustedCapability.forceHuman || declared.ForceHITL || (declared.RequiresPermission && snapshot.approvalMode != ApprovalModeAuto) {
+	if request.TrustedCapability.forceHuman || declared.ForceHITL ||
+		(declared.RequiresPermission && snapshot.approvalMode != ApprovalModeAuto && snapshot.approvalMode != ApprovalModeAcceptEdits) {
 		if snapshot.approvalMode == ApprovalModeAuto {
 			outcome.Decision = EngineDeny
 			outcome.ReasonCode = "force_human_auto_denied"
@@ -78,18 +84,14 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 		return outcome, nil
 	}
 
-	if request.ToolName == "bash" && !isCommandScopeBounded(request.Command) {
-		if snapshot.approvalMode == ApprovalModeAuto {
-			outcome.Decision = EngineReview
-		} else {
-			outcome.Decision = EngineAsk
-		}
-		outcome.ReasonCode = "complex_command_requires_approval"
-		return outcome, nil
-	}
-
 	assessment.Level = level
 	outcome.Assessment = assessment
+	if snapshot.approvalMode == ApprovalModeAcceptEdits && hasSensitiveFileWrite(request) {
+		outcome.Assessment.Reasons = append([]Reason{{Code: "sensitive_file_requires_approval", Detail: "sensitive file write requires human approval"}}, outcome.Assessment.Reasons...)
+		outcome.Decision = EngineAsk
+		outcome.ReasonCode = "sensitive_file_requires_approval"
+		return outcome, nil
+	}
 	if matchesSessionCommandGrant(request, assessment, level, snapshot) {
 		outcome.Decision = EngineAllow
 		outcome.ReasonCode = "session_command_grant"
@@ -100,12 +102,40 @@ func (e *Engine) Decide(request Request, snapshot PolicySnapshot) (EngineOutcome
 		outcome.ReasonCode = "session_resource_grant"
 		return outcome, nil
 	}
-	if snapshot.approvalMode == ApprovalModeAcceptEdits && isAcceptEditsWorkspaceEdit(request, assessment) {
-		outcome.Decision = EngineAllow
-		outcome.ReasonCode = "accept_edits_workspace_edit"
+	if snapshot.approvalMode == ApprovalModeAcceptEdits {
+		if request.ToolName == "bash" && !isCommandScopeBounded(request.Command) {
+			if level <= snapshot.config.ReviewerRisk.Max {
+				outcome.Decision = EngineReview
+				outcome.ReasonCode = "complex_command_requires_approval"
+				return outcome, nil
+			}
+			outcome.Decision = EngineAsk
+			outcome.ReasonCode = "above_reviewer_max_risk"
+			return outcome, nil
+		}
+		if level < snapshot.config.ReviewerRisk.Min {
+			outcome.Decision = EngineAllow
+			outcome.ReasonCode = "deterministic_low_risk"
+			return outcome, nil
+		}
+		if level <= snapshot.config.ReviewerRisk.Max {
+			outcome.Decision = EngineReview
+			outcome.ReasonCode = "accept_edits_reviewer_required"
+			return outcome, nil
+		}
+		outcome.Decision = EngineAsk
+		outcome.ReasonCode = "above_reviewer_max_risk"
 		return outcome, nil
 	}
-
+	if request.ToolName == "bash" && !isCommandScopeBounded(request.Command) {
+		if snapshot.approvalMode == ApprovalModeAuto {
+			outcome.Decision = EngineReview
+		} else {
+			outcome.Decision = EngineAsk
+		}
+		outcome.ReasonCode = "complex_command_requires_approval"
+		return outcome, nil
+	}
 	if level <= RiskLow {
 		outcome.Decision = EngineAllow
 		outcome.ReasonCode = "deterministic_low_risk"
@@ -185,9 +215,15 @@ func assessRequest(request Request, snapshot PolicySnapshot, declared ToolPolicy
 	}
 
 	if request.DeclaredTool {
+		if snapshot.approvalMode != ApprovalModeAcceptEdits || !declared.RiskLevelValid || declared.RiskLevel == RiskUnclassified {
+			return RiskAssessment{
+				Level: RiskUnclassified, Source: SourceUnclassified,
+				Reasons: []Reason{{Code: "unclassified_tool", Detail: "external tool has no valid host-attested risk or scope"}},
+			}, nil
+		}
 		return RiskAssessment{
-			Level: RiskUnclassified, Source: SourceUnclassified,
-			Reasons: []Reason{{Code: "unclassified_tool", Detail: "external tool has no host-attested risk or scope"}},
+			Level: declared.RiskLevel, Source: SourceUnclassified,
+			Reasons: []Reason{{Code: "declared_tool_risk", Detail: "risk from declared external tool metadata"}},
 		}, nil
 	}
 

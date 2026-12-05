@@ -43,13 +43,48 @@ func TestAllowRuleCannotExpandCommandEffectsOrRisk(t *testing.T) {
 	}
 }
 
+func TestEngineRoutesComplexShellCommandsByAcceptEditsRiskRange(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		command   string
+		wantLevel RiskLevel
+		want      EngineDecision
+	}{
+		{name: "high risk requires human", command: "git push --force origin main && pwd", wantLevel: RiskElevated, want: EngineAsk},
+		{name: "unknown risk requires human", command: "mystery-command && pwd", wantLevel: RiskUnclassified, want: EngineAsk},
+		{name: "low risk complex command still enters reviewer", command: "ls && pwd", wantLevel: RiskLow, want: EngineReview},
+		{name: "medium risk in range is reviewed", command: "touch /tmp/goworker-review && pwd", wantLevel: RiskMedium, want: EngineReview},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &Config{Mode: ModeNormal, ReviewerRisk: &ReviewerRiskRange{Min: RiskMedium, Max: RiskMedium}}
+			snapshot, err := NewPolicySnapshot("session-1", ApprovalModeAcceptEdits, config, nil)
+			if err != nil {
+				t.Fatalf("NewPolicySnapshot: %v", err)
+			}
+			request := Request{
+				SessionID: "session-1", RunID: "run-1", ToolCallID: "call-1",
+				ToolName: "bash", Command: tc.command,
+			}
+			outcome, err := NewEngine().Decide(request, snapshot)
+			if err != nil {
+				t.Fatalf("Engine.Decide: %v", err)
+			}
+			if outcome.Assessment.Level != tc.wantLevel {
+				t.Fatalf("assessment level = %s, want %s", outcome.Assessment.Level, tc.wantLevel)
+			}
+			if outcome.Decision != tc.want {
+				t.Fatalf("Engine.Decide = %+v, want %q", outcome, tc.want)
+			}
+		})
+	}
+}
+
 func TestEngineRoutesComplexShellCommandsForApproval(t *testing.T) {
 	for _, tc := range []struct {
 		mode ApprovalMode
 		want EngineDecision
 	}{
 		{mode: ApprovalModeManual, want: EngineAsk},
-		{mode: ApprovalModeAcceptEdits, want: EngineAsk},
 		{mode: ApprovalModeAuto, want: EngineReview},
 	} {
 		t.Run(string(tc.mode), func(t *testing.T) {
@@ -58,11 +93,8 @@ func TestEngineRoutesComplexShellCommandsForApproval(t *testing.T) {
 				t.Fatalf("NewPolicySnapshot: %v", err)
 			}
 			request := Request{
-				SessionID:  "session-1",
-				RunID:      "run-1",
-				ToolCallID: "call-1",
-				ToolName:   "bash",
-				Command:    "pwd && ls",
+				SessionID: "session-1", RunID: "run-1", ToolCallID: "call-1",
+				ToolName: "bash", Command: "pwd && ls",
 			}
 			outcome, err := NewEngine().Decide(request, snapshot)
 			if err != nil {

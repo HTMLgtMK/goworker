@@ -204,7 +204,7 @@ general 任务无 git 收尾，approve 即完成。
   `GOWORKER_SANDBOX_MODE=strict|readonly|...` 下发收紧（worker 启动时覆盖本地配置）
 - **worker 外部工具策略**：MCP/sys/显式注册工具通过 `risk_level=benign..reserved`、
   `requires_permission=true` 和稳定 `allow_always_key` 接入 worker 的统一 HITL；缺失/非法等级按 unclassified，
-  `auto_max_risk` 控制 auto 模式，永久授权不保存原始参数。
+  legacy `sandbox.mode: auto` 固定只自动放行 benign/low，其他风险进入 HITL；accept_edits 的 reviewer 区间由 `reviewer_min_risk` / `reviewer_max_risk` 配置。永久授权不保存原始参数。
 - **request_permission 无人值守策略**：已配置化——worker 级 `on_permission: deny`（默认）| `allow`（自动选首个 allow 类 option），deny 时拒绝并记审计
 - **MCP 对照**：MCP 方案更简单但缺任务生命周期语义（无 permission 回调标准流、无 session 恢复）；
   ACP 的 `session/load` 支持崩溃恢复 dispatcher 侧任务，这是选 ACP 的核心收益之一

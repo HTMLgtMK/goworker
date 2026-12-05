@@ -77,7 +77,7 @@ func (p *Policy) Decide(req CommandRequest, cfg *Config, ra RiskAssessment) Outc
 		effLv = f
 	}
 	out.Level = effLv
-	out.Decision = decisionFor(effLv, cfg.Mode, cfg.AutoMaxRisk)
+	out.Decision = decisionFor(effLv, cfg.Mode)
 
 	// AllowRule 降级：仅 normal 模式、风险/副作用在规则范围内时 hitl→allow。
 	if out.Decision == DecisionHitl && cfg.Mode == ModeNormal {
@@ -90,10 +90,10 @@ func (p *Policy) Decide(req CommandRequest, cfg *Config, ra RiskAssessment) Outc
 }
 
 // decisionFor 是风险等级 × 运行模式的决策矩阵。
-func decisionFor(level RiskLevel, mode Mode, autoMaxRisk RiskLevel) Decision {
+func decisionFor(level RiskLevel, mode Mode) Decision {
 	switch mode {
 	case ModeAuto:
-		if level <= autoMaxRisk {
+		if level <= RiskLow {
 			return DecisionAllow
 		}
 		return DecisionHitl

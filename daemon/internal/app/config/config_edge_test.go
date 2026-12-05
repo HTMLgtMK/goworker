@@ -45,26 +45,28 @@ func TestRiskPatternConfigUnmarshalYAML(t *testing.T) {
 
 func TestSandboxRuntimeConversions(t *testing.T) {
 	parsed := SandboxConfig{
-		Mode:           "auto",
-		AutoMaxRisk:    "high",
-		AllowedWorkDir: "/workspace",
-		DeniedPatterns: []string{"rm -rf /"},
-		RiskyPatterns:  []RiskPatternConfig{{Pattern: "git push --force", Desc: "rewrites remote history"}},
-		SafeCommands:   []string{"pwd"},
-		AllowRules:     []AllowRuleConfig{{Match: "git push", MaxRisk: "high", Effects: []string{"network"}, Desc: "trusted remote"}},
-		ToolAllowRules: []ToolAllowRuleConfig{{Key: "mcp_writer", MaxRisk: "medium", Desc: "trusted tool"}},
-		AuditLog:       true,
+		Mode:            "auto",
+		ReviewerMinRisk: "medium",
+		ReviewerMaxRisk: "high",
+		AllowedWorkDir:  "/workspace",
+		DeniedPatterns:  []string{"rm -rf /"},
+		RiskyPatterns:   []RiskPatternConfig{{Pattern: "git push --force", Desc: "rewrites remote history"}},
+		SafeCommands:    []string{"pwd"},
+		AllowRules:      []AllowRuleConfig{{Match: "git push", MaxRisk: "high", Effects: []string{"network"}, Desc: "trusted remote"}},
+		ToolAllowRules:  []ToolAllowRuleConfig{{Key: "mcp_writer", MaxRisk: "medium", Desc: "trusted tool"}},
+		AuditLog:        true,
 	}
 	want := sandbox.SandboxConfig{
-		Mode:           "auto",
-		AutoMaxRisk:    "high",
-		AllowedWorkDir: "/workspace",
-		DeniedPatterns: []string{"rm -rf /"},
-		RiskyPatterns:  []sandbox.RiskPatternConfig{{Pattern: "git push --force", Desc: "rewrites remote history"}},
-		SafeCommands:   []string{"pwd"},
-		AllowRules:     []sandbox.AllowRuleConfig{{Match: "git push", MaxRisk: "high", Effects: []string{"network"}, Desc: "trusted remote"}},
-		ToolAllowRules: []sandbox.ToolAllowRuleConfig{{Key: "mcp_writer", MaxRisk: "medium", Desc: "trusted tool"}},
-		AuditLog:       true,
+		Mode:            "auto",
+		ReviewerMinRisk: "medium",
+		ReviewerMaxRisk: "high",
+		AllowedWorkDir:  "/workspace",
+		DeniedPatterns:  []string{"rm -rf /"},
+		RiskyPatterns:   []sandbox.RiskPatternConfig{{Pattern: "git push --force", Desc: "rewrites remote history"}},
+		SafeCommands:    []string{"pwd"},
+		AllowRules:      []sandbox.AllowRuleConfig{{Match: "git push", MaxRisk: "high", Effects: []string{"network"}, Desc: "trusted remote"}},
+		ToolAllowRules:  []sandbox.ToolAllowRuleConfig{{Key: "mcp_writer", MaxRisk: "medium", Desc: "trusted tool"}},
+		AuditLog:        true,
 	}
 	if got := parsed.ToSandbox(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ToSandbox() = %+v, want %+v", got, want)

@@ -82,15 +82,16 @@ func (r *RiskPatternConfig) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type SandboxConfig struct {
-	Mode           string                `yaml:"mode"`
-	AutoMaxRisk    string                `yaml:"auto_max_risk,omitempty"`
-	AllowedWorkDir string                `yaml:"allowed_work_dir"`      // 空 = 使用当前目录
-	DeniedPatterns []string              `yaml:"denied_patterns"`       // 空 = 使用 sandbox 默认
-	RiskyPatterns  []RiskPatternConfig   `yaml:"risky_patterns"`        // 空 = 使用 sandbox 默认
-	SafeCommands   []string              `yaml:"safe_commands"`         // 追加的只读安全命令名（直接放行）
-	AllowRules     []AllowRuleConfig     `yaml:"allow_rules,omitempty"` // 用户预批准规则（normal 模式免确认）
-	ToolAllowRules []ToolAllowRuleConfig `yaml:"tool_allow_rules,omitempty"`
-	AuditLog       bool                  `yaml:"audit_log,omitempty"` // 决策审计 jsonl 落盘（默认关）
+	Mode            string                `yaml:"mode"`
+	ReviewerMinRisk string                `yaml:"reviewer_min_risk,omitempty"`
+	ReviewerMaxRisk string                `yaml:"reviewer_max_risk,omitempty"`
+	AllowedWorkDir  string                `yaml:"allowed_work_dir"`      // 空 = 使用当前目录
+	DeniedPatterns  []string              `yaml:"denied_patterns"`       // 空 = 使用 sandbox 默认
+	RiskyPatterns   []RiskPatternConfig   `yaml:"risky_patterns"`        // 空 = 使用 sandbox 默认
+	SafeCommands    []string              `yaml:"safe_commands"`         // 追加的只读安全命令名（直接放行）
+	AllowRules      []AllowRuleConfig     `yaml:"allow_rules,omitempty"` // 用户预批准规则（normal 模式免确认）
+	ToolAllowRules  []ToolAllowRuleConfig `yaml:"tool_allow_rules,omitempty"`
+	AuditLog        bool                  `yaml:"audit_log,omitempty"` // 决策审计 jsonl 落盘（默认关）
 }
 
 // AllowRuleConfig 是一条用户预批准规则：命令 token 前缀 + 风险上限 + 允许副作用子集。
@@ -111,12 +112,13 @@ type ToolAllowRuleConfig struct {
 
 func (s SandboxConfig) ToSandbox() sandbox.SandboxConfig {
 	out := sandbox.SandboxConfig{
-		Mode:           s.Mode,
-		AutoMaxRisk:    s.AutoMaxRisk,
-		AllowedWorkDir: s.AllowedWorkDir,
-		DeniedPatterns: s.DeniedPatterns,
-		SafeCommands:   s.SafeCommands,
-		AuditLog:       s.AuditLog,
+		Mode:            s.Mode,
+		ReviewerMinRisk: s.ReviewerMinRisk,
+		ReviewerMaxRisk: s.ReviewerMaxRisk,
+		AllowedWorkDir:  s.AllowedWorkDir,
+		DeniedPatterns:  s.DeniedPatterns,
+		SafeCommands:    s.SafeCommands,
+		AuditLog:        s.AuditLog,
 	}
 	for _, r := range s.RiskyPatterns {
 		out.RiskyPatterns = append(out.RiskyPatterns, sandbox.RiskPatternConfig{Pattern: r.Pattern, Desc: r.Desc})
@@ -133,12 +135,13 @@ func (s SandboxConfig) ToSandbox() sandbox.SandboxConfig {
 // fromSandbox 把 ai-sandbox 的 DTO 转回解析层。
 func fromSandbox(s sandbox.SandboxConfig) SandboxConfig {
 	out := SandboxConfig{
-		Mode:           s.Mode,
-		AutoMaxRisk:    s.AutoMaxRisk,
-		AllowedWorkDir: s.AllowedWorkDir,
-		DeniedPatterns: s.DeniedPatterns,
-		SafeCommands:   s.SafeCommands,
-		AuditLog:       s.AuditLog,
+		Mode:            s.Mode,
+		ReviewerMinRisk: s.ReviewerMinRisk,
+		ReviewerMaxRisk: s.ReviewerMaxRisk,
+		AllowedWorkDir:  s.AllowedWorkDir,
+		DeniedPatterns:  s.DeniedPatterns,
+		SafeCommands:    s.SafeCommands,
+		AuditLog:        s.AuditLog,
 	}
 	for _, r := range s.RiskyPatterns {
 		out.RiskyPatterns = append(out.RiskyPatterns, RiskPatternConfig{Pattern: r.Pattern, Desc: r.Desc})
@@ -197,7 +200,9 @@ func Default() *Config {
 		LLM:    runtimeconfig.DefaultLLM(),
 		Memory: mem,
 		Sandbox: SandboxConfig{
-			Mode: "normal",
+			Mode:            "normal",
+			ReviewerMinRisk: "medium",
+			ReviewerMaxRisk: "medium",
 		},
 		Session: runtimeconfig.SessionConfig{
 			Dir:     filepath.Join(DefaultDir(), "sessions"),
@@ -540,17 +545,66 @@ func Load(path string) *Config {
 		return nil
 	}
 	cfg := Default()
+	var topLevel map[string]any
+	if err := yaml.Unmarshal(data, &topLevel); err != nil {
+		slog.Error("config: parse failed", "err", err)
+		return nil
+	}
+	if sandboxValue, ok := topLevel["sandbox"]; ok {
+		sandboxConfig, ok := sandboxValue.(map[string]any)
+		if !ok {
+			slog.Error("config: sandbox must be a mapping")
+			return nil
+		}
+		if _, exists := sandboxConfig["auto_max_risk"]; exists {
+			slog.Error("config: sandbox.auto_max_risk was removed; use reviewer_min_risk and reviewer_max_risk")
+			return nil
+		}
+		for _, field := range []string{"reviewer_min_risk", "reviewer_max_risk"} {
+			if raw, exists := sandboxConfig[field]; exists {
+				value, ok := raw.(string)
+				if !ok || value == "" {
+					slog.Error("config: invalid reviewer risk threshold", "field", "sandbox."+field, "value", raw)
+					return nil
+				}
+			}
+		}
+	}
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		slog.Error("config: parse failed", "err", err)
 		return nil
 	}
 	cfg.LLM = cfg.LLM.WithDefaults()
 	cfg.Reviewer = cfg.Reviewer.WithDefaults()
-	if cfg.Sandbox.AutoMaxRisk != "" {
-		if _, err := sandbox.ParseRiskLevel(cfg.Sandbox.AutoMaxRisk); err != nil {
-			slog.Error("config: invalid sandbox.auto_max_risk", "err", err)
+	if cfg.Sandbox.ReviewerMinRisk == "" {
+		cfg.Sandbox.ReviewerMinRisk = "medium"
+	}
+	if cfg.Sandbox.ReviewerMaxRisk == "" {
+		cfg.Sandbox.ReviewerMaxRisk = "medium"
+	}
+	for field, value := range map[string]string{
+		"sandbox.reviewer_min_risk": cfg.Sandbox.ReviewerMinRisk,
+		"sandbox.reviewer_max_risk": cfg.Sandbox.ReviewerMaxRisk,
+	} {
+		if value == "" {
+			continue
+		}
+		level, err := sandbox.ParseRiskLevel(value)
+		if err != nil || level > sandbox.RiskCritical {
+			slog.Error("config: invalid reviewer risk threshold", "field", field, "value", value)
 			return nil
 		}
+	}
+	minRisk, maxRisk := sandbox.RiskMedium, sandbox.RiskMedium
+	if cfg.Sandbox.ReviewerMinRisk != "" {
+		minRisk, _ = sandbox.ParseRiskLevel(cfg.Sandbox.ReviewerMinRisk)
+	}
+	if cfg.Sandbox.ReviewerMaxRisk != "" {
+		maxRisk, _ = sandbox.ParseRiskLevel(cfg.Sandbox.ReviewerMaxRisk)
+	}
+	if minRisk > maxRisk {
+		slog.Error("config: sandbox.reviewer_min_risk must not exceed reviewer_max_risk")
+		return nil
 	}
 	if err := cfg.LLM.Validate(); err != nil {
 		slog.Error("config: invalid LLM configuration", "err", err)

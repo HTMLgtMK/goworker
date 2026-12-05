@@ -495,7 +495,7 @@ func TestSessionSecurityHandlersValidateVersionAndFenceRevision(t *testing.T) {
 	}
 }
 
-func TestSessionSecuritySetRejectsAcceptEditsUntilSupported(t *testing.T) {
+func TestSessionSecuritySetAcceptEdits(t *testing.T) {
 	expected := uint64(7)
 	source := &protocolSecuritySource{
 		clientID:  "conn-test",
@@ -513,14 +513,16 @@ func TestSessionSecuritySetRejectsAcceptEditsUntilSupported(t *testing.T) {
 		ApprovalMode:     xgwprotocol.SessionApprovalModeAcceptEdits,
 	}
 
-	if _, err := h.xgwSessionSecuritySet(context.Background(), mustJSON(t, req)); err == nil || !strings.Contains(strings.ToLower(err.Error()), "not supported") {
-		t.Fatalf("accept_edits set error = %v, want not-supported error", err)
+	value, err := h.xgwSessionSecuritySet(context.Background(), mustJSON(t, req))
+	if err != nil {
+		t.Fatalf("accept_edits set error = %v", err)
 	}
-	if source.calls != 0 {
-		t.Fatalf("unsupported mode reached source; calls = %d", source.calls)
+	result := value.(XSessionSecuritySetResult)
+	if result.ApprovalMode != xgwprotocol.SessionApprovalModeAcceptEdits || result.Revision != expected+1 {
+		t.Fatalf("result = %+v", result)
 	}
-	if source.state.Revision != expected || source.state.ApprovalMode != session.ApprovalModeManual {
-		t.Fatalf("unsupported mode changed security state: %+v", source.state)
+	if source.calls != 1 || source.state.ApprovalMode != session.ApprovalModeAcceptEdits || source.state.Revision != expected+1 {
+		t.Fatalf("source calls=%d state=%+v", source.calls, source.state)
 	}
 }
 

@@ -363,10 +363,10 @@ func DefaultMemory() MemoryConfig {
 // ValidateDefaultApprovalMode rejects unsupported defaults instead of silently changing policy.
 func (c SessionConfig) ValidateDefaultApprovalMode() error {
 	switch c.DefaultApprovalMode {
-	case "", "manual", "auto":
+	case "", "manual", "accept_edits", "auto":
 		return nil
 	default:
-		return fmt.Errorf("session.default_approval_mode must be manual or auto, got %q", c.DefaultApprovalMode)
+		return fmt.Errorf("session.default_approval_mode must be manual, accept_edits, or auto, got %q", c.DefaultApprovalMode)
 	}
 }
 
@@ -376,7 +376,9 @@ func Default() *Config {
 		LLM:    DefaultLLM(),
 		Memory: DefaultMemory(),
 		Sandbox: sandbox.SandboxConfig{
-			Mode: "normal",
+			Mode:            "normal",
+			ReviewerMinRisk: "medium",
+			ReviewerMaxRisk: "medium",
 		},
 		// MaxConcurrentRuns/MaxPendingRuns 取总方案第四节建议值 4/16;
 		// CapabilityWaitTimeout 取 openQuestions ③ 拍板值 45(秒,硬约束 <

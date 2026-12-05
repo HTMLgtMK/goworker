@@ -122,7 +122,7 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 | `x-goworker/session/security/updated` | **服务端通知** | `{version, sessionId, revision}` | — | client 在 initialize 声明匹配版本的通知能力，且已 attach 订阅该 session 时下行 |
 
 - `x-goworker/session/security/updated` 是 security 状态的**失效提示**，不是状态快照或授权凭证。payload 为 `{"version":1,"sessionId":"session-A","revision":9}`；收到后按 `sessionId` 标记状态过期；可路由该 session 的连接可重新读取安全状态，不要把通知当作当前状态。通知只在服务端后端声明支持、客户端在 initialize 明确协商支持且该连接已通过 `x-goworker/session/attach` 订阅对应 session 时发送；attach 的 observe/control 模式均可订阅。当前可依赖的通知触发操作仅包括成功的 revision-fenced approval-mode 更新和持久化 scoped-rule 撤销。命令 Allow always 和其他 security mutation 的通知目前不保证发布；客户端在自己完成授权或导入后应主动刷新，不得只依赖通知。
-- session-security API 版本独立于通用 `x-goworker` 发现协议版本，当前为 `version: 1`。服务端仅在该连接具备安全状态后端时，在 initialize 的 `agentCapabilities` 中声明 `x-goworker.session-security: {"version":1}`，并把可用请求方法加入 `x-goworker/capabilities.methods`。客户端必须同时检查 initialize capability 和动态方法清单；后端缺少 legacy preview/import 等可选能力时，对应方法不会注册或列出。所有这些请求的 `sessionId` 都是 canonical session ID，服务端以请求中的 ID 路由，无需先 attach；revision 用于并发冲突检测，不是授权凭证。归档 session 只读，变更会被拒绝。写请求携带 `expectedRevision`，成功响应返回新 revision；revision 冲突时客户端应重新读取状态再决定是否重试。当前 ACP `session/security/set` 支持 `manual` 和 `auto`；`accept_edits` 虽是协议枚举值，目前服务端拒绝设置。
+- session-security API 版本独立于通用 `x-goworker` 发现协议版本，当前为 `version: 1`。服务端仅在该连接具备安全状态后端时，在 initialize 的 `agentCapabilities` 中声明 `x-goworker.session-security: {"version":1}`，并把可用请求方法加入 `x-goworker/capabilities.methods`。客户端必须同时检查 initialize capability 和动态方法清单；后端缺少 legacy preview/import 等可选能力时，对应方法不会注册或列出。所有这些请求的 `sessionId` 都是 canonical session ID，服务端以请求中的 ID 路由，无需先 attach；revision 用于并发冲突检测，不是授权凭证。归档 session 只读，变更会被拒绝。写请求携带 `expectedRevision`，成功响应返回新 revision；revision 冲突时客户端应重新读取状态再决定是否重试。当前 ACP `session/security/set` 支持 `manual`、`accept_edits` 和 `auto`；服务端按 revision 持久化模式更新。
 - 旧客户端忽略未知 initialize capability 即可继续使用标准 ACP；不支持或未声明 security API 的客户端不得调用这些扩展方法。服务端缺少安全后端时不会广告 capability 或方法，调用未注册方法得到 method-not-found。通知是另一项独立的客户端 opt-in：旧客户端未在 initialize 声明通知能力时不会收到通知，且 `x-goworker/capabilities.notifications` 不会列出它。客户端不要仅凭本地协议目录推断当前连接支持；必须查动态能力清单。
 
 调用顺序示例（省略 initialize 报文；只有动态方法清单包含目标方法时才调用）：
@@ -134,16 +134,49 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 ← {"jsonrpc":"2.0","id":3,"result":{"latestSeq":12,"replayIntegrity":"complete"}}
 → {"jsonrpc":"2.0","id":4,"method":"x-goworker/session/security/get","params":{"version":1,"sessionId":"session-A"}}
 ← {"jsonrpc":"2.0","id":4,"result":{"version":1,"sessionId":"session-A","approvalMode":"manual","revision":7,"persistenceAvailable":true,"rules":[]}}
-→ {"jsonrpc":"2.0","id":5,"method":"x-goworker/session/security/set","params":{"version":1,"sessionId":"session-A","expectedRevision":7,"approvalMode":"auto"}}
-← {"jsonrpc":"2.0","id":5,"result":{"version":1,"sessionId":"session-A","approvalMode":"auto","revision":8}}
+→ {"jsonrpc":"2.0","id":5,"method":"x-goworker/session/security/set","params":{"version":1,"sessionId":"session-A","expectedRevision":7,"approvalMode":"accept_edits"}}
+← {"jsonrpc":"2.0","id":5,"result":{"version":1,"sessionId":"session-A","approvalMode":"accept_edits","revision":8}}
 ← {"jsonrpc":"2.0","method":"x-goworker/session/security/updated","params":{"version":1,"sessionId":"session-A","revision":8}}
 ```
 
-设置模式成功后，当前已接纳的 Run 继续使用 admission 时捕获的安全状态；新模式从下一轮 Run 生效。遇到 stale revision 时先重新读取状态，不要用旧值盲目重试。legacy preview 只展示候选项；客户端明确选择候选 ID 后，才可用当前 revision 调用 legacy/import，导入结果仅归属请求中的 session，原全局配置不变。
+设置模式成功后，当前已接纳的 Run 继续使用 admission 时捕获的安全状态；新模式从下一轮 Run 生效。遇到 stale revision 时先重新读取状态，不要用旧值盲目重试。旧版本服务端可能同样声明 session-security version 1，但拒绝 `accept_edits`；客户端必须以实际请求结果为准，失败时保留原模式并提示不支持，不能仅凭版本号假定设置成功。legacy preview 只展示候选项；客户端明确选择候选 ID 后，才可用当前 revision 调用 legacy/import，导入结果仅归属请求中的 session，原全局配置不变。
 
-#### Auto reviewer：服务端配置
+#### 审批模式与风险分流
 
-Reviewer 使用服务端配置，不是 ACP 请求参数。**默认无需添加 `reviewer`**：Auto 在每个 Run 开始时复用该 Run 配置快照中的当前聊天 provider 和 model，使用独立审查请求；切换聊天 provider/model 后，后续 Run 的 reviewer 随之切换，已开始的 Run 不变。默认审查限额为 15 秒、输入 4096 字节、输出 1024 字节、并发 2。
+`approvalMode` 是 session 级设置，不能与下面的旧 `sandbox.mode` 混为一谈。三种模式都先执行硬拒绝、宿主范围和 `strict` / `readonly` 限制；显式强制人工的策略优先于 session 授权。适用的 session 授权必须匹配工具、范围、风险和副作用，不能越过这些限制。`strict` / `readonly` 下，缺少宿主可信能力和副作用证明的外部工具一律拒绝，即使工具声明风险为 `low`；普通模式仍按声明分流。
+
+| session `approvalMode` | 没有命中更高优先级策略或有效授权时 |
+|---|---|
+| `manual` | 确定性低风险操作可放行；其余操作请求人工审批。普通 `requires_permission` 声明也请求人工。 |
+| `accept_edits` | 根据最终风险等级和服务端配置的 reviewer 区间，选择确定性放行、reviewer 或人工审批，见下表。普通 `requires_permission` 不再无条件转人工；明确的 `always_hitl` 仍要求人工。 |
+| `auto` | 确定性低风险操作可放行，其余交 reviewer；明确强制人工的操作直接拒绝，不弹人工审批。 |
+
+`accept_edits` 的风险包含策略评估与副作用带来的风险下限，不一定等于工具声明的等级：
+
+| 最终风险 / 操作 | 处理方式 |
+|---|---|
+| 低于 `reviewer_min_risk` 的普通有界操作 | 确定性放行 |
+| `[reviewer_min_risk, reviewer_max_risk]` 闭区间内 | 交给 reviewer |
+| 高于 `reviewer_max_risk`，或 `unclassified` / `reserved` | 请求人工审批 |
+| 复杂或无法限定范围的 shell，风险不高于上界 | 交给 reviewer，即使低于下界也不直接放行 |
+
+以上是前置约束和有效授权之后的分流，不是客户端自行批准工具的依据。宿主可信结构化文件能力的敏感路径写操作始终请求人工，已有 session grant 不能覆盖；文件操作未经宿主声明或无法验证时按 `unclassified` 处理。这不改变 MCP/设备工具按自报等级分流的约定。reviewer 只有明确的 `allow` 才放行；`deny`、`uncertain`、无效响应、超时或不可用都直接拒绝，**不转人工**。实际结果以服务端的审批请求、事件和工具结果为准。
+
+服务端在 `<configDir>/config.yaml` 中配置区间，与 `reviewer` 和 `session` 同级；两项默认均为 `medium`：
+
+```yaml
+session:
+  default_approval_mode: accept_edits
+sandbox:
+  reviewer_min_risk: medium
+  reviewer_max_risk: medium
+```
+
+上下界只接受 `benign`、`low`、`medium`、`elevated`、`high`、`critical`，且下界不能高于上界；字段省略时各自默认为 `medium`，显式空字符串、`null`、非法类型或其他非法值会导致配置加载失败。旧的 `sandbox.auto_max_risk` 已删除，残留该字段会报错，须删除并迁移到新字段。两个阈值只控制 session `accept_edits`，旧 `sandbox.mode: auto` 固定放行 `low` 及以下、更高风险走人工，不调用 reviewer。每个 Run 在开始时捕获审批模式和配置快照，后续变更不影响该 Run。
+
+#### Auto / Accept Edits reviewer：服务端配置
+
+Reviewer 使用服务端配置，不是 ACP 请求参数。**默认无需添加 `reviewer`**：Auto 和 Accept Edits 在每个 Run 开始时复用该 Run 配置快照中的当前聊天 provider 和 model，使用独立审查请求；切换聊天 provider/model 后，后续 Run 的 reviewer 随之切换，已开始的 Run 不变。默认审查限额为 15 秒、输入 4096 字节、输出 1024 字节、并发 2。
 
 要使用不同的模型或已注册服务，在传给 `NewHost(configDir, callbacks)` 的 `<configDir>/config.yaml` 中配置如下，`reviewer` 与 `llm` 同级。连接信息和密钥只在 `llm.providers` 中配置一次：
 
@@ -179,11 +212,11 @@ Reviewer 默认要求模型通过唯一的虚拟工具 `submit_review` 提交决
 
 JSON 模式和禁用工具的设置并非所有 provider 都支持；Anthropic 的 JSON 模式依靠指令而非强制 schema。部分 Anthropic 模型不支持强制工具调用；支持的模型强制调用时可能跳过 thinking，选模型时应考虑审查质量。工具 schema 和 JSON 格式约束都不能保证决策正确。
 
-Auto 审查命令时发送完整命令，审查其他工具时发送工具名、描述和完整参数。它们可能包含秘密，远端可能留存并产生费用；输入超限、服务故障、超时或输出无效均拒绝操作，不回退人工审批。
+Auto 和 Accept Edits 的 reviewer 审查命令时发送完整命令，审查其他工具时发送工具名、描述和完整参数。它们可能包含秘密，远端可能留存并产生费用；输入超限、服务故障、超时或输出无效均拒绝操作，不回退人工审批。
 
 #### Session security：客户端实现要点
 
-- `approvalMode` 与 `sandbox.mode`、`x-goworker/session/modes` 的 provider/model 选择是三件事。新 session 默认使用 `session.default_approval_mode`（未配置为 `manual`）；当前控制面只接受 `manual` / `auto`，不要提供会假报成功的 `accept_edits` 切换。Auto 对需要审查的命令发送完整命令，对外部工具发送工具名、描述和完整调用参数给独立 reviewer；这些数据可能包含秘密并由远程服务留存，也可能产生费用，应在启用前提示用户。超出 reviewer 输入上限时拒绝，不截断后审批。reviewer 缺失、拒绝或失败时直接拒绝，不弹人工审批。该策略不是 OS 沙箱，实际文件、网络和设备边界由工具宿主负责。
+- `approvalMode` 与 `sandbox.mode`、`x-goworker/session/modes` 的 provider/model 选择是三件事。新 session 默认使用 `session.default_approval_mode`（未配置为 `manual`）；控制面接受 `manual`、`accept_edits` 和 `auto`。Auto 和 Accept Edits 对需要审查的命令发送完整命令，对外部工具发送工具名、描述和完整调用参数给独立 reviewer；这些数据可能包含秘密并由远程服务留存，也可能产生费用，应在启用前提示用户。超出 reviewer 输入上限时拒绝，不截断后审批。reviewer 缺失、拒绝或失败时直接拒绝，不弹人工审批。该策略不是 OS 沙箱，实际文件、网络和设备边界由工具宿主负责。
 - `get` / `rules/list` 的 `rules` 是当前 session 的授权数组，每项包含 `id`、`origin`（`manual` 或 `legacy_import`）、`toolId`、`scope`（JSON 对象）、`risk`，以及可选 `sourceRuleId`、`effects`、`createdAt`。客户端应展示完整 scope、风险和副作用，不要把 `id`、工具名或 risk 单独当作授权范围。`sourceRuleId` 是旧规则来源 ID；撤销用的是 session 规则的 `id`。
 - 命令授权的 scope 示例为 `{"kind":"command_tokens","tokens":["git","status"]}`，表示精确命令 token 序列，不是任意字符串前缀；复杂 shell、引号、转义及不支持的空白无法安全表达为持久命令授权。是否显示 Allow always 以服务端本次审批 `options` 为准，不由客户端推测；强制人工、无法持久化或作用域不可信时不可提供。成功持久化的本轮授权可供同一 Run 后续调用使用；外部导入和撤销按下一轮快照生效。
 - `persistenceAvailable` 是服务端返回的持久化能力字段，不是客户端自行推断的状态。为 `false` 时审批模式及 revision 只保存在该内存 session 中，重启后不会恢复；切换模式仍可用，但持久化规则的添加、导入和撤销不可用。
@@ -210,11 +243,11 @@ Auto 审查命令时发送完整命令，审查其他工具时发送工具名、
 - 客户端先检查 initialize 的 `agentCapabilities.x-goworker.version`，再读
   `x-goworker/capabilities.methods`；只有方法清单包含 `x-goworker/commands/list` 时才调用。
   方法未列出时，不要探测调用。
-- **`/auto` 和 `/manual`** 切换当前 session 的审批模式，沿用 security revision，成功后对下一轮 Run 生效。ACP 不需要先 attach。ACP 草稿没有 session，不能通过 `session/prompt` 执行命令；客户端使用下述 `session/new` 扩展提交草稿选择。CLI 草稿执行命令只设置草稿字段，不创建 session；首条真实 prompt 创建 session 时应用该选择，失败则保留草稿并且不提交 prompt。`/new` 重置草稿选择。`/security take-control` 和 `/security release` 仅为兼容保留，均不改变任何权限或订阅。
+- **`/auto` 和 `/manual`** 切换当前 session 的审批模式，沿用 security revision，成功后对下一轮 Run 生效。ACP 不需要先 attach。`/security mode <manual|accept_edits|auto>` 可在 CLI 草稿中选择创建模式；对现有 CLI session 使用 `/security mode <manual|accept_edits|auto> <revision>` 做 revision-fenced 更新。CLI 草稿执行命令只设置草稿字段，不创建 session；首条真实 prompt 创建 session 时应用该选择，失败则保留草稿并且不提交 prompt。`/new` 重置草稿选择。`/security take-control` 和 `/security release` 仅为兼容保留，均不改变任何权限或订阅。
 
 ### 客户端草稿的审批模式
 
-客户端的草稿保存在客户端，不需要先创建服务端 session。显式选择 `manual` 或 `auto` 时，检查 initialize 响应的 `agentCapabilities["x-goworker.session-create"].version == 1`，然后在标准 `session/new` 的 `_meta` 中传入：
+客户端的草稿保存在客户端，不需要先创建服务端 session。显式选择 `manual`、`accept_edits` 或 `auto` 时，检查 initialize 响应的 `agentCapabilities["x-goworker.session-create"].version == 1`，然后在标准 `session/new` 的 `_meta` 中传入：
 
 ```json
 ← {"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"x-goworker.session-create":{"version":1}}}}
@@ -222,7 +255,7 @@ Auto 审查命令时发送完整命令，审查其他工具时发送工具名、
 ← {"jsonrpc":"2.0","id":2,"result":{"sessionId":"实际服务端返回的ID"}}
 ```
 
-服务端在发布 runtime、接纳首轮 Run 之前初始化该模式；有持久化时随 session 保存，重载不重新套用默认值。此扩展只控制本次创建，不改变全局默认值。客户端未指定时省略整个 `x-goworker.session-create` 项，服务端在创建时读取当前全局默认；之前 `defaults/get` 的结果可能已经过期。扩展项一旦提供，`version` 和 `approvalMode` 必须齐全且有效；null、空值、未知版本和 `accept_edits` 均报错，不会创建 session。其他 `_meta` 扩展不受影响。
+服务端在发布 runtime、接纳首轮 Run 之前初始化该模式；有持久化时随 session 保存，重载不重新套用默认值。此扩展只控制本次创建，不改变全局默认值。客户端未指定时省略整个 `x-goworker.session-create` 项，服务端在创建时读取当前全局默认；之前 `defaults/get` 的结果可能已经过期。扩展项一旦提供，`version` 和 `approvalMode` 必须齐全且有效；null、空值和未知版本均报错，不会创建 session。其他 `_meta` 扩展不受影响。
 
 `x-goworker.session-create` 是 initialize 的 agent capability，不需要客户端在 `clientCapabilities` 中声明；它不是独立 JSON-RPC 方法，也不会出现在 `x-goworker/capabilities.methods` 中。
 
@@ -237,9 +270,9 @@ Auto 审查命令时发送完整命令，审查其他工具时发送工具名、
 ← {"jsonrpc":"2.0","id":11,"result":{"approvalMode":"manual"}}
 ```
 
-- **`x-goworker/session/defaults/set`** 原子保存全局配置 `session.default_approval_mode`，只接受 `manual` 或 `auto`；缺失、空值、`accept_edits` 和其他值均拒绝。保存失败不会发布新默认值。无需 session 或 control lease，但需要与 provider 写入相同的 connection-level 全局配置写授权。私有 Unix socket 默认信任本地连接；Mobile Host 对自己创建的进程内管道显式授权；其他注入连接默认拒绝。未授权或没有可写配置后端时方法不会注册或出现在动态清单中。并发写入按服务端提交顺序 last-writer-wins，不使用 revision。成功响应是本次写入的值，之后可能被其他写入覆盖；需要最新值时重新 `get`。当前没有全局默认值变更通知。
+- **`x-goworker/session/defaults/set`** 原子保存全局配置 `session.default_approval_mode`，只接受 `manual`、`accept_edits` 或 `auto`；缺失、空值和其他值均拒绝。保存失败不会发布新默认值。无需 session 或 control lease，但需要与 provider 写入相同的 connection-level 全局配置写授权。私有 Unix socket 默认信任本地连接；Mobile Host 对自己创建的进程内管道显式授权；其他注入连接默认拒绝。未授权或没有可写配置后端时方法不会注册或出现在动态清单中。并发写入按服务端提交顺序 last-writer-wins，不使用 revision。成功响应是本次写入的值，之后可能被其他写入覆盖；需要最新值时重新 `get`。当前没有全局默认值变更通知。
 
-- 新 session 默认使用配置 `session.default_approval_mode`（`manual` 或 `auto`；省略为 `manual`）。CLI 或客户端草稿显式指定的模式优先。默认值在创建时确定，之后修改配置不影响已有 session；加载旧 session 也不会重新套用当前默认值。无持久化时模式仅保存在该内存 session 中。
+- 新 session 默认使用配置 `session.default_approval_mode`（`manual`、`accept_edits` 或 `auto`；省略为 `manual`）。CLI 或客户端草稿显式指定的模式优先。默认值在创建时确定，之后修改配置不影响已有 session；加载旧 session 也不会重新套用当前默认值。无持久化时模式仅保存在该内存 session 中。
 
 - **`state` 取值**：`queued` / `running` / `waiting_input`（HITL 等审批）/
   `waiting_capability`（设备工具等重绑）/ `completed` / `failed` /
@@ -336,9 +369,9 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
   `seq > N` 的事件——合并批次内 `seq > N` 的部分逐条重发、`seq <= N` 的部分
   不再重发，不重复、不丢失（游标停在批次中间也能精确续传）。
 
-### Auto 工具决策事件
+### Auto / Accept Edits 工具决策事件
 
-启用 Run 事件流时，Auto 模式下工具的前置授权结果通过 `x-goworker/session/events` 投递，规则直接放行或拒绝、reviewer 审查结果都会产生 `security.auto_decision`：
+启用 Run 事件流时，Auto 和 Accept Edits 模式下的非人工工具前置授权结果通过 `x-goworker/session/events` 投递：确定性策略决策和 reviewer 审查结果会产生 `security.auto_decision`。Accept Edits 路由到人工审批的请求不产生该事件，仍使用 `permission.requested` / `permission.resolved` 表示请求和人工响应：
 
 ```json
 {"jsonrpc":"2.0","method":"x-goworker/session/events","params":{"session_id":"session-A","run_id":"run-001","seq":42,"type":"security.auto_decision","time":"2026-12-02T12:00:00Z","payload":{"tool_call_id":"call-123","tool_name":"sys_camera","decision":"deny","source":"reviewer","reason_code":"reviewer_error"}}}
@@ -348,7 +381,7 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
 - `source` 为 `policy`（规则、边界和输入校验）或 `reviewer`（进入 reviewer 审查路径）。`reviewer` 也包括 reviewer 不可用的情况，不代表模型一定收到请求。
 - `reason_code` 是机器可读原因码。reviewer 路径包括 `reviewer_allow`、`reviewer_deny`、`reviewer_uncertain`、`reviewer_invalid_verdict`、`reviewer_unavailable`、`reviewer_error` 和 `reviewer_resolution_failed`；规则原因码可能扩展，客户端遇到未知值应回退到通用展示。
 - `tool_call_id` 和 `tool_name` 在无法识别工具时可能缺省。按 `tool_call_id` 关联工具调用，并容忍决策事件与 `tool_call` 的到达顺序不同。事件只携带工具标识和原因码，不携带工具参数、命令或模型原始回复；工具名称和 ID 本身仍是元数据。
-- Manual 和 Accept edits 不发送此事件。它是 Run 关键事件，支持 `attach` 游标回放；事件持久化或发布失败不改变授权结果，也不保证该事件能被观察到。应结合 `replayIntegrity` 判断历史是否完整，不能把事件流当成独立的安全审计保证。
+- Manual 不发送此事件。Accept Edits 仅对确定性策略决策和 reviewer 结果发送此事件；进入人工审批时改由 `permission.requested` / `permission.resolved` 表示。它是 Run 关键事件，支持 `attach` 游标回放；事件持久化或发布失败不改变授权结果，也不保证该事件能被观察到。应结合 `replayIntegrity` 判断历史是否完整，不能把事件流当成独立的安全审计保证。
 
 ### 交互示例（对齐总方案 §7，键名为 daemon 实际 wire 形状）
 
@@ -624,6 +657,22 @@ Clients use the canonical `sessionId` for ACP prompts and x-goworker calls. For 
 - **工具名强制 `sys_` 前缀**（worker 添加）：与 bash/mcp 命名空间隔离。单次探测最多接收前 256 条工具声明；无效或重名条目会被跳过。
 - **能力门控（app-service 路径）**：客户端在 initialize 的 `clientCapabilities` 中声明 `x-device` 才会探测；value 当前不解析。设备工具清单只在连接 initialize 后探测，按 runtime session 绑定；`session/new`、`session/load`、`x-goworker/session/attach` 和 `x-goworker/run/start` 在会话确定后使用该清单。探测失败时会话仍可用，只是没有已绑定能力；连接关闭时清理该连接绑定。
 - **metadata 声明**：客户端发送 `risk_level: benign..reserved`；relay 对非 legacy `never` 的工具启用 legacy 权限门控。`allow_always_key: sys_<name>` 仅是声明值，不是授权，不代表客户端可以获得永久授权。
+
+  `x-device/tools` 响应示例（`schema` 是 JSON Schema **字符串**，不是 JSON 对象）：
+
+  ```json
+  {"tools":[{"name":"read_file","description":"Read a workspace file","schema":"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}","risk_level":"low"}]}
+  ```
+
+  等级从低到高为 `benign`、`low`、`medium`、`elevated`、`high`、`critical`、`unclassified`、`reserved`；后两者表示未知或保留，不是可配置的 reviewer 上下界。Accept Edits 使用设备工具声明的等级参与风险评估；缺失或无效等级按 `unclassified` 处理，除更高优先级的边界及有效 session 授权外走人工审批。服务端不验证扩展声明的真实性：声明低风险可能导致自动放行，工具实现方必须如实声明并自行执行文件、网络和设备权限边界。
+
+  MCP 工具在 `tools/list` 的单个工具 `_meta` 中声明同一等级，字段名是项目扩展 `x-goworker/risk_level`，不是 schema 或工具描述：
+
+  ```json
+  {"name":"example_tool","description":"Example","inputSchema":{"type":"object"},"_meta":{"x-goworker/risk_level":"medium"}}
+  ```
+
+  该声明仅供 Accept Edits 分流；缺失、非字符串或无效值按 `unclassified` 处理，不根据名称、描述或 schema 猜测等级。其他 session 模式仍按各自现有策略处理。
 - **兼容旧描述符值**：`never → low`、`mode → unclassified`、`always → critical`，其中 `always` 仍需审批，但不再映射为 `always_hitl`；旧值只在 relay 边界转换。
 
 - **legacy 工具策略参考**：下表的 `mode` 指旧 `sandbox.mode`，不是 session 的 `approvalMode`。它描述 legacy policy 的一般路径，不能单独用于推断已启用 session policy 时的最终结果：
@@ -631,13 +680,12 @@ Clients use the canonical `sessionId` for ACP prompts and x-goworker calls. For 
   | mode | benign/low | medium-reserved |
   |---|---|---|
   | normal | 放行 | HITL |
-  | auto | `<= auto_max_risk` 放行，否则 HITL | HITL |
+  | auto | benign/low 放行，其余进入 HITL | HITL |
   | strict / readonly | 放行 | 拒绝 |
   | off | 放行（`always_hitl` 仍询问） | 放行（`always_hitl` 仍询问） |
 
-  启用 session policy 后，MCP、设备和其他未经宿主风险认证的工具统一按未知风险处理，
-  不因自报低风险或 `never` 直接放行：Manual 下请求人工审批，Auto 下交给 reviewer。
-  `sandbox.mode: strict/readonly` 仍会拒绝未知风险；明确的 `always_hitl` 策略在 Auto
+  `accept_edits` 使用 `sandbox.reviewer_min_risk` / `reviewer_max_risk`（含两端，默认 medium）路由 reviewer；普通有界命令低于下限确定性放行，区间内进入 reviewer；复杂 shell 命令在不高于上限时仍进入 reviewer，即使低于下限；高于上限进入 HITL。设备声明及 MCP tools/list `_meta.x-goworker/risk_level` 在 accept_edits 下作为风险等级输入；缺失或无效按 unknown 进入人工审批，不授予能力。
+  `sandbox.mode: strict/readonly` 拒绝未知风险，以及缺少宿主可信能力和副作用证明的外部工具；明确的 `always_hitl` 策略在 Auto
   下拒绝而不请求人工。UI 必须以实际审批请求及其 options 为准，不能拿上表自行批准。
 
 - **等待重绑与不确定结果边界**：Invoke 前查不到会话对应的能力绑定时，设备工具可等待重绑（默认 45s）；新绑定必须属于同一个 runtime session 且工具 schema/policy 兼容。等待期间 run 状态为 `waiting_capability`。一旦 Invoke 已调用，任何传输错误都不重发，哪怕刚好有新连接绑定；设备可能已完成副作用但响应丢失。

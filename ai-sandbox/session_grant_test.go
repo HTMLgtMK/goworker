@@ -12,7 +12,7 @@ func TestSessionCommandGrantRequiresExactSimpleCommandAndBounds(t *testing.T) {
 		want           EngineDecision
 	}{
 		{name: "exact command lacks resource scope", mode: ApprovalModeManual, command: "touch notes.txt", maxRisk: RiskMedium, allowedEffects: Effects(EffectFileWrite), want: EngineAsk},
-		{name: "accept edits exact command lacks resource scope", mode: ApprovalModeAcceptEdits, command: "touch notes.txt", maxRisk: RiskMedium, allowedEffects: Effects(EffectFileWrite), want: EngineAsk},
+		{name: "accept edits exact command lacks resource scope", mode: ApprovalModeAcceptEdits, command: "touch notes.txt", maxRisk: RiskMedium, allowedEffects: Effects(EffectFileWrite), want: EngineReview},
 		{name: "additional argument", command: "touch notes.txt other.txt", maxRisk: RiskMedium, allowedEffects: Effects(EffectFileWrite), want: EngineAsk},
 		{name: "combined command", command: "touch notes.txt && rm other.txt", maxRisk: RiskMedium, allowedEffects: Effects(EffectFileWrite), want: EngineAsk},
 		{name: "redirect", command: "touch notes.txt > output", maxRisk: RiskMedium, allowedEffects: Effects(EffectFileWrite), want: EngineAsk},
@@ -129,8 +129,8 @@ func TestSessionToolGrantWithoutVerifiableResourceScopeDoesNotAllow(t *testing.T
 	if err != nil {
 		t.Fatalf("Engine.Decide: %v", err)
 	}
-	if outcome.Decision != EngineAsk {
-		t.Fatalf("Engine.Decide = %s, want ask without a verifiable session resource scope", outcome.Decision)
+	if outcome.Decision != EngineAsk || outcome.Assessment.Level != RiskUnclassified {
+		t.Fatalf("Engine.Decide = %+v, want human approval for an unverified operation", outcome)
 	}
 }
 

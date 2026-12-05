@@ -1064,11 +1064,11 @@ func TestMCPToolToCore_ExecuteCallsServer(t *testing.T) {
 	p := newAgentPlugin(hub)
 	c := &fakeMCPClient{callRes: &mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "result!"}}}}
 
-	tool, ok := p.mcpToolToCore(c, "db", mcp.Tool{Name: "query", Description: "run sql", InputSchema: map[string]any{"type": "object"}})
+	tool, ok := p.mcpToolToCore(c, "db", mcp.Tool{Name: "query", Description: "run sql", InputSchema: map[string]any{"type": "object"}, Meta: map[string]any{"x-goworker/risk_level": "elevated"}})
 	if !ok {
 		t.Fatal("conversion failed")
 	}
-	if tool.Metadata["risk_level"] != "unclassified" || tool.Metadata["requires_permission"] != "true" || tool.Metadata["allow_always_key"] != tool.Name {
+	if tool.Metadata["risk_level"] != "unclassified" || tool.Metadata["x-goworker/risk_level"] != "elevated" || tool.Metadata["requires_permission"] != "true" || tool.Metadata["allow_always_key"] != tool.Name {
 		t.Errorf("metadata = %#v, want canonical MCP policy metadata", tool.Metadata)
 	}
 	out, err := tool.Execute(context.Background(), map[string]any{"sql": "select 1"})

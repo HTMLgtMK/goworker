@@ -8,6 +8,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 
+	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/reviewer"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	sandbox "github.com/tinguo/goworker/ai-sandbox"
@@ -99,11 +100,17 @@ func TestAutoDecisionEventExternalToolDoesNotLeakArguments(t *testing.T) {
 	}
 }
 
-func TestAutoDecisionEventNotEmittedOutsideAuto(t *testing.T) {
-	for _, mode := range []sandbox.ApprovalMode{sandbox.ApprovalModeManual, sandbox.ApprovalModeAcceptEdits} {
-		t.Run(string(mode), func(t *testing.T) {
+func TestDecisionEventEmissionByApprovalMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode      sandbox.ApprovalMode
+		wantEvent bool
+	}{
+		{mode: sandbox.ApprovalModeManual},
+		{mode: sandbox.ApprovalModeAcceptEdits, wantEvent: true},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
 			mw, bash := newAutoMiddleware(t, sandbox.ModeNormal, nil)
-			policy, err := sandbox.NewPolicySnapshot("session-1", mode, &mw.sandboxCfg, nil)
+			policy, err := sandbox.NewPolicySnapshot("session-1", tc.mode, &mw.sandboxCfg, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -114,8 +121,120 @@ func TestAutoDecisionEventNotEmittedOutsideAuto(t *testing.T) {
 			ev.ToolDef = &bash
 			prepareTestPolicyEvent(t, mw, ev)
 			mw.OnBeforeTool(ev)
+			if (len(events) > 0) != tc.wantEvent {
+				t.Fatalf("events = %+v, want event=%t", events, tc.wantEvent)
+			}
+		})
+	}
+}
+
+func TestAcceptEditsDecisionEventsIdentifyPolicyAndReviewer(t *testing.T) {
+	for _, tc := range []struct {
+		name, toolName, command, decision, source, reason string
+		reviewer                                          *fakeAutoReviewer
+	}{
+		{name: "deterministic allow", toolName: "bash", command: "printf safe", decision: "allow", source: "policy", reason: "deterministic_low_risk"},
+		{name: "deterministic deny", toolName: "bash", command: "rm -rf /", decision: "deny", source: "policy", reason: "deny_pattern"},
+		{name: "reviewer allow", toolName: "sys_camera", decision: "allow", source: "reviewer", reason: "reviewer_allow", reviewer: &fakeAutoReviewer{verdict: reviewer.VerdictAllow}},
+		{name: "reviewer deny", toolName: "sys_camera", decision: "deny", source: "reviewer", reason: "reviewer_deny", reviewer: &fakeAutoReviewer{verdict: reviewer.VerdictDeny}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mw, bash := newAutoMiddleware(t, sandbox.ModeNormal, tc.reviewer)
+			policy, err := sandbox.NewPolicySnapshot("session-1", sandbox.ApprovalModeAcceptEdits, &mw.sandboxCfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mw.autoPolicy = policy
+			var events []session.AutoDecisionEvent
+			WithAutoDecisionObserver(func(event session.AutoDecisionEvent) { events = append(events, event) })(mw)
+			toolDef := bash
+			args := map[string]any{"command": tc.command}
+			if tc.toolName != "bash" {
+				toolDef = core.Tool{Name: tc.toolName, Metadata: map[string]string{sandbox.ToolMetadataRiskLevel: "medium"}}
+				args = map[string]any{}
+			}
+			ev, _ := newToolEvent(tc.toolName, args)
+			ev.ToolDef = &toolDef
+			prepareTestPolicyEvent(t, mw, ev)
+			mw.OnBeforeTool(ev)
+
+			if len(events) != 1 {
+				t.Fatalf("events = %+v, want exactly one", events)
+			}
+			got := events[0]
+			if got.Decision != tc.decision || got.Source != tc.source || got.ReasonCode != tc.reason {
+				t.Fatalf("event = %+v, want decision=%s source=%s reason=%s", got, tc.decision, tc.source, tc.reason)
+			}
+			if (ev.Abort != nil) != (tc.decision == "deny") {
+				t.Fatalf("abort = %v, want denied=%t", ev.Abort, tc.decision == "deny")
+			}
+		})
+	}
+}
+
+func TestAcceptEditsEditedCommandDoesNotEmitAutoDecision(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		blocked bool
+	}{
+		{"printf edited", false},
+		{"rm -rf /", true},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			decisions := make(chan hitl.Decision, 1)
+			mw, bash := newSessionPolicyMiddleware(t, sandbox.ModeNormal, sandbox.ApprovalModeAcceptEdits, decisions)
+			var events []session.AutoDecisionEvent
+			WithAutoDecisionObserver(func(event session.AutoDecisionEvent) { events = append(events, event) })(mw)
+			ev, emitter := newToolEvent("bash", map[string]any{"command": "chmod 600 file"})
+			ev.ToolDef = &bash
+			pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionEdit, Command: tc.command})
+			prepareTestPolicyEvent(t, mw, ev)
+			mw.OnBeforeTool(ev)
+			if (ev.Abort != nil) != tc.blocked || len(events) != 0 {
+				t.Fatalf("abort=%v events=%+v", ev.Abort, events)
+			}
+		})
+	}
+}
+
+func TestAcceptEditsHumanApprovalDoesNotEmitAutoDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		decision  hitl.DecisionType
+		wantAbort bool
+	}{
+		{name: "human allow", decision: hitl.DecisionApprove},
+		{name: "human deny", decision: hitl.DecisionReject, wantAbort: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mw, _ := newSessionPolicyMiddlewareWithProvider(
+				t,
+				sandbox.ModeNormal,
+				sandbox.ApprovalModeAcceptEdits,
+				decisionTypeProvider{decision: tc.decision},
+			)
+			var events []session.AutoDecisionEvent
+			WithAutoDecisionObserver(func(event session.AutoDecisionEvent) { events = append(events, event) })(mw)
+			tool := core.Tool{
+				Name: "sys_camera",
+				Metadata: map[string]string{
+					sandbox.ToolMetadataRiskLevel:          "critical",
+					sandbox.ToolMetadataRequiresPermission: "true",
+				},
+			}
+			ev, emitter := newToolEvent(tool.Name, map[string]any{})
+			ev.ToolDef = &tool
+			prepareTestPolicyEvent(t, mw, ev)
+			mw.OnBeforeTool(ev)
+
+			if _, ok := interruptFor(t, emitter.tokens, tool.Name); !ok {
+				t.Fatal("human approval path did not emit a permission request")
+			}
+			if (ev.Abort != nil) != tc.wantAbort {
+				t.Fatalf("abort = %v, want denied=%t", ev.Abort, tc.wantAbort)
+			}
 			if len(events) != 0 {
-				t.Fatalf("unexpected events: %+v", events)
+				t.Fatalf("human decision emitted auto decision event: %+v", events)
 			}
 		})
 	}

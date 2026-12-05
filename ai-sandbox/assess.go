@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -31,6 +32,8 @@ var writeCommandLevels = map[string]struct {
 	"shutdown": {RiskHigh, Effects(EffectProcessSpawn)},
 	"reboot":   {RiskHigh, Effects(EffectProcessSpawn)},
 }
+
+var fdDuplication = regexp.MustCompile(`(^|[ \t])[0-9]+>&[0-9]+([ \t]|$)`)
 
 // readNetworkCmds 只读但跨网络的命令 → 审计标 Network 副作用。
 var readNetworkCmds = map[string]bool{"curl": true, "wget": true}
@@ -63,6 +66,34 @@ func Assess(cmd string, cfg *Config) RiskAssessment {
 		}
 	}
 
+	segments := splitShellSegments(cmd)
+	if len(segments) <= 1 {
+		return assessSingleCommand(cmd, cfg)
+	}
+
+	// A whole-command fallback cannot prove the risk of its individual segments.
+	combined := assessSingleCommand(cmd, cfg)
+	if combined.Level == RiskUnclassified {
+		combined = RiskAssessment{Level: RiskBenign, Confidence: 1}
+	}
+	for _, segment := range segments {
+		part := assessSingleCommand(segment, cfg)
+		_, _, injection := assessInjection(segment)
+		if injection || !isCommandScopeBounded(fdDuplication.ReplaceAllString(segment, "${1}${2}")) {
+			part = markAssessmentUnclassified(part, "shell_segment_unverified", "shell segment cannot be safely bounded")
+		}
+		combined.Level = maxLevel(combined.Level, part.Level)
+		combined.Effects |= part.Effects
+		combined.Reasons = append(combined.Reasons, part.Reasons...)
+		if part.Level >= RiskUnclassified {
+			combined.Source = SourceUnclassified
+			combined.Confidence = 0
+		}
+	}
+	return combined
+}
+
+func assessSingleCommand(cmd string, cfg *Config) RiskAssessment {
 	// 1.5 命令注入向量（子shell/解释器 -c/eval/heredoc）。denylist 之后、classify 之前——
 	//    否则 `echo hi` 会因分类 safe 提前返回，绕过对后段注入的检查。只升不降。
 	if lv, eff, ok := assessInjection(cmd); ok {
@@ -72,6 +103,20 @@ func Assess(cmd string, cfg *Config) RiskAssessment {
 			Reasons:    []Reason{{Code: "injection", Detail: "检测到命令注入向量"}},
 			Source:     SourceHeuristic,
 			Confidence: 1,
+		}
+	}
+
+	// strings.Fields does not remove shell quotes or escapes. Reject disguised
+	// flags and subcommands rather than treating them as verified read-only.
+	name, args := splitMain(cmd)
+	base := filepath.Base(name)
+	if flagCheckCmds[base] || base == "env" {
+		unquote := strings.NewReplacer("'", "", `"`, "", `\`, "")
+		for _, arg := range args {
+			plain := unquote.Replace(arg)
+			if plain != arg && (strings.HasPrefix(plain, "-") || base == "env" || base == "git" || base == "go") {
+				return markAssessmentUnclassified(RiskAssessment{}, "shell_arguments_unverified", "quoted or escaped flags cannot be safely classified")
+			}
 		}
 	}
 

@@ -17,6 +17,8 @@ func TestSessionNewApprovalModeWire(t *testing.T) {
 		{"manual", "auto", "auto"},
 		{"auto", "manual", "manual"},
 		{"auto", "", "auto"},
+		{"manual", "accept_edits", "accept_edits"},
+		{"accept_edits", "", "accept_edits"},
 	} {
 		t.Run(tc.defaultMode+"_"+tc.override, func(t *testing.T) {
 			cfg := runtimeconfig.Default()
@@ -71,7 +73,7 @@ func TestSessionNewApprovalModeWire(t *testing.T) {
 				t.Fatalf("initial mode is wrong for %s", result.SessionID)
 			}
 			before := len(plugin.ListSessions())
-			for _, invalid := range []any{nil, "auto", map[string]any{}, map[string]any{"version": 1, "approvalMode": ""}, map[string]any{"version": 1, "approvalMode": 1}, map[string]any{"version": 1, "approvalMode": "accept_edits"}, map[string]any{"version": 2, "approvalMode": "manual"}, map[string]any{"version": 1, "approvalMode": nil}} {
+			for _, invalid := range []any{nil, "auto", map[string]any{}, map[string]any{"version": 1, "approvalMode": ""}, map[string]any{"version": 1, "approvalMode": 1}, map[string]any{"version": 1, "approvalMode": "unknown"}, map[string]any{"version": 2, "approvalMode": "manual"}, map[string]any{"version": 1, "approvalMode": nil}} {
 				params["_meta"] = map[string]any{"x-goworker.session-create": invalid}
 				if err := client.Call(context.Background(), "session/new", params, &result); err == nil {
 					t.Fatalf("accepted invalid extension: %#v", invalid)

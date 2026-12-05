@@ -43,7 +43,7 @@ The persisted `MaxRisk` prevents a later risk downgrade/upgrade from silently br
 
 ## Mode Boundaries
 
-- normal + matching rule → execute
-- auto → `auto_max_risk` decides; tool rule does not bypass auto policy
-- strict/readonly → reject for medium-reserved even when matching rule exists
+- legacy `sandbox.mode: auto` → fixed benign/low threshold; tool rule does not bypass policy
+- session `accept_edits` → matching validated session grant may allow before reviewer routing
+- strict/readonly → reject for operations prohibited by the existing mode even when matching rule exists
 - hard deny → reject regardless of matching rule

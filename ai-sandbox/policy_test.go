@@ -4,10 +4,30 @@ import (
 	"testing"
 )
 
-func TestNewFromConfig_InvalidAutoMaxRiskDefaultsToConservativeThreshold(t *testing.T) {
-	cfg := NewFromConfig(&SandboxConfig{Mode: "auto", AutoMaxRisk: "unknown-level"})
-	if cfg.AutoMaxRisk != RiskLow {
-		t.Fatalf("AutoMaxRisk = %s, want %s", cfg.AutoMaxRisk, RiskLow)
+func TestNewFromConfig_ReviewerRiskDefaultsToMedium(t *testing.T) {
+	cfg := NewFromConfig(&SandboxConfig{Mode: "auto"})
+	if cfg.ReviewerRisk == nil || cfg.ReviewerRisk.Min != RiskMedium || cfg.ReviewerRisk.Max != RiskMedium {
+		t.Fatalf("reviewer range = %+v, want medium..medium", cfg.ReviewerRisk)
+	}
+}
+
+func TestNewFromConfigRejectsInvalidReviewerRangesAtSnapshotBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config SandboxConfig
+	}{
+		{name: "invalid minimum", config: SandboxConfig{Mode: "normal", ReviewerMinRisk: "not-a-risk"}},
+		{name: "reserved minimum", config: SandboxConfig{Mode: "normal", ReviewerMinRisk: "reserved"}},
+		{name: "invalid maximum", config: SandboxConfig{Mode: "normal", ReviewerMaxRisk: "invalid"}},
+		{name: "reserved maximum", config: SandboxConfig{Mode: "normal", ReviewerMaxRisk: "reserved"}},
+		{name: "inverted range", config: SandboxConfig{Mode: "normal", ReviewerMinRisk: "high", ReviewerMaxRisk: "medium"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compiled := NewFromConfig(&tc.config)
+			if _, err := NewPolicySnapshot("session", ApprovalModeAcceptEdits, compiled, nil); err == nil {
+				t.Fatalf("NewPolicySnapshot accepted invalid config: %+v", tc.config)
+			}
+		})
 	}
 }
 
@@ -77,15 +97,15 @@ func TestPolicy_HardDenyIsIndependentOfRiskLevel(t *testing.T) {
 	}
 }
 
-func TestPolicy_AutoMaxRisk(t *testing.T) {
-	cfg := NewFromConfig(&SandboxConfig{Mode: "auto", AutoMaxRisk: "high"})
+func TestPolicy_AutoModeAlwaysUsesLowThreshold(t *testing.T) {
+	cfg := NewFromConfig(&SandboxConfig{Mode: "auto", ReviewerMaxRisk: "critical"})
 	policy := NewPolicy(cfg)
 
-	if got := policy.Decide(CommandRequest{}, cfg, RiskAssessment{Level: RiskHigh}).Decision; got != DecisionAllow {
-		t.Errorf("high with auto_max_risk=high = %v, want allow", got)
+	if got := policy.Decide(CommandRequest{}, cfg, RiskAssessment{Level: RiskLow}).Decision; got != DecisionAllow {
+		t.Errorf("low in auto mode = %v, want allow", got)
 	}
-	if got := policy.Decide(CommandRequest{}, cfg, RiskAssessment{Level: RiskCritical}).Decision; got != DecisionHitl {
-		t.Errorf("critical with auto_max_risk=high = %v, want hitl", got)
+	if got := policy.Decide(CommandRequest{}, cfg, RiskAssessment{Level: RiskMedium}).Decision; got != DecisionHitl {
+		t.Errorf("medium in auto mode = %v, want hitl", got)
 	}
 }
 
