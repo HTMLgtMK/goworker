@@ -10,6 +10,7 @@ import (
 )
 
 type shellCommand struct {
+	stmt         *syntax.Stmt
 	raw          string
 	invocation   string
 	commandWords string
@@ -21,6 +22,7 @@ type shellCommand struct {
 }
 
 type shellProgram struct {
+	file        *syntax.File
 	commands    []shellCommand
 	redirs      []*syntax.Redirect
 	complex     bool
@@ -110,7 +112,7 @@ func parseShell(source string) (shellProgram, error) {
 	if err != nil {
 		return shellProgram{}, err
 	}
-	program := shellProgram{complex: len(file.Stmts) != 1}
+	program := shellProgram{file: file, complex: len(file.Stmts) != 1}
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch n := node.(type) {
 		case *syntax.Stmt:
@@ -146,7 +148,7 @@ func parseShell(source string) (shellProgram, error) {
 					words = append(words, shellSource(source, word))
 				}
 				invocation = append(invocation, words...)
-				command := shellCommand{raw: strings.TrimSpace(raw), invocation: strings.Join(invocation, " "), commandWords: strings.Join(words, " "), redirs: n.Redirs, assignments: len(call.Assigns) > 0}
+				command := shellCommand{stmt: n, raw: strings.TrimSpace(raw), invocation: strings.Join(invocation, " "), commandWords: strings.Join(words, " "), redirs: n.Redirs, assignments: len(call.Assigns) > 0}
 				if command.assignments {
 					program.complex = true
 					command.dynamic = true

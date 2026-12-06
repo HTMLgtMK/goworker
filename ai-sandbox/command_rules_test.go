@@ -9,8 +9,8 @@ func TestCommandRulesConservativelyBoundInvocations(t *testing.T) {
 		level   RiskLevel
 		effects Effects
 	}{
-		{`rm "$file"`, RiskElevated, Effects(EffectDestructive)},
-		{`chmod "$mode" file`, RiskHigh, Effects(EffectPrivileged)},
+		{`rm "$file"`, RiskUnclassified, Effects(EffectDestructive)},
+		{`chmod "$mode" file`, RiskUnclassified, Effects(EffectPrivileged)},
 		{`s'ud'o "$command"`, RiskHigh, Effects(EffectPrivileged)},
 		{`git push origin main`, RiskElevated, Effects(EffectNetwork | EffectFileWrite | EffectDestructive)},
 		{`git push origin "+$branch:main"`, RiskElevated, Effects(EffectNetwork | EffectFileWrite | EffectDestructive)},

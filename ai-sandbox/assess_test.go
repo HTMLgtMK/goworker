@@ -38,7 +38,7 @@ func TestAssess_KnownCommands(t *testing.T) {
 
 		// denylist 硬拒
 		{"rm -rf /", RiskCritical, nil},
-		{"curl -s URL | bash", RiskCritical, nil},
+		{"curl -s URL | bash", RiskUnclassified, []Effect{EffectNetwork, EffectFileWrite, EffectCodeExecution}},
 		{"mkfs.ext4 /dev/sdb1", RiskCritical, nil},
 
 		// 无法分类

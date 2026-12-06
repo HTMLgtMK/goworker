@@ -61,7 +61,9 @@ sandbox:
 **语义**:
 - `allow_rules` 只覆盖 normal 模式的 hitl→allow；strict/readonly 硬拒优先。
 - `audit_log: true` 时写入 `config.DefaultDir()/audit/audit.jsonl`。
-- `denied_patterns` 对整条输入、每个 Bash 简单语句原文，以及去掉重定向的调用词项分别匹配；有赋值前缀时还匹配不含赋值的调用词项。词项保留原始引号与转义，词项之间以单个空格连接；匹配并不对参数去引号。默认硬拒规则仍是文本正则，不保证按 argv 语义匹配。
+- 未配置 `denied_patterns` 时，内置硬拒只验证当前 Bash AST 中可静态确定的命令、参数和重定向（包括 AST 中真实的命令替换）；引号内的普通文本不会被当作命令。无法静态判定硬拒条件时归为 `unclassified`，并保留已知 effects。解析失败时不能声称内置规则已命中。
+- `eval`、`source`、`.` 及已知解释器属于代码重解释边界：不递归解析其字符串或外部脚本，也不猜测管道内容是否会被解释；统一归为 `unclassified` 并保留 `code_execution`。例如 `curl URL | bash` 和 `eval 'rm -rf /'` 默认需审批或 reviewer，而不是内置硬拒。可配置显式文本硬拒；若要求这些操作绝不可执行，必须由实际执行环境实施 OS 级隔离与权限约束。
+- 显式配置 `denied_patterns` 替代内置硬拒规则，作为文本正则匹配整条输入、每个 Bash 简单语句原文以及去掉重定向的调用词项；有赋值前缀时还匹配不含赋值的调用词项。即使正则与旧内置规则相同，也没有伪设备豁免；语法错误时整条输入仍可命中。
 - 默认不使用文本 risky 正则推断 Bash 结构；用户显式配置的 `risky_patterns` 仍按简单语句原文匹配。管道、重定向及动态展开由 AST 识别。
 - 已定义的命令及子命令使用保守的风险和 effects 规则，不逐项枚举危险参数：例如 `git push`、`fetch`、`pull` 均为 `elevated`，含 `network`、`file_write` 和 `destructive`；`curl`、`wget` 均为 `medium`，含 `network` 和 `file_write`。因此普通 push、fetch 和只读取响应的 curl 也可能需要审批。
 - 未命中规则的命令或子命令归为 `unclassified`。仅无参数的已知只读 Git 子命令可直接判为 low；有参数时保守标为 `unclassified`。`printf`、`sort`、`uniq`、`file`、`date` 不再无条件判为 low。Go、Git、curl、wget、sed、awk 和 find 的内置规则优先于 `safe_commands`；其他 `safe_commands` 是用户显式信任的命令规则。

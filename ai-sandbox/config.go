@@ -9,9 +9,6 @@ import (
 // NewFromConfig 从全局配置构建 sandbox.Config，编译正则并填充默认值。
 func NewFromConfig(cfg *SandboxConfig) *Config {
 	denied := cfg.DeniedPatterns
-	if len(denied) == 0 {
-		denied = DefaultDeniedPatterns
-	}
 
 	// 从 RiskPatternConfig 提取 pattern 字符串和用户自定的 desc
 	var riskyStrs []string
@@ -68,6 +65,7 @@ func NewFromConfig(cfg *SandboxConfig) *Config {
 		Mode:           Mode(cfg.Mode),
 		ReviewerRisk:   &ReviewerRiskRange{Min: minRisk, Max: maxRisk},
 		AllowedWorkDir: workDir,
+		builtinDenies:  len(denied) == 0,
 		DeniedPatterns: MustCompile(denied),
 		RiskyPatterns:  MustCompile(riskyStrs),
 		PatternDescs:   patternDescs,

@@ -33,6 +33,7 @@ type ReviewerRiskRange struct {
 
 // Config 沙箱配置。
 type Config struct {
+	builtinDenies  bool
 	DeniedPatterns []*regexp.Regexp   // 拒绝执行的命令匹配
 	RiskyPatterns  []*regexp.Regexp   // 需要用户确认的匹配
 	PatternDescs   map[string]string  // pattern → 人类可读描述（来自配置或内置默认）

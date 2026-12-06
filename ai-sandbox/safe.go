@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"regexp"
 	"strings"
 	"unicode"
 )
@@ -64,41 +63,4 @@ func envResolve(args []string) (name string, rest []string, ok bool) {
 var pseudoDevNames = map[string]bool{
 	"null": true, "stdout": true, "stderr": true, "zero": true,
 	"full": true, "random": true, "urandom": true, "tty": true, "tty0": true,
-}
-
-var builtinDevWriteRegexp = regexp.MustCompile(builtinDevWritePattern)
-
-// pseudoDevRedirectOnly exempts only verified redirects to pseudo devices.
-func pseudoDevRedirectOnly(cmd string) bool {
-	program, err := parseShell(cmd)
-	if err != nil || program.unsupported {
-		return false
-	}
-	masked := []byte(cmd)
-	found := false
-	for _, command := range program.commands {
-		if command.dynamic {
-			return false
-		}
-		for _, redirect := range command.redirs {
-			switch redirect.Op.String() {
-			case ">", ">>", ">|", "&>", "&>>":
-				value, ok := staticShellWord(cmd, redirect.Word)
-				if !ok {
-					return false
-				}
-				if !strings.HasPrefix(value, "/dev/") {
-					continue
-				}
-				if !pseudoDevNames[strings.TrimPrefix(value, "/dev/")] {
-					return false
-				}
-				found = true
-				for i := int(redirect.Pos().Offset()); i < int(redirect.End().Offset()); i++ {
-					masked[i] = ' '
-				}
-			}
-		}
-	}
-	return found && !builtinDevWriteRegexp.Match(masked)
 }

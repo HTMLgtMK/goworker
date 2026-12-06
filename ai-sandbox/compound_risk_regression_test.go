@@ -20,7 +20,7 @@ func TestCompoundCommandRiskIncludesEverySegment(t *testing.T) {
 		{"touch a && touch b", RiskMedium, Effects(EffectFileWrite), EngineReview},
 		{"printf safe | mystery-command", RiskUnclassified, 0, EngineAsk},
 		{"touch a && env chmod 600 a", RiskHigh, Effects(EffectFileWrite | EffectPrivileged), EngineAsk},
-		{"touch a && bash -c 'rm b'", RiskHigh, Effects(EffectFileWrite | EffectCodeExecution), EngineAsk},
+		{"touch a && bash -c 'rm b'", RiskUnclassified, Effects(EffectFileWrite | EffectCodeExecution), EngineAsk},
 		{"touch a\nrm b", RiskElevated, Effects(EffectFileWrite | EffectDestructive), EngineAsk},
 		{"touch a && printf '%s' 'x;y'", RiskUnclassified, Effects(EffectFileWrite), EngineAsk},
 		{"touch a && printf safe > file", RiskUnclassified, Effects(EffectFileWrite), EngineAsk},

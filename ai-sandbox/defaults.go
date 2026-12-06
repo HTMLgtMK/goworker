@@ -5,8 +5,8 @@ import (
 	"regexp"
 )
 
-// DefaultDeniedPatterns 是默认拒绝的命令模式。
-// 匹配的命令会被直接拦截，不经过用户确认。
+// DefaultDeniedPatterns lists legacy patterns for callers that explicitly choose
+// text matching. Default hard-deny rules are evaluated from the shell AST.
 var DefaultDeniedPatterns = []string{
 	`rm\s+(-rf?\s+)?/\s*$`,    // rm -rf /（根目录删除）
 	`:\(\)\s*\{`,              // fork bomb
@@ -86,15 +86,6 @@ var riskPatternEffects = map[string]Effects{
 	`reboot`:   Effects(EffectProcessSpawn),
 	`init\s+0`: Effects(EffectProcessSpawn),
 	`init\s+6`: Effects(EffectProcessSpawn),
-}
-
-// builtinDevWritePattern 是内置的设备写保护规则。只有这一条规则享受伪设备豁免。
-const builtinDevWritePattern = `>\s*/dev/`
-
-// isBuiltinDevWritePattern 判断正则是否为内置的 `>\s*/dev/` 设备写保护规则。
-// 按正则源文本精确匹配，避免自定义的含 /dev/ deny 规则被误豁免。
-func isBuiltinDevWritePattern(p *regexp.Regexp) bool {
-	return p.String() == builtinDevWritePattern
 }
 
 // CompilePatterns 编译字符串模式列表为正则表达式列表。

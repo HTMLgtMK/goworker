@@ -43,6 +43,11 @@ func Assess(cmd string, cfg *Config) RiskAssessment {
 	if err != nil {
 		return markAssessmentUnclassified(RiskAssessment{}, "shell_parse_error", "shell command cannot be parsed")
 	}
+	if cfg.builtinDenies {
+		if pattern := builtinShellDeny(cmd, program); pattern != "" {
+			return hardDeny(pattern)
+		}
+	}
 	combined := RiskAssessment{Level: RiskBenign, Source: SourceClassifier, Confidence: 1}
 	for _, command := range program.commands {
 		if denied, ok := assessDenyPatterns(command.raw, cfg); ok {
@@ -59,6 +64,9 @@ func Assess(cmd string, cfg *Config) RiskAssessment {
 			}
 		}
 		part := assessShellCommand(cmd, command, cfg)
+		if cfg.builtinDenies && builtinDenyUncertain(command) {
+			part = markAssessmentUnclassified(part, "deny_rule_unverified", "hard-deny rule cannot be resolved statically")
+		}
 		if part.Level > combined.Level {
 			combined.Level, combined.Source, combined.Confidence = part.Level, part.Source, part.Confidence
 		}
@@ -77,12 +85,10 @@ func Assess(cmd string, cfg *Config) RiskAssessment {
 
 func assessDenyPatterns(cmd string, cfg *Config) (RiskAssessment, bool) {
 	for _, p := range cfg.DeniedPatterns {
-		if !p.MatchString(cmd) || (isBuiltinDevWritePattern(p) && pseudoDevRedirectOnly(cmd)) {
+		if !p.MatchString(cmd) {
 			continue
 		}
-		return RiskAssessment{Level: RiskCritical, Effects: Effects(EffectDestructive).Add(EffectCodeExecution),
-			Reasons: []Reason{{Code: "deny_pattern", Pattern: p.String(), Detail: "拒绝执行的危险命令"}},
-			Source:  SourceRule, Confidence: 1, HardDeny: true}, true
+		return hardDeny(p.String()), true
 	}
 	return RiskAssessment{}, false
 }
@@ -127,8 +133,8 @@ func assessShellInvocation(command shellCommand, cfg *Config) RiskAssessment {
 }
 
 func assessInvocationRule(name string, args []string, bounded []bool, dynamic bool, raw string, cfg *Config) RiskAssessment {
-	if name == "eval" || (interpreterCmds[name] && hasExecFlag(args, "-c", "-e", "--command")) {
-		return knownRisk(RiskHigh, Effects(EffectCodeExecution))
+	if name == "eval" || name == "source" || name == "." || interpreterCmds[name] {
+		return markAssessmentUnclassified(RiskAssessment{Effects: Effects(EffectCodeExecution)}, "code_execution_unverified", "interpreted code cannot be safely classified")
 	}
 	if w, ok := writeCommandLevels[name]; ok {
 		return knownRisk(w.level, w.effects)

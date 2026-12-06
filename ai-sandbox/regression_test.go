@@ -47,9 +47,9 @@ func TestRegression_DevExemptionScoped(t *testing.T) {
 	if err := Check(`mount /dev/sda1 /mnt >/dev/null 2>&1`, cfg); err == nil {
 		t.Errorf("custom deny mount /dev/ = nil, want deny")
 	}
-	// 内置 `>\s*/dev/` 对伪设备仍豁免
-	if err := Check(`echo hi > /dev/null`, cfg); err != nil {
-		t.Errorf("builtin > /dev/null = %v, want nil", err)
+	// 显式配置的正则是文本规则，即使与旧内置规则相同也不豁免。
+	if err := Check(`echo hi > /dev/null`, cfg); err == nil || isNeedsConf(err) {
+		t.Errorf("custom > /dev/null = %v, want deny", err)
 	}
 }
 

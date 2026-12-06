@@ -352,7 +352,7 @@ func NewPolicySnapshot(sessionID string, approvalMode ApprovalMode, config *Conf
 		return PolicySnapshot{}, fmt.Errorf("sandbox: reviewer_min_risk must not exceed reviewer_max_risk")
 	}
 	if len(compiled.DeniedPatterns) == 0 {
-		compiled.DeniedPatterns = MustCompile(DefaultDeniedPatterns)
+		compiled.builtinDenies = true
 	}
 	if len(compiled.RiskyPatterns) == 0 {
 		compiled.RiskyPatterns = MustCompile(DefaultRiskyPatterns)
