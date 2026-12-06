@@ -63,6 +63,42 @@ func TestSessionAuditReviewerAndExternalEdit(t *testing.T) {
 	}
 }
 
+func TestAcceptEditsEditedCommandAuditIsRetained(t *testing.T) {
+	for _, tc := range []struct {
+		command, outcome string
+	}{
+		{"echo edited", "executed"},
+		{"rm -rf /", "blocked"},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			dir := t.TempDir()
+			logger, err := sandbox.OpenAudit(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer logger.Close()
+			decisions := make(chan hitl.Decision, 1)
+			mw, bash := newSessionPolicyMiddlewareWithAudit(t, sandbox.ModeNormal, sandbox.ApprovalModeAcceptEdits, decisions, logger, nil)
+			ev, emitter := newToolEvent("bash", map[string]any{"command": "chmod 600 file"})
+			ev.ToolDef = &bash
+			pushDecisionFor(decisions, emitter, hitl.Decision{Type: hitl.DecisionEdit, Command: tc.command})
+			prepareTestPolicyEvent(t, mw, ev)
+			mw.OnBeforeTool(ev)
+			data, err := os.ReadFile(filepath.Join(dir, "audit.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entry sandbox.SecurityAuditEntry
+			if err := json.Unmarshal(data, &entry); err != nil {
+				t.Fatalf("audit %q: %v", data, err)
+			}
+			if entry.UserDecision != string(hitl.DecisionEdit) || entry.Outcome != tc.outcome {
+				t.Fatalf("audit = %+v", entry)
+			}
+		})
+	}
+}
+
 func TestSessionAuditWriteFailureLogsWarningWithoutChangingDecision(t *testing.T) {
 	logger, err := sandbox.OpenAudit(t.TempDir())
 	if err != nil {
@@ -76,7 +112,7 @@ func TestSessionAuditWriteFailureLogsWarningWithoutChangingDecision(t *testing.T
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	mw, bash := newSessionPolicyMiddlewareWithAudit(t, sandbox.ModeNormal, sandbox.ApprovalModeManual, make(chan hitl.Decision), logger, nil)
-	ev, _ := newToolEvent("bash", map[string]any{"command": "printf safe"})
+	ev, _ := newToolEvent("bash", map[string]any{"command": "echo safe"})
 	ev.ToolDef = &bash
 	prepareTestPolicyEvent(t, mw, ev)
 	mw.OnBeforeTool(ev)

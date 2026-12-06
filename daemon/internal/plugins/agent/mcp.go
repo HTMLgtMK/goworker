@@ -103,15 +103,19 @@ func (p *AgentPlugin) mcpToolToCore(c mcp.Client, server string, t mcp.Tool) (co
 		slog.Warn("mcp tool name too long, skipping", "server", server, "tool", t.Name, "name", name)
 		return core.Tool{}, false
 	}
+	metadata := map[string]string{
+		"risk_level":          "unclassified",
+		"requires_permission": "true",
+		"allow_always_key":    name,
+	}
+	if risk, ok := t.Meta["x-goworker/risk_level"].(string); ok {
+		metadata["x-goworker/risk_level"] = risk
+	}
 	return core.Tool{
 		Name:        name,
 		Description: t.Description,
 		Parameters:  runtimeagent.NormalizeSchema(t.InputSchema),
-		Metadata: map[string]string{
-			"risk_level":          "unclassified",
-			"requires_permission": "true",
-			"allow_always_key":    name,
-		},
+		Metadata:    metadata,
 		Execute: func(ctx context.Context, args map[string]any) (string, error) {
 			ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			defer cancel()

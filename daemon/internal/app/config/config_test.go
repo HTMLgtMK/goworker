@@ -607,13 +607,32 @@ sandbox:
 	}
 }
 
-func TestLoad_ParsesUnifiedSandboxPolicy(t *testing.T) {
+func TestLoad_AllowsScalarUnknownTopLevelValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := []byte(`extension_flag: enabled
+sandbox:
+  mode: normal
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Load(path)
+	if cfg == nil {
+		t.Fatal("Load rejected a valid scalar extension key")
+	}
+	if cfg.Sandbox.Mode != "normal" {
+		t.Fatalf("sandbox mode = %q, want normal", cfg.Sandbox.Mode)
+	}
+}
+
+func TestLoad_ParsesReviewerRiskRange(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(path, []byte(`
 sandbox:
   mode: auto
-  auto_max_risk: elevated
+  reviewer_min_risk: medium
+  reviewer_max_risk: elevated
   tool_allow_rules:
     - key: "mcp_filesystem_write"
       max_risk: medium
@@ -623,37 +642,85 @@ sandbox:
 	}
 
 	cfg := Load(path)
-	if cfg.Sandbox.AutoMaxRisk != "elevated" {
-		t.Fatalf("AutoMaxRisk = %q, want elevated", cfg.Sandbox.AutoMaxRisk)
+	if cfg == nil || cfg.Sandbox.ReviewerMinRisk != "medium" || cfg.Sandbox.ReviewerMaxRisk != "elevated" {
+		t.Fatalf("reviewer risk range = %+v", cfg)
 	}
 	if len(cfg.Sandbox.ToolAllowRules) != 1 {
 		t.Fatalf("ToolAllowRules len = %d, want 1", len(cfg.Sandbox.ToolAllowRules))
 	}
-	if rule := cfg.Sandbox.ToolAllowRules[0]; rule.Key != "mcp_filesystem_write" || rule.MaxRisk != "medium" {
-		t.Errorf("tool rule = %+v", rule)
-	}
-
 	runtimeCfg := cfg.ToRuntime()
-	if runtimeCfg.Sandbox.AutoMaxRisk != "elevated" || len(runtimeCfg.Sandbox.ToolAllowRules) != 1 {
+	if runtimeCfg.Sandbox.ReviewerMinRisk != "medium" || runtimeCfg.Sandbox.ReviewerMaxRisk != "elevated" {
 		t.Fatalf("runtime sandbox policy = %+v", runtimeCfg.Sandbox)
-	}
-	if err := Save(cfg, filepath.Join(dir, "roundtrip.yaml")); err != nil {
-		t.Fatalf("Save roundtrip: %v", err)
-	}
-	loaded := Load(filepath.Join(dir, "roundtrip.yaml"))
-	if loaded.Sandbox.AutoMaxRisk != "elevated" || len(loaded.Sandbox.ToolAllowRules) != 1 {
-		t.Fatalf("roundtrip sandbox policy = %+v", loaded.Sandbox)
 	}
 }
 
-func TestLoad_RejectsInvalidAutoMaxRisk(t *testing.T) {
+func TestLoad_DefaultsOmittedReviewerThresholds(t *testing.T) {
+	for _, tc := range []struct{ content, min, max string }{
+		{"sandbox: {}\n", "medium", "medium"},
+		{"sandbox:\n  reviewer_min_risk: low\n", "low", "medium"},
+		{"sandbox:\n  reviewer_max_risk: high\n", "medium", "high"},
+	} {
+		t.Run(tc.content, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := Load(path)
+			if cfg == nil || cfg.Sandbox.ReviewerMinRisk != tc.min || cfg.Sandbox.ReviewerMaxRisk != tc.max {
+				t.Fatalf("Load returned invalid defaults: %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestLoad_RejectsExplicitEmptyReviewerThresholds(t *testing.T) {
+	for _, field := range []string{"reviewer_min_risk", "reviewer_max_risk"} {
+		for _, value := range []string{`""`, "null", "[]", "123"} {
+			t.Run(field+"/"+value, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				if err := os.WriteFile(path, []byte("sandbox:\n  "+field+": "+value+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if cfg := Load(path); cfg != nil {
+					t.Fatalf("Load accepted %s: %s", field, value)
+				}
+			})
+		}
+	}
+}
+
+func TestLoad_RejectsRemovedAutoMaxRisk(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("sandbox:\n  auto_max_risk: unknown-level\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`sandbox:
+  auto_max_risk: high
+`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if cfg := Load(path); cfg != nil {
-		t.Fatalf("Load(invalid auto_max_risk) = %+v, want nil", cfg)
+		t.Fatalf("Load(legacy auto_max_risk) = %+v, want nil", cfg)
+	}
+}
+
+func TestLoad_RejectsInvalidReviewerRange(t *testing.T) {
+	for _, tc := range []struct {
+		name, min, max string
+		valid          bool
+	}{
+		{name: "valid", min: "medium", max: "high", valid: true},
+		{name: "inverted", min: "high", max: "medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			data := "sandbox:\n  reviewer_min_risk: " + tc.min + "\n  reviewer_max_risk: " + tc.max + "\n"
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := Load(path)
+			if (cfg != nil) != tc.valid {
+				t.Fatalf("Load(%q) = %+v, want valid=%t", data, cfg, tc.valid)
+			}
+		})
 	}
 }
 

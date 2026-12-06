@@ -179,7 +179,21 @@ func TestSetDefaultApprovalPersistsAndOnlyAffectsNewSessions(t *testing.T) {
 	if got := p.RouteSession(old).Session().SecurityState().ApprovalMode; got != session.ApprovalModeManual {
 		t.Fatalf("old session = %q", got)
 	}
-	if _, err := p.SetDefaultApprovalMode("accept_edits"); err == nil {
+	if got, err := p.SetDefaultApprovalMode(session.ApprovalModeAcceptEdits); err != nil || got != session.ApprovalModeAcceptEdits {
+		t.Fatalf("set accept_edits default = %q, %v", got, err)
+	}
+	id, err = p.CreateBoundSession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.RouteSession(id).Session().SecurityState().ApprovalMode; got != session.ApprovalModeAcceptEdits {
+		t.Fatalf("new session with accept_edits default = %q", got)
+	}
+	loaded = appconfig.Load(appconfig.DefaultPath())
+	if loaded == nil || loaded.Session.DefaultApprovalMode != "accept_edits" {
+		t.Fatalf("accept_edits default not persisted: %#v", loaded)
+	}
+	if _, err := p.SetDefaultApprovalMode("invalid"); err == nil {
 		t.Fatal("accepted invalid mode")
 	}
 	// Force the next atomic rename to fail without relying on OS permission behavior.
@@ -192,7 +206,7 @@ func TestSetDefaultApprovalPersistsAndOnlyAffectsNewSessions(t *testing.T) {
 	if _, err := p.SetDefaultApprovalMode(session.ApprovalModeManual); err == nil {
 		t.Fatal("write failure accepted")
 	}
-	if got, err := p.DefaultApprovalMode(); err != nil || got != session.ApprovalModeAuto {
+	if got, err := p.DefaultApprovalMode(); err != nil || got != session.ApprovalModeAcceptEdits {
 		t.Fatalf("mode after failed write = %q, %v", got, err)
 	}
 }

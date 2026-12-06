@@ -29,10 +29,10 @@ func (h *FrontendHandler) xgwSessionDefaultsSet(_ context.Context, raw json.RawM
 		return nil, xgwError("%s: invalid parameters", method)
 	}
 	if err := params.Validate(); err != nil {
-		return nil, xgwError("%s: approvalMode must be manual or auto", method)
+		return nil, xgwError("%s: approvalMode must be manual, accept_edits, or auto", method)
 	}
 	mode, err := writer.SetDefaultApprovalMode(session.ApprovalMode(params.ApprovalMode))
-	if err != nil || (mode != session.ApprovalModeManual && mode != session.ApprovalModeAuto) {
+	if err != nil || (mode != session.ApprovalModeManual && mode != session.ApprovalModeAcceptEdits && mode != session.ApprovalModeAuto) {
 		return nil, xgwError("%s: session defaults update failed", method)
 	}
 	return xgwprotocol.XSessionDefaultsSetResult{ApprovalMode: xgwprotocol.SessionApprovalMode(mode)}, nil
@@ -44,7 +44,7 @@ func (h *FrontendHandler) xgwSessionDefaultsGet(_ context.Context, _ json.RawMes
 		return nil, xgwNotAvailableError(xgwprotocol.MethodSessionDefaultsGet)
 	}
 	mode, err := source.DefaultApprovalMode()
-	if err != nil || (mode != session.ApprovalModeManual && mode != session.ApprovalModeAuto) {
+	if err != nil || (mode != session.ApprovalModeManual && mode != session.ApprovalModeAcceptEdits && mode != session.ApprovalModeAuto) {
 		return nil, xgwError("%s: session defaults unavailable", xgwprotocol.MethodSessionDefaultsGet)
 	}
 	return xgwprotocol.XSessionDefaultsGetResult{ApprovalMode: xgwprotocol.SessionApprovalMode(mode)}, nil

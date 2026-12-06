@@ -43,7 +43,7 @@ Closed enum, independent from legacy `sandbox.Mode`:
 | Value | Meaning |
 |---|---|
 | `manual` | Existing low-risk deterministic rules may allow. Other requests ask a human unless denied by policy. Session-scoped matching grants may allow. |
-| `accept_edits` | Trusted, structured, in-workspace file create/modify may allow; safe low-risk commands/network operations may allow under explicit rules. Deletes, sensitive/out-of-scope paths, unknown or complex operations follow policy and do not silently allow. |
+| `accept_edits` | Ordinary bounded requests below configured minimum allow; the inclusive reviewer range goes to reviewer; higher/unknown/reserved risk goes to HITL. Complex shell commands at or below the configured maximum go to reviewer even below minimum; above maximum/unknown/reserved risk goes to HITL. Hard deny, strict/readonly, `always_hitl`, and matching session grants retain documented precedence. |
 | `auto` | Deterministic rules/grants first. Unresolved reviewable calls go to independent reviewer. Any result other than strict valid `allow`, including no reviewer or any error, denies without human permission request. |
 
 Unknown, empty, or invalid persisted values are not a fourth mode; session recovery defaults to `manual` and reports the malformed record for observability.
@@ -172,7 +172,7 @@ The existing `Store.Open` already handles locked session directories, `0700` dir
 5. Apply exact session grant when allowed by current policy ceiling.
 6. Apply deterministic mode baseline:
    - manual: known low-risk allow; unresolved -> ask
-   - accept_edits: trusted in-workspace create/modify and explicitly safe low-risk operations allow;
+   - accept_edits: ordinary bounded requests below reviewer_min_risk allow, within the closed range reviewer, above/unknown/reserved risk HITL; complex shell commands at or below reviewer_max_risk use reviewer even below min, above max/unknown/reserved risk HITL;
                     other reviewable operations -> ask
    - auto: deterministic allow; unresolved reviewable -> review; else deny
 7. Runtime only: resolve `review` with independent reviewer; strict allow -> allow, everything else -> deny.

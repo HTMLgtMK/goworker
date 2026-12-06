@@ -164,7 +164,7 @@ bash 工具执行前经结构化决策链路（`ai-sandbox` 独立 module）；M
 ```
 
 - **Rule ≠ Model**：正则规则引擎负责确定性判定；未知命令/工具（unclassified）默认进入 HITL（Unknown ≠ Safe），不静默放行。
-- **deny > hitl > allow**：strict/readonly 拒绝 medium-reserved；normal 的 medium-reserved 进入 HITL；auto 按 `auto_max_risk` 自动放行阈值；`critical` 本身不等于硬拒。
+- **deny > hitl > allow**：strict/readonly 拒绝 medium-reserved；normal 的 medium-reserved 进入 HITL；legacy auto 固定只放行 benign/low，其他风险进入 HITL；accept_edits 普通有界操作按 reviewer_min_risk..reviewer_max_risk（闭区间）分流，低于下限放行；复杂 shell 风险不高于上限仍进入 reviewer（即使低于下限），高于上限或 unknown 进入 HITL；`critical` 本身不等于硬拒。
 - **外部工具显式 opt-in**：`requires_permission=true` 才进入统一工具策略；未标记的内部工具保持直通。`allow_always_key` 是稳定身份，不保存调用参数。
 - **HardDeny 独立于风险等级**：denylist 命中直接拒绝，即使分类为 critical 也不进入 HITL；bash 的 `allow_rules` 与外部工具 `tool_allow_rules` 分开。
 - 注入向量检测（命令替换/子shell/解释器 `-c`/eval/heredoc）与换行拆分封堵绕过。

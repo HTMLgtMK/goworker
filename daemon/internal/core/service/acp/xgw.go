@@ -362,9 +362,6 @@ func (h *FrontendHandler) xgwSessionSecuritySet(_ context.Context, params json.R
 	if err := req.Validate(); err != nil {
 		return nil, xgwError("%s: invalid params: %v", XMethodSessionSecuritySet, err)
 	}
-	if req.ApprovalMode == xgwprotocol.SessionApprovalModeAcceptEdits {
-		return nil, xgwError("%s: approval mode %q is not supported", XMethodSessionSecuritySet, req.ApprovalMode)
-	}
 	state, err := h.security.SetApprovalModeAtRevision(req.SessionID, h.connectionID, *req.ExpectedRevision, session.ApprovalMode(req.ApprovalMode))
 	if err != nil {
 		return nil, xgwError("%s: %v", XMethodSessionSecuritySet, err)

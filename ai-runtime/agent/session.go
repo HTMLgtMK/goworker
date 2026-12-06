@@ -193,7 +193,7 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	// 见 errcapture.go 的 happens-before 论证。
 	errCap := &runErrorCapture{}
 	policy, reviewer, policyEnabled := s.autoApprovalDependencies(ctx, securitySnapshot, sandboxCfg, cfg)
-	mws := s.buildMiddlewareChain(cb, provider, sandboxCfg, cfg, decisions, errCap, policy, reviewer, policyEnabled, securitySnapshot.ApprovalMode == session.ApprovalModeAuto, toolSet)
+	mws := s.buildMiddlewareChain(cb, provider, sandboxCfg, cfg, decisions, errCap, policy, reviewer, policyEnabled, securitySnapshot.ApprovalMode == session.ApprovalModeAuto || securitySnapshot.ApprovalMode == session.ApprovalModeAcceptEdits, toolSet)
 	systemPrompt := s.buildSystemPrompt(cfg, tools)
 
 	opts := []coreagent.Option{coreagent.WithMaxIterations(cfg.LLM.MaxIterations)}
@@ -332,7 +332,7 @@ func (s *Session) autoApprovalDependencies(ctx context.Context, state session.Se
 		slog.Warn("sandbox: build run policy snapshot failed; session approval will deny", "err", err)
 		return sandbox.PolicySnapshot{}, nil, policyEnabled
 	}
-	if state.ApprovalMode != session.ApprovalModeAuto || s.deps.NewReviewer == nil || cfg == nil {
+	if (state.ApprovalMode != session.ApprovalModeAuto && state.ApprovalMode != session.ApprovalModeAcceptEdits) || s.deps.NewReviewer == nil || cfg == nil {
 		return policy, nil, policyEnabled
 	}
 	review, err := s.deps.NewReviewer(cfg)

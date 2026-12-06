@@ -89,7 +89,7 @@ const (
 	EventSessionTitleUpdated       = "session.title.updated"
 )
 
-// AutoDecisionEvent describes a pre-execution Auto decision without operation contents.
+// AutoDecisionEvent describes a pre-execution non-human Auto or Accept Edits decision without operation contents.
 type AutoDecisionEvent struct {
 	ToolCallID string `json:"tool_call_id,omitempty"`
 	ToolName   string `json:"tool_name,omitempty"`

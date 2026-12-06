@@ -217,6 +217,7 @@ func TestACPWorker_DefaultApprovalMode(t *testing.T) {
 		{"", runtimesession.ApprovalModeManual},
 		{"manual", runtimesession.ApprovalModeManual},
 		{"auto", runtimesession.ApprovalModeAuto},
+		{"accept_edits", runtimesession.ApprovalModeAcceptEdits},
 	} {
 		t.Run(tc.configured, func(t *testing.T) {
 			cfg := runtimeconfig.Default()

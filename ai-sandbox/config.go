@@ -3,16 +3,12 @@ package sandbox
 import (
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 )
 
 // NewFromConfig 从全局配置构建 sandbox.Config，编译正则并填充默认值。
 func NewFromConfig(cfg *SandboxConfig) *Config {
 	denied := cfg.DeniedPatterns
-	if len(denied) == 0 {
-		denied = DefaultDeniedPatterns
-	}
 
 	// 从 RiskPatternConfig 提取 pattern 字符串和用户自定的 desc
 	var riskyStrs []string
@@ -37,11 +33,22 @@ func NewFromConfig(cfg *SandboxConfig) *Config {
 		}
 	}
 
-	autoMaxRisk := RiskLow
-	if cfg.AutoMaxRisk != "" {
-		parsed, err := ParseRiskLevel(cfg.AutoMaxRisk)
-		if err == nil {
-			autoMaxRisk = parsed
+	minRisk := RiskMedium
+	if cfg.ReviewerMinRisk != "" {
+		parsed, err := ParseRiskLevel(cfg.ReviewerMinRisk)
+		if err != nil || parsed > RiskCritical {
+			minRisk = RiskUnclassified
+		} else {
+			minRisk = parsed
+		}
+	}
+	maxRisk := RiskMedium
+	if cfg.ReviewerMaxRisk != "" {
+		parsed, err := ParseRiskLevel(cfg.ReviewerMaxRisk)
+		if err != nil || parsed > RiskCritical {
+			maxRisk = RiskUnclassified
+		} else {
+			maxRisk = parsed
 		}
 	}
 
@@ -56,8 +63,9 @@ func NewFromConfig(cfg *SandboxConfig) *Config {
 
 	return &Config{
 		Mode:           Mode(cfg.Mode),
-		AutoMaxRisk:    autoMaxRisk,
+		ReviewerRisk:   &ReviewerRiskRange{Min: minRisk, Max: maxRisk},
 		AllowedWorkDir: workDir,
+		builtinDenies:  len(denied) == 0,
 		DeniedPatterns: MustCompile(denied),
 		RiskyPatterns:  MustCompile(riskyStrs),
 		PatternDescs:   patternDescs,
@@ -142,19 +150,4 @@ func Check(cmd string, cfg *Config) error {
 		return nil
 	}
 	return Evaluate(CommandRequest{Command: cmd}, cfg).Error()
-}
-
-// hasWriteOps 判断命令是否包含写操作。
-func hasWriteOps(cmd string) bool {
-	// 写入特征：重定向 >、dd、mkfs、rm、mv、chmod、chown
-	patterns := []string{
-		`>\s+`, `dd\s+`, `mkfs\.`, `rm\s+`, `mv\s+`, `chmod\s+`, `chown\s+`,
-		`touch\s+`, `ln\s+`, `cp\s+`,
-	}
-	for _, p := range patterns {
-		if regexp.MustCompile(p).MatchString(cmd) {
-			return true
-		}
-	}
-	return false
 }

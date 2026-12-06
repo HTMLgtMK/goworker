@@ -78,7 +78,7 @@
 | `sandbox.mode`（旧全局策略） | legacy `Check`/`Evaluate` | 新 session engine |
 |---|---|---|
 | `normal` | 保持现有 normal 命令策略及兼容 AllowRule 行为 | 不选择 ApprovalMode；继续使用 session 模式和新决策规则。旧全局用户 allow 不自动注入新 session |
-| `auto` | 保持旧 `auto_max_risk` 与旧 HITL 兼容行为 | 不选择 `ApprovalMode=auto`，也不把旧 `auto_max_risk` 当成 reviewer 授权；新 Auto 必须由 session 明确设置 |
+| `auto` | legacy auto 固定只自动放行 benign/low，其他进入 HITL | 不等同于 `ApprovalMode=auto`；新的 reviewer 分流只能由 session 模式明确启用 |
 | `strict` | 保持现有 legacy strict 决策 | 将 legacy strict 当前适用的限制作为新引擎拒绝上限；之后的 session rule / reviewer 不能放宽 |
 | `readonly` | 保持旧只读行为 | 保留旧只读约束及宿主实际写保护；拒绝遗留策略或宿主认定为写的操作；不将其解释成 strict 的同义词 |
 | `off` | 为 `Check`/`Evaluate` 等旧入口保留既有 bypass 行为（包括其历史风险策略跳过语义） | `off` 不是新引擎的批准或隔离状态；新引擎仍运行 hard deny、宿主边界、ApprovalMode 与 session 状态。不得因 `off` 放宽这些新约束 |

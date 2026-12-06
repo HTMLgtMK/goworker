@@ -17,7 +17,7 @@ type Mode string
 
 const (
 	ModeNormal   Mode = "normal"   // 默认：risky 命令需要 agent 向用户请求确认
-	ModeAuto     Mode = "auto"     // 按 AutoMaxRisk 自动放行，超出阈值进入 HITL
+	ModeAuto     Mode = "auto"     // 固定放行 benign/low，其他风险进入 HITL
 	ModeStrict   Mode = "strict"   // 拒绝所有 risky 命令
 	ModeReadOnly Mode = "readonly" // 只读模式，拒绝所有写操作
 	ModeOff      Mode = "off"      // 关闭沙箱（不推荐）
@@ -25,19 +25,26 @@ const (
 
 // ---- 配置 ----
 
+// ReviewerRiskRange is the inclusive risk range routed to the reviewer.
+type ReviewerRiskRange struct {
+	Min RiskLevel
+	Max RiskLevel
+}
+
 // Config 沙箱配置。
 type Config struct {
-	DeniedPatterns []*regexp.Regexp  // 拒绝执行的命令匹配
-	RiskyPatterns  []*regexp.Regexp  // 需要用户确认的匹配
-	PatternDescs   map[string]string // pattern → 人类可读描述（来自配置或内置默认）
-	AllowedWorkDir string            // 限制工作目录，空 = 不限制
-	ReadOnly       bool              // 只读模式
-	MaxOutputBytes int               // 最大输出字节数，0=不限制
-	Mode           Mode              // 沙箱模式
-	AutoMaxRisk    RiskLevel         // auto 模式自动放行的最高风险，默认 low
-	SafeCommands   map[string]bool   // 追加的只读安全命令名 → 直接放行，不触发 HITL
-	AllowRules     []AllowRule       // 用户预批准规则（normal 模式降级 hitl→allow）
-	ToolAllowRules []ToolAllowRule   // 外部工具用户授权（normal 模式降级 hitl→allow）
+	builtinDenies  bool
+	DeniedPatterns []*regexp.Regexp   // 拒绝执行的命令匹配
+	RiskyPatterns  []*regexp.Regexp   // 需要用户确认的匹配
+	PatternDescs   map[string]string  // pattern → 人类可读描述（来自配置或内置默认）
+	AllowedWorkDir string             // 限制工作目录，空 = 不限制
+	ReadOnly       bool               // 只读模式
+	MaxOutputBytes int                // 最大输出字节数，0=不限制
+	Mode           Mode               // 沙箱模式
+	ReviewerRisk   *ReviewerRiskRange // nil 使用 medium..medium
+	SafeCommands   map[string]bool    // 追加的只读安全命令名 → 直接放行，不触发 HITL
+	AllowRules     []AllowRule        // 用户预批准规则（normal 模式降级 hitl→allow）
+	ToolAllowRules []ToolAllowRule    // 外部工具用户授权（normal 模式降级 hitl→allow）
 }
 
 // ---- YAML DTO ----
@@ -47,15 +54,16 @@ type Config struct {
 
 // SandboxConfig 是 sandbox 的 YAML 配置段。
 type SandboxConfig struct {
-	Mode           string                `yaml:"mode"`
-	AutoMaxRisk    string                `yaml:"auto_max_risk,omitempty"` // auto 模式自动放行的最高风险，默认 low
-	AllowedWorkDir string                `yaml:"allowed_work_dir"`        // 空 = 使用当前目录
-	DeniedPatterns []string              `yaml:"denied_patterns"`         // 空 = 使用 sandbox 默认
-	RiskyPatterns  []RiskPatternConfig   `yaml:"risky_patterns"`          // 空 = 使用 sandbox 默认
-	SafeCommands   []string              `yaml:"safe_commands"`           // 追加的只读安全命令名（直接放行）
-	AllowRules     []AllowRuleConfig     `yaml:"allow_rules,omitempty"`   // 用户预批准规则（normal 模式免确认）
-	ToolAllowRules []ToolAllowRuleConfig `yaml:"tool_allow_rules,omitempty"`
-	AuditLog       bool                  `yaml:"audit_log,omitempty"` // 决策审计 jsonl 落盘（默认关）
+	Mode            string                `yaml:"mode"`
+	ReviewerMinRisk string                `yaml:"reviewer_min_risk,omitempty"`
+	ReviewerMaxRisk string                `yaml:"reviewer_max_risk,omitempty"`
+	AllowedWorkDir  string                `yaml:"allowed_work_dir"`      // 空 = 使用当前目录
+	DeniedPatterns  []string              `yaml:"denied_patterns"`       // 空 = 使用 sandbox 默认
+	RiskyPatterns   []RiskPatternConfig   `yaml:"risky_patterns"`        // 空 = 使用 sandbox 默认
+	SafeCommands    []string              `yaml:"safe_commands"`         // 追加的只读安全命令名（直接放行）
+	AllowRules      []AllowRuleConfig     `yaml:"allow_rules,omitempty"` // 用户预批准规则（normal 模式免确认）
+	ToolAllowRules  []ToolAllowRuleConfig `yaml:"tool_allow_rules,omitempty"`
+	AuditLog        bool                  `yaml:"audit_log,omitempty"` // 决策审计 jsonl 落盘（默认关）
 }
 
 // RiskPatternConfig 表示一个风险命令模式及其人类可读描述。
@@ -222,17 +230,6 @@ type AuditLogger struct {
 	mu sync.Mutex
 	f  *os.File
 }
-
-// ---- 只读三态分类 ----
-
-// safeVerdict 只读安全命令的三态判定结果。
-type safeVerdict int
-
-const (
-	verdictUnknown safeVerdict = iota
-	verdictSafe
-	verdictUnsafe
-)
 
 // ---- 错误 ----
 

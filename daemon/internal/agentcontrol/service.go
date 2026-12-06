@@ -180,9 +180,6 @@ func (s *Service) SetApprovalMode(sessionID, clientID string, mode session.Appro
 		return err
 	}
 	return s.WithSessionGuard(sessionID, func() error {
-		if mode == session.ApprovalModeAcceptEdits {
-			return ErrApprovalModeNotSupported
-		}
 		return rt.SetApprovalMode(mode)
 	})
 }
@@ -195,9 +192,6 @@ func (s *Service) SetApprovalModeAtRevision(sessionID, clientID string, expected
 	}
 	var state session.SecurityState
 	err = s.WithSessionGuard(sessionID, func() error {
-		if mode == session.ApprovalModeAcceptEdits {
-			return ErrApprovalModeNotSupported
-		}
 		var writeErr error
 		state, writeErr = rt.SetApprovalModeAtRevision(expectedRevision, mode)
 		return writeErr

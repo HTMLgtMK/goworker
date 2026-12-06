@@ -178,12 +178,7 @@ func assessResourceOperations(request Request, assessment RiskAssessment) RiskAs
 		case TargetFilePath:
 			if target.Method != "" || (target.Operation == FileOperationMove) != (target.SecondaryValue != "") || !containsFileOperation(capability.fileOperations, target.Operation) || !validFileOperation(target.Operation) || !fileOperationEffectsMatch(capability.effects, target.Operation) {
 				detail := "file operation is missing, unsupported, or not host-declared"
-				if !capability.effects.Has(EffectFileWrite) {
-					return markResourceUnclassified(assessment, "file_operation_unverified", detail)
-				}
-				assessment.Level = maxLevel(assessment.Level, RiskMedium)
-				assessment.Reasons = append(assessment.Reasons, Reason{Code: "file_operation_unverified", Detail: detail})
-				continue
+				return markAssessmentUnclassified(assessment, "file_operation_unverified", detail)
 			}
 			if requiresDestructiveEffect(target.Operation) {
 				assessment.Level = maxLevel(assessment.Level, RiskElevated)
@@ -191,21 +186,36 @@ func assessResourceOperations(request Request, assessment RiskAssessment) RiskAs
 			}
 		case TargetNetworkURL:
 			if target.Operation != "" || target.SecondaryValue != "" || !validHTTPMethod(target.Method) || !containsHTTPMethod(capability.networkMethods, target.Method) {
-				return markResourceUnclassified(assessment, "network_method_unverified", "network method is missing, unsupported, or not host-declared")
+				return markAssessmentUnclassified(assessment, "network_method_unverified", "network method is missing, unsupported, or not host-declared")
 			}
 			if target.Method != HTTPMethodGET && target.Method != HTTPMethodHEAD {
 				assessment.Level = maxLevel(assessment.Level, RiskMedium)
 				continue
 			}
 			if !capability.scope.hasPublicNetworkTarget(target.Value) {
-				return markResourceUnclassified(assessment, "network_egress_unverified", "network read lacks a host-declared public origin")
+				return markAssessmentUnclassified(assessment, "network_egress_unverified", "network read lacks a host-declared public origin")
 			}
 		}
 	}
 	return assessment
 }
 
-func markResourceUnclassified(assessment RiskAssessment, code, detail string) RiskAssessment {
+func hasSensitiveFileWrite(request Request) bool {
+	if request.ToolName == "bash" || request.DeclaredTool || !request.TrustedCapability.effects.Has(EffectFileWrite) {
+		return false
+	}
+	for _, target := range request.Targets {
+		if target.Kind != TargetFilePath || target.Operation == FileOperationRead {
+			continue
+		}
+		if isSensitiveFileTarget(target.Value) || (target.SecondaryValue != "" && isSensitiveFileTarget(target.SecondaryValue)) {
+			return true
+		}
+	}
+	return false
+}
+
+func markAssessmentUnclassified(assessment RiskAssessment, code, detail string) RiskAssessment {
 	assessment.Level = maxLevel(assessment.Level, RiskUnclassified)
 	assessment.Source = SourceUnclassified
 	assessment.Confidence = 0
@@ -258,29 +268,12 @@ func (scope ToolScope) hasPublicNetworkTarget(target string) bool {
 	return false
 }
 
-func isAcceptEditsWorkspaceEdit(request Request, assessment RiskAssessment) bool {
-	if request.ToolName == "bash" || len(request.Targets) == 0 || assessment.Level > RiskMedium || assessment.Source == SourceUnclassified {
-		return false
-	}
-	if assessment.Effects == 0 || assessment.Effects&^Effects(EffectFileRead|EffectFileWrite) != 0 || !assessment.Effects.Has(EffectFileWrite) {
-		return false
-	}
-	capability := request.TrustedCapability
-	for _, target := range request.Targets {
-		if target.Kind != TargetFilePath || target.Method != "" || target.SecondaryValue != "" || (target.Operation != FileOperationCreate && target.Operation != FileOperationModify) ||
-			!containsFileOperation(capability.fileOperations, target.Operation) || isSensitiveFileTarget(target.Value) {
-			return false
-		}
-	}
-	return true
-}
-
 func isSensitiveFileTarget(target string) bool {
 	canonical, err := resolveTargetPath(target)
-	if err != nil {
-		return true
-	}
-	clean := filepath.Clean(canonical)
+	return err != nil || hasSensitivePathComponent(filepath.Clean(target)) || hasSensitivePathComponent(canonical)
+}
+
+func hasSensitivePathComponent(clean string) bool {
 	for _, component := range strings.Split(clean, string(filepath.Separator)) {
 		name := strings.ToLower(component)
 		switch name {

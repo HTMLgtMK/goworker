@@ -77,7 +77,7 @@ func (p *Policy) Decide(req CommandRequest, cfg *Config, ra RiskAssessment) Outc
 		effLv = f
 	}
 	out.Level = effLv
-	out.Decision = decisionFor(effLv, cfg.Mode, cfg.AutoMaxRisk)
+	out.Decision = decisionFor(effLv, cfg.Mode)
 
 	// AllowRule 降级：仅 normal 模式、风险/副作用在规则范围内时 hitl→allow。
 	if out.Decision == DecisionHitl && cfg.Mode == ModeNormal {
@@ -90,10 +90,10 @@ func (p *Policy) Decide(req CommandRequest, cfg *Config, ra RiskAssessment) Outc
 }
 
 // decisionFor 是风险等级 × 运行模式的决策矩阵。
-func decisionFor(level RiskLevel, mode Mode, autoMaxRisk RiskLevel) Decision {
+func decisionFor(level RiskLevel, mode Mode) Decision {
 	switch mode {
 	case ModeAuto:
-		if level <= autoMaxRisk {
+		if level <= RiskLow {
 			return DecisionAllow
 		}
 		return DecisionHitl
@@ -153,23 +153,23 @@ func (p *Policy) matchAllowRule(req CommandRequest, ra RiskAssessment, effLv Ris
 
 // mainTokens 提取命令主段的 token 前缀（跳过 VAR=x 赋值；env 包装器解析真实命令）。
 func mainTokens(cmd string) []string {
-	segs := splitShellSegments(cmd)
-	if len(segs) == 0 {
+	program, err := parseShell(cmd)
+	if err != nil || len(program.commands) == 0 || program.commands[0].dynamic {
 		return nil
 	}
-	name, args := splitMain(segs[0])
-	if name == "" {
+	args := program.commands[0].args
+	if len(args) == 0 {
 		return nil
 	}
-	base := filepath.Base(name)
+	base := filepath.Base(args[0])
 	if base == "env" {
-		realName, realArgs, ok := envResolve(args)
+		name, rest, ok := envResolve(args[1:])
 		if !ok {
-			return append([]string{base}, args...)
+			return nil
 		}
-		return append([]string{filepath.Base(realName)}, realArgs...)
+		return append([]string{filepath.Base(name)}, rest...)
 	}
-	return append([]string{base}, args...)
+	return append([]string{base}, args[1:]...)
 }
 
 // AllowRuleForCommand builds an exact-scope rule from a bounded simple command.

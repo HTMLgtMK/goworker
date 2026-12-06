@@ -178,7 +178,7 @@ func TestTrustedToolCapabilityMustBeConstructedSeparately(t *testing.T) {
 
 func TestTrustedToolMetadataCannotLowerHostRisk(t *testing.T) {
 	workspace := t.TempDir()
-	capability, err := NewTrustedToolCapability("external.write", newFileToolScopeAt(t, workspace), RiskMedium, Effects(EffectFileWrite), false)
+	capability, err := NewTrustedToolCapability("external.write", newFileToolScopeAt(t, workspace), RiskMedium, Effects(EffectFileWrite), false, WithTrustedFileOperations(FileOperationModify))
 	if err != nil {
 		t.Fatalf("NewTrustedToolCapability: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestTrustedToolMetadataCannotLowerHostRisk(t *testing.T) {
 		ToolName:          "external.write",
 		TrustedCapability: capability,
 		DeclaredMetadata:  map[string]string{ToolMetadataRiskLevel: "benign"},
-		Targets:           []ToolTarget{{Kind: TargetFilePath, Value: filepath.Join(workspace, "notes.txt")}},
+		Targets:           []ToolTarget{{Kind: TargetFilePath, Value: filepath.Join(workspace, "notes.txt"), Operation: FileOperationModify}},
 	}
 
 	outcome, err := NewEngine().Decide(request, snapshot)

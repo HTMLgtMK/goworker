@@ -4,10 +4,30 @@ import (
 	"testing"
 )
 
-func TestNewFromConfig_InvalidAutoMaxRiskDefaultsToConservativeThreshold(t *testing.T) {
-	cfg := NewFromConfig(&SandboxConfig{Mode: "auto", AutoMaxRisk: "unknown-level"})
-	if cfg.AutoMaxRisk != RiskLow {
-		t.Fatalf("AutoMaxRisk = %s, want %s", cfg.AutoMaxRisk, RiskLow)
+func TestNewFromConfig_ReviewerRiskDefaultsToMedium(t *testing.T) {
+	cfg := NewFromConfig(&SandboxConfig{Mode: "auto"})
+	if cfg.ReviewerRisk == nil || cfg.ReviewerRisk.Min != RiskMedium || cfg.ReviewerRisk.Max != RiskMedium {
+		t.Fatalf("reviewer range = %+v, want medium..medium", cfg.ReviewerRisk)
+	}
+}
+
+func TestNewFromConfigRejectsInvalidReviewerRangesAtSnapshotBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config SandboxConfig
+	}{
+		{name: "invalid minimum", config: SandboxConfig{Mode: "normal", ReviewerMinRisk: "not-a-risk"}},
+		{name: "reserved minimum", config: SandboxConfig{Mode: "normal", ReviewerMinRisk: "reserved"}},
+		{name: "invalid maximum", config: SandboxConfig{Mode: "normal", ReviewerMaxRisk: "invalid"}},
+		{name: "reserved maximum", config: SandboxConfig{Mode: "normal", ReviewerMaxRisk: "reserved"}},
+		{name: "inverted range", config: SandboxConfig{Mode: "normal", ReviewerMinRisk: "high", ReviewerMaxRisk: "medium"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compiled := NewFromConfig(&tc.config)
+			if _, err := NewPolicySnapshot("session", ApprovalModeAcceptEdits, compiled, nil); err == nil {
+				t.Fatalf("NewPolicySnapshot accepted invalid config: %+v", tc.config)
+			}
+		})
 	}
 }
 
@@ -77,15 +97,15 @@ func TestPolicy_HardDenyIsIndependentOfRiskLevel(t *testing.T) {
 	}
 }
 
-func TestPolicy_AutoMaxRisk(t *testing.T) {
-	cfg := NewFromConfig(&SandboxConfig{Mode: "auto", AutoMaxRisk: "high"})
+func TestPolicy_AutoModeAlwaysUsesLowThreshold(t *testing.T) {
+	cfg := NewFromConfig(&SandboxConfig{Mode: "auto", ReviewerMaxRisk: "critical"})
 	policy := NewPolicy(cfg)
 
-	if got := policy.Decide(CommandRequest{}, cfg, RiskAssessment{Level: RiskHigh}).Decision; got != DecisionAllow {
-		t.Errorf("high with auto_max_risk=high = %v, want allow", got)
+	if got := policy.Decide(CommandRequest{}, cfg, RiskAssessment{Level: RiskLow}).Decision; got != DecisionAllow {
+		t.Errorf("low in auto mode = %v, want allow", got)
 	}
-	if got := policy.Decide(CommandRequest{}, cfg, RiskAssessment{Level: RiskCritical}).Decision; got != DecisionHitl {
-		t.Errorf("critical with auto_max_risk=high = %v, want hitl", got)
+	if got := policy.Decide(CommandRequest{}, cfg, RiskAssessment{Level: RiskMedium}).Decision; got != DecisionHitl {
+		t.Errorf("medium in auto mode = %v, want hitl", got)
 	}
 }
 
@@ -130,7 +150,7 @@ func TestPolicy_EvaluateEndToEnd(t *testing.T) {
 	readonly := newTestConfig("readonly")
 
 	// 只读命令在三个模式都放行
-	for _, cmd := range []string{"git status", "ls", "curl -s URL"} {
+	for _, cmd := range []string{"git status", "ls"} {
 		if out := Evaluate(CommandRequest{Command: cmd}, normal); out.Decision != DecisionAllow {
 			t.Errorf("normal %q = %v, want allow", cmd, out.Decision)
 		}
@@ -159,7 +179,7 @@ func TestPolicy_AllowRuleOverride(t *testing.T) {
 		return NewFromConfig(&SandboxConfig{
 			Mode: mode,
 			AllowRules: []AllowRuleConfig{
-				{Match: "git push origin main", MaxRisk: "high", Effects: []string{"network", "file_write"}, Desc: "trusted push"},
+				{Match: "git push origin main", MaxRisk: "high", Effects: []string{"network", "file_write", "destructive"}, Desc: "trusted push"},
 			},
 		})
 	}
@@ -183,12 +203,12 @@ func TestPolicy_AllowRuleOverride(t *testing.T) {
 		}
 	})
 
-	t.Run("git push --force exceeds effects subset", func(t *testing.T) {
-		// destructive 不在 rule.Effects 允许子集 → 规则不放过 → 仍 hitl
+	t.Run("git push exceeds effects subset", func(t *testing.T) {
 		cfg := mkCfg("normal")
-		out := Evaluate(CommandRequest{Command: "git push --force origin main"}, cfg)
+		cfg.AllowRules[0].Effects = Effects(EffectNetwork | EffectFileWrite)
+		out := Evaluate(CommandRequest{Command: "git push origin main"}, cfg)
 		if out.Decision != DecisionHitl {
-			t.Errorf("git push --force = %v, want hitl (destructive outside effects)", out.Decision)
+			t.Errorf("git push = %v, want hitl (destructive outside effects)", out.Decision)
 		}
 	})
 

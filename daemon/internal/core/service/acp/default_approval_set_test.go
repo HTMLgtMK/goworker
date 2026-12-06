@@ -109,7 +109,14 @@ func TestDefaultApprovalSetWireAuthorization(t *testing.T) {
 				t.Fatal("unauthorized write mutated default")
 			}
 			if allowed {
-				for _, value := range []string{"", "accept_edits", "invalid"} {
+				if err := client.Call(ctx, defaultApprovalSetMethod, map[string]string{"approvalMode": "accept_edits"}, &result); err != nil || result.ApprovalMode != "accept_edits" {
+					t.Fatalf("accept_edits set = %#v, %v", result, err)
+				}
+				var current xgwprotocol.XSessionDefaultsGetResult
+				if err := client.Call(ctx, xgwprotocol.MethodSessionDefaultsGet, map[string]any{}, &current); err != nil || current.ApprovalMode != xgwprotocol.SessionApprovalModeAcceptEdits {
+					t.Fatalf("accept_edits get = %#v, %v", current, err)
+				}
+				for _, value := range []string{"", "invalid"} {
 					if err := client.Call(ctx, defaultApprovalSetMethod, map[string]string{"approvalMode": value}, &result); err == nil {
 						t.Fatalf("accepted invalid mode %q", value)
 					}
@@ -119,15 +126,14 @@ func TestDefaultApprovalSetWireAuthorization(t *testing.T) {
 						t.Fatalf("accepted invalid params %v", params)
 					}
 				}
-				var current xgwprotocol.XSessionDefaultsGetResult
-				if err := client.Call(ctx, xgwprotocol.MethodSessionDefaultsGet, map[string]any{}, &current); err != nil || current.ApprovalMode != xgwprotocol.SessionApprovalModeAuto {
+				if err := client.Call(ctx, xgwprotocol.MethodSessionDefaultsGet, map[string]any{}, &current); err != nil || current.ApprovalMode != xgwprotocol.SessionApprovalModeAcceptEdits {
 					t.Fatalf("get = %#v, %v", current, err)
 				}
 				source.err = errors.New("secret backend error")
 				if err := client.Call(ctx, defaultApprovalSetMethod, map[string]string{"approvalMode": "manual"}, &result); err == nil || strings.Contains(err.Error(), "secret backend error") {
 					t.Fatalf("backend failure leaked or accepted: %v", err)
 				}
-				if source.mode != session.ApprovalModeAuto {
+				if source.mode != session.ApprovalModeAcceptEdits {
 					t.Fatal("failed write mutated mode")
 				}
 			}

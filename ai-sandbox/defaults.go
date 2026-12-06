@@ -5,8 +5,8 @@ import (
 	"regexp"
 )
 
-// DefaultDeniedPatterns 是默认拒绝的命令模式。
-// 匹配的命令会被直接拦截，不经过用户确认。
+// DefaultDeniedPatterns lists legacy patterns for callers that explicitly choose
+// text matching. Default hard-deny rules are evaluated from the shell AST.
 var DefaultDeniedPatterns = []string{
 	`rm\s+(-rf?\s+)?/\s*$`,    // rm -rf /（根目录删除）
 	`:\(\)\s*\{`,              // fork bomb
@@ -20,24 +20,10 @@ var DefaultDeniedPatterns = []string{
 	`\|\s*sh\s*$`, // pipe to sh
 }
 
-// DefaultRiskyPatterns 是默认高风险命令模式。
-// 匹配的命令在 normal 模式下需要用户确认，在 strict 模式下直接拒绝。
-var DefaultRiskyPatterns = []string{
-	`rm\s+`,    // 删除
-	`mv\s+`,    // 移动
-	`dd\s+`,    // 磁盘操作
-	`>\s+\S`,   // 输出重定向到文件（不匹配 2>&1 这种 fd 复制）
-	`>>\s+\S`,  // 追加重定向
-	`\|`,       // 管道（可能链式执行）
-	`sudo\s+`,  // 提权
-	`chmod\s+`, // 改权限
-	`chown\s+`, // 改所有者
-	`kill\s+`,  // 杀进程
-	`shutdown`, // 关机
-	`reboot`,   // 重启
-	`init\s+0`, // 关机（init）
-	`init\s+6`, // 重启（init）
-}
+// DefaultRiskyPatterns contains no textual shell-structure heuristics. Built-in
+// command risks and shell structure are assessed from the parsed AST instead.
+// Explicitly configured risky patterns remain supported.
+var DefaultRiskyPatterns = []string{}
 
 // riskPatternDesc 给出默认风险模式的人类可读描述。
 var riskPatternDesc = map[string]string{
@@ -100,15 +86,6 @@ var riskPatternEffects = map[string]Effects{
 	`reboot`:   Effects(EffectProcessSpawn),
 	`init\s+0`: Effects(EffectProcessSpawn),
 	`init\s+6`: Effects(EffectProcessSpawn),
-}
-
-// builtinDevWritePattern 是内置的设备写保护规则。只有这一条规则享受伪设备豁免。
-const builtinDevWritePattern = `>\s*/dev/`
-
-// isBuiltinDevWritePattern 判断正则是否为内置的 `>\s*/dev/` 设备写保护规则。
-// 按正则源文本精确匹配，避免自定义的含 /dev/ deny 规则被误豁免。
-func isBuiltinDevWritePattern(p *regexp.Regexp) bool {
-	return p.String() == builtinDevWritePattern
 }
 
 // CompilePatterns 编译字符串模式列表为正则表达式列表。
