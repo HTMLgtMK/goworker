@@ -7,6 +7,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
@@ -66,33 +67,9 @@ func SessionUpdateFromDomain(update model.SessionUpdate) protocol.SessionUpdateB
 }
 
 // TokenToUpdate 把 agent 运行时 token 流映射为 ACP session/update。
+// 实现与 stdio worker 共用一份，避免两条 ACP 入口的字段语义漂移。
 func TokenToUpdate(token core.Token) protocol.SessionUpdateBody {
-	switch token.Type {
-	case core.TokenTypeThinking:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateAgentThoughtChunk,
-			Content:       &protocol.ContentBlock{Type: "text", Text: token.Content},
-		}
-	case core.TokenTypeToolCall:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateToolCall,
-			ToolCallID:    token.ToolCall.ID,
-			Title:         token.Content,
-			Status:        "pending",
-		}
-	case core.TokenTypeToolResult:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateToolCallUpdate,
-			ToolCallID:    token.ToolCallID,
-			Title:         token.Content,
-			Status:        "completed",
-		}
-	default:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateAgentMessageChunk,
-			Content:       &protocol.ContentBlock{Type: "text", Text: token.Content},
-		}
-	}
+	return acpworker.TokenToUpdate(token)
 }
 
 // availableCommandsUpdate 是 ACP available_commands_update 的透传载荷，

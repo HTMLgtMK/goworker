@@ -726,49 +726,84 @@ func TestListSessionsAndModesMapDomain(t *testing.T) {
 }
 
 func TestTokenToUpdateMapping(t *testing.T) {
-	cases := []struct {
-		name  string
-		token core.Token
-		want  protocol.SessionUpdateBody
-	}{
-		{
-			name:  "thinking",
-			token: core.Token{Type: core.TokenTypeThinking, Content: "hmm"},
-			want: protocol.SessionUpdateBody{SessionUpdate: protocol.UpdateAgentThoughtChunk,
-				Content: &protocol.ContentBlock{Type: "text", Text: "hmm"}},
-		},
-		{
-			name:  "tool_call",
-			token: core.Token{Type: core.TokenTypeToolCall, Content: "bash(ls)", ToolCall: core.ToolCall{ID: "t1"}},
-			want: protocol.SessionUpdateBody{SessionUpdate: protocol.UpdateToolCall,
-				ToolCallID: "t1", Title: "bash(ls)", Status: "pending"},
-		},
-		{
-			name:  "tool_result",
-			token: core.Token{Type: core.TokenTypeToolResult, Content: "ok", ToolCallID: "t1"},
-			want: protocol.SessionUpdateBody{SessionUpdate: protocol.UpdateToolCallUpdate,
-				ToolCallID: "t1", Title: "ok", Status: "completed"},
-		},
-		{
-			name:  "text",
-			token: core.Token{Type: core.TokenTypeText, Content: "hi"},
-			want: protocol.SessionUpdateBody{SessionUpdate: protocol.UpdateAgentMessageChunk,
-				Content: &protocol.ContentBlock{Type: "text", Text: "hi"}},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := TokenToUpdate(tc.token)
-			if got.SessionUpdate != tc.want.SessionUpdate || got.ToolCallID != tc.want.ToolCallID ||
-				got.Title != tc.want.Title || got.Status != tc.want.Status {
-				t.Fatalf("got %+v, want %+v", got, tc.want)
-			}
-			if (got.Content == nil) != (tc.want.Content == nil) ||
-				(got.Content != nil && *got.Content != *tc.want.Content) {
-				t.Fatalf("content = %+v, want %+v", got.Content, tc.want.Content)
-			}
+	t.Run("thinking", func(t *testing.T) {
+		got := TokenToUpdate(core.Token{Type: core.TokenTypeThinking, Content: "hmm"})
+		if got.SessionUpdate != protocol.UpdateAgentThoughtChunk {
+			t.Fatalf("sessionUpdate = %q, want %q", got.SessionUpdate, protocol.UpdateAgentThoughtChunk)
+		}
+		want := protocol.ContentBlock{Type: "text", Text: "hmm"}
+		if got.Content == nil || *got.Content != want {
+			t.Fatalf("content = %+v, want %+v", got.Content, want)
+		}
+	})
+	t.Run("text", func(t *testing.T) {
+		got := TokenToUpdate(core.Token{Type: core.TokenTypeText, Content: "hi"})
+		if got.SessionUpdate != protocol.UpdateAgentMessageChunk {
+			t.Fatalf("sessionUpdate = %q, want %q", got.SessionUpdate, protocol.UpdateAgentMessageChunk)
+		}
+		want := protocol.ContentBlock{Type: "text", Text: "hi"}
+		if got.Content == nil || *got.Content != want {
+			t.Fatalf("content = %+v, want %+v", got.Content, want)
+		}
+	})
+	t.Run("tool_call", func(t *testing.T) {
+		got := TokenToUpdate(core.Token{
+			Type:    core.TokenTypeToolCall,
+			Content: "bash(ls)",
+			ToolCall: core.ToolCall{
+				ID:       "t1",
+				Function: core.ToolCallFunction{Name: "bash", Arguments: `{"command":"ls"}`},
+			},
 		})
+		fields := decodeUpdateRaw(t, got)
+		if fields["sessionUpdate"] != protocol.UpdateToolCall {
+			t.Errorf("sessionUpdate = %v, want %s", fields["sessionUpdate"], protocol.UpdateToolCall)
+		}
+		if fields["toolCallId"] != "t1" {
+			t.Errorf("toolCallId = %v, want t1", fields["toolCallId"])
+		}
+		if fields["title"] != "bash" {
+			t.Errorf("title = %v, want bare tool name bash", fields["title"])
+		}
+		if fields["status"] != "in_progress" {
+			t.Errorf("status = %v, want in_progress", fields["status"])
+		}
+		input, ok := fields["rawInput"].(map[string]any)
+		if !ok || input["command"] != "ls" {
+			t.Errorf("rawInput = %v, want object {command: ls}", fields["rawInput"])
+		}
+	})
+	t.Run("tool_result", func(t *testing.T) {
+		got := TokenToUpdate(core.Token{Type: core.TokenTypeToolResult, Content: "ok", ToolCallID: "t1"})
+		fields := decodeUpdateRaw(t, got)
+		if fields["sessionUpdate"] != protocol.UpdateToolCallUpdate {
+			t.Errorf("sessionUpdate = %v, want %s", fields["sessionUpdate"], protocol.UpdateToolCallUpdate)
+		}
+		if fields["toolCallId"] != "t1" {
+			t.Errorf("toolCallId = %v, want t1", fields["toolCallId"])
+		}
+		if _, has := fields["title"]; has {
+			t.Errorf("tool result carries title %v, want none", fields["title"])
+		}
+		if fields["rawOutput"] != "ok" {
+			t.Errorf("rawOutput = %v, want ok", fields["rawOutput"])
+		}
+		if fields["status"] != "completed" {
+			t.Errorf("status = %v, want completed", fields["status"])
+		}
+	})
+}
+
+func decodeUpdateRaw(t *testing.T, body protocol.SessionUpdateBody) map[string]any {
+	t.Helper()
+	if len(body.Raw) == 0 {
+		t.Fatalf("update body has no Raw payload: %+v", body)
 	}
+	var fields map[string]any
+	if err := json.Unmarshal(body.Raw, &fields); err != nil {
+		t.Fatalf("unmarshal update raw: %v", err)
+	}
+	return fields
 }
 
 // TestRememberClearsStaleReadOnlyMark 回归 MEDIUM-2：先以归档身份进入只读集合、

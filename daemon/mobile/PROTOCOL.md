@@ -524,8 +524,15 @@ per-seq 事件后逐条下行，与实时流形状完全一致。
 
 | 方法/通知 | 说明 |
 |---|---|
-| `session/update`（通知） | 流式增量：`agent_message_chunk` / `agent_thought_chunk`（thinking）/ `tool_call` / `tool_call_update`（状态 pending→completed） |
+| `session/update`（通知） | 流式增量：`agent_message_chunk` / `agent_thought_chunk`（thinking）/ `tool_call` / `tool_call_update`（状态 in_progress→completed） |
 | `session/request_permission`（请求） | params 含 `sessionId` / `toolCall` / `options[{optionId,...}]`；客户端弹对话框，返回选中的 optionId；超时/取消一律按拒绝语义 |
+
+**工具调用事件（`session/update`）**
+
+- `tool_call`：`title` 只放工具 function name（设备工具保留 `sys_` 前缀，如 `sys_search_poi`），不拼接参数；调用参数走 `rawInput`——合法 JSON 对象内嵌为对象，其余原样字符串，无参数时省略；`status` 为 `in_progress`。
+- `tool_call_update`：不携带 `title`（客户端保留 `tool_call` 阶段的工具名）；结果文本走 `rawOutput` 字符串；`status` 为 `completed`。后续状态变化只带 `status`。
+- 客户端用 `toolCallId` 关联调用与结果，用 `title` 展示工具名；不要从 `title` 解析参数或结果。实时流与 `session/load` 历史回放的字段形状一致。
+- `completed` 只表示工具执行结束，不代表业务成功：执行错误也会以文本结果返回。
 
 `session/request_permission` 支持 goworker 扩展反馈：在现有 `reject_once` 选项的
 selected outcome 中附带字符串 `content`，例如：
