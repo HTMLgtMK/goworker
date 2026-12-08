@@ -15,7 +15,7 @@ import (
 	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/middlewares"
 	"github.com/tinguo/goworker/ai-runtime/session"
-	"github.com/tinguo/goworker/ai-sandbox"
+	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
 
 // Session 管理会话状态与 Run、Compact、流式输出和历史写入。
@@ -689,7 +689,7 @@ func stripMemoryBlocks(msgs []core.Message) []core.Message {
 // buildSystemPrompt 生成系统提示词。
 func (s *Session) buildSystemPrompt(cfg *runtimeconfig.Config, tools []core.Tool) string {
 	var b strings.Builder
-	b.WriteString("You are a coding assistant with tool access.\n")
+	b.WriteString("You are a general assistant with tool access.\n")
 	b.WriteString("Use tools when you need to explore, run commands, or modify files.\n")
 	b.WriteString("Think step by step. After getting tool results, continue reasoning.\n")
 	b.WriteString("When you have enough info, provide a complete answer.\n\n")

@@ -4,7 +4,6 @@
 package service
 
 import (
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/session"
+	"github.com/tinguo/goworker/daemon/internal/core/acpmapping"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
@@ -441,54 +441,17 @@ func roundUpdates(round []core.Message) []model.SessionUpdate {
 	return out
 }
 
-// acpToolCall 是 tool_call 的 Raw 透传载荷：rawInput 需在对象/字符串间混型，
-// SessionUpdateBody 的类型化字段表达不了，整体经 Raw 透传（同
-// availableCommandsUpdateBody 模式）。
-type acpToolCall struct {
-	SessionUpdate string `json:"sessionUpdate"`
-	ToolCallID    string `json:"toolCallId"`
-	Title         string `json:"title,omitempty"`
-	Status        string `json:"status,omitempty"`
-	// RawInput 是调用参数：合法 JSON 原样内嵌为对象（mapping 可从中提取
-	// path/pattern 作副标题），否则退化为字符串（formatToolRawInput 两者都能展示）。
-	RawInput any `json:"rawInput,omitempty"`
-}
-
-// acpToolCallUpdate 是 tool_call_update 的 Raw 透传载荷：输出文本走 rawOutput——
-// mapping 在没有 content 数组时以 rawOutput 作折叠内容来源（字符串分支，
-// formatRawToolOutput）。
-type acpToolCallUpdate struct {
-	SessionUpdate string `json:"sessionUpdate"`
-	ToolCallID    string `json:"toolCallId"`
-	Status        string `json:"status,omitempty"`
-	RawOutput     string `json:"rawOutput,omitempty"`
-}
-
 // toolCallBody 构造一条 tool_call 透传体；空 call id 无法与 tool 结果配对，跳过。
-// 这些字段 json.Marshal 不会失败（失败即跳过该条，与 availableCommandsUpdateBody
-// 同策略）。
+// 字段形状由 acpmapping.ToolCallRaw 统一（与 live 路径同一份实现）。
 func toolCallBody(tc core.ToolCall) (model.SessionUpdate, bool) {
 	if tc.ID == "" {
 		return model.SessionUpdate{}, false
 	}
-	// title 与 live 路径同构（name(args)）：webview 的 generic 分支渲染
-	// "tool · <name>"，args 收进折叠区；不报 kind（枚举是语义描述，不为
-	// 渲染门控撒谎——折叠由 SDK 按输出长度判定）。
-	title := tc.Function.Name
-	if args := tc.Function.Arguments; args != "" {
-		title = fmt.Sprintf("%s(%s)", title, args)
-	}
-	data, err := json.Marshal(acpToolCall{
-		SessionUpdate: model.SessionUpdateToolCall,
-		ToolCallID:    tc.ID,
-		Title:         title,
-		Status:        "in_progress",
-		RawInput:      rawInputValue(tc.Function.Arguments),
-	})
-	if err != nil {
+	raw, ok := acpmapping.ToolCallRaw(tc)
+	if !ok {
 		return model.SessionUpdate{}, false
 	}
-	return model.SessionUpdate{Raw: data}, true
+	return model.SessionUpdate{Raw: raw}, true
 }
 
 // toolCallUpdateBody 构造一条 tool_call_update 透传体（status=completed，输出文本
@@ -497,29 +460,11 @@ func toolCallUpdateBody(id, output string) (model.SessionUpdate, bool) {
 	if id == "" {
 		return model.SessionUpdate{}, false
 	}
-	data, err := json.Marshal(acpToolCallUpdate{
-		SessionUpdate: model.SessionUpdateToolCallUpdate,
-		ToolCallID:    id,
-		Status:        "completed",
-		RawOutput:     output,
-	})
-	if err != nil {
+	raw, ok := acpmapping.ToolUpdateRaw(id, output)
+	if !ok {
 		return model.SessionUpdate{}, false
 	}
-	return model.SessionUpdate{Raw: data}, true
-}
-
-// rawInputValue 把调用参数包装成 SDK 友好的形状：合法 JSON 内嵌为对象，其余退化
-// 为字符串；空串返回 nil（omitempty 下省略字段）。
-func rawInputValue(args string) any {
-	args = strings.TrimSpace(args)
-	if args == "" {
-		return nil
-	}
-	if json.Valid([]byte(args)) {
-		return json.RawMessage(args)
-	}
-	return args
+	return model.SessionUpdate{Raw: raw}, true
 }
 
 // truncateTitle 把内容折叠为单行并按 rune 截断，超长补 …（规则对齐 session 包

@@ -22,6 +22,7 @@ import (
 	"github.com/tinguo/goworker/ai-runtime/reviewer"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-sandbox"
+	"github.com/tinguo/goworker/daemon/internal/core/acpmapping"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
@@ -176,7 +177,7 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 			rep.MessageChunk(sessionID, text)
 		},
 		EmitToken: func(token core.Token) {
-			rep.Update(sessionID, TokenToUpdate(token))
+			rep.Update(sessionID, acpmapping.TokenToUpdate(token))
 		},
 		// HITL 经 ACP 授权请求回传提交方（dispatcher 侧按 worker 的 on_permission
 		// 策略决定是自动放行还是转给订阅者）。决策失败一律拒绝，见 DecideViaACP。
@@ -199,38 +200,6 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 		return "", err
 	}
 	return protocol.StopEndTurn, nil
-}
-
-// TokenToUpdate 把结构化 runtime token 映射为 ACP session/update 的唯一映射：
-// stdio worker（acpWorker）与主会话 ACP 前端（core/service/acp 的 FrontendHandler）
-// 两处共用，保证两条 ACP 入口的工具生命周期/思考/正文渲染一致。
-func TokenToUpdate(token core.Token) protocol.SessionUpdateBody {
-	switch token.Type {
-	case core.TokenTypeThinking:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateAgentThoughtChunk,
-			Content:       &protocol.ContentBlock{Type: "text", Text: token.Content},
-		}
-	case core.TokenTypeToolCall:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateToolCall,
-			ToolCallID:    token.ToolCall.ID,
-			Title:         token.Content,
-			Status:        "pending",
-		}
-	case core.TokenTypeToolResult:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateToolCallUpdate,
-			ToolCallID:    token.ToolCallID,
-			Title:         token.Content,
-			Status:        "completed",
-		}
-	default:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateAgentMessageChunk,
-			Content:       &protocol.ContentBlock{Type: "text", Text: token.Content},
-		}
-	}
 }
 
 // statusError 生成 -32000 RPC 错误（protocol.Conn 会识别 *RPCError）。

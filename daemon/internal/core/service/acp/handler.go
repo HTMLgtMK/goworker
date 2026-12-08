@@ -15,6 +15,7 @@ import (
 	"github.com/tinguo/goworker/ai-runtime/session"
 	aisession "github.com/tinguo/goworker/ai-session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
+	"github.com/tinguo/goworker/daemon/internal/core/acpmapping"
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
@@ -729,7 +730,7 @@ func (h *FrontendHandler) Prompt(ctx context.Context, sessionID string, prompt [
 		FrontendContext: model.FrontendContext{
 			Writer: output.Write,
 			EmitToken: func(token core.Token) {
-				reporter.Update(sessionID, TokenToUpdate(token))
+				reporter.Update(sessionID, acpmapping.TokenToUpdate(token))
 			},
 			Decide:      model.DecideViaACP(ctx, reporter, sessionID),
 			ToolSource:  h.deviceToolSource(sessionID),

@@ -434,10 +434,10 @@ func TestAgentPlugin_CurrentSessionHistoryReplaysRoundsWithToolPairing(t *testin
 		}
 	}
 
-	// tool_call：title=name(args)（与 live 路径同构）、status=in_progress、rawInput 合法 JSON 内嵌为对象
+	// tool_call：title 只放工具名、status=in_progress、rawInput 合法 JSON 内嵌为对象
 	call1 := rawBodyFields(t, got[1])
-	if call1["toolCallId"] != "call_1" || call1["title"] != "read_file({\"path\":\"a.go\"})" || call1["status"] != "in_progress" {
-		t.Errorf("history[1] = %v, want call_1/read_file(args)/in_progress", call1)
+	if call1["toolCallId"] != "call_1" || call1["title"] != "read_file" || call1["status"] != "in_progress" {
+		t.Errorf("history[1] = %v, want call_1/read_file/in_progress", call1)
 	}
 	if _, has := call1["kind"]; has {
 		t.Errorf("history[1] carries kind %v, want none (kind is semantic, folding is length-driven)", call1["kind"])
@@ -448,8 +448,8 @@ func TestAgentPlugin_CurrentSessionHistoryReplaysRoundsWithToolPairing(t *testin
 	}
 	// 非法 JSON 参数退化为字符串透传
 	call2 := rawBodyFields(t, got[2])
-	if call2["toolCallId"] != "call_2" || call2["title"] != "grep(not-json)" || call2["status"] != "in_progress" {
-		t.Errorf("history[2] = %v, want call_2/grep(args)/in_progress", call2)
+	if call2["toolCallId"] != "call_2" || call2["title"] != "grep" || call2["status"] != "in_progress" {
+		t.Errorf("history[2] = %v, want call_2/grep/in_progress", call2)
 	}
 	if call2["rawInput"] != "not-json" {
 		t.Errorf("history[2].rawInput = %v, want string not-json", call2["rawInput"])

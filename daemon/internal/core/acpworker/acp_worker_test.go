@@ -157,24 +157,6 @@ func errorsAsRPC(err error, target *protocol.RPCError) bool {
 	return false
 }
 
-func TestTokenToUpdate_PreservesToolCallCorrelation(t *testing.T) {
-	call := TokenToUpdate(core.Token{
-		Type:     core.TokenTypeToolCall,
-		Content:  "bash(\"echo ok\")",
-		ToolCall: core.ToolCall{ID: "call_1"},
-	})
-	result := TokenToUpdate(core.Token{
-		Type: core.TokenTypeToolResult, Content: "ok", ToolCallID: "call_1",
-	})
-
-	if call.ToolCallID != "call_1" {
-		t.Errorf("tool call ID = %q, want call_1", call.ToolCallID)
-	}
-	if result.ToolCallID != call.ToolCallID {
-		t.Errorf("tool result ID = %q, want %q", result.ToolCallID, call.ToolCallID)
-	}
-}
-
 func TestACPWorker_SessionSecurityStoreFactoryPersistsScopedRules(t *testing.T) {
 	store, err := runtimesession.Open(t.TempDir())
 	if err != nil {
@@ -264,21 +246,5 @@ func TestACPWorker_WithoutSecurityStoreDoesNotPersistAllowAlways(t *testing.T) {
 	}
 	if len(runtimeCfg.Sandbox.AllowRules) != 0 || len(runtimeCfg.Sandbox.ToolAllowRules) != 0 {
 		t.Fatalf("worker wrote process-local config instead of session storage: %+v", runtimeCfg.Sandbox)
-	}
-}
-
-// Compile-time alignment: every user-visible core token maps to an ACP update.
-func TestTokenToUpdate_Types(t *testing.T) {
-	cases := map[string]string{
-		core.TokenTypeText:       protocol.UpdateAgentMessageChunk,
-		core.TokenTypeThinking:   protocol.UpdateAgentThoughtChunk,
-		core.TokenTypeToolCall:   protocol.UpdateToolCall,
-		core.TokenTypeToolResult: protocol.UpdateToolCallUpdate,
-	}
-	for tokenType, want := range cases {
-		body := TokenToUpdate(core.Token{Type: tokenType, Content: "x"})
-		if body.SessionUpdate != want {
-			t.Errorf("token type %s → %q, want %q", tokenType, body.SessionUpdate, want)
-		}
 	}
 }
