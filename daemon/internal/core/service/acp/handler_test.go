@@ -15,6 +15,7 @@ import (
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
+	"github.com/tinguo/goworker/daemon/internal/core/acpmapping"
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
@@ -727,7 +728,7 @@ func TestListSessionsAndModesMapDomain(t *testing.T) {
 
 func TestTokenToUpdateMapping(t *testing.T) {
 	t.Run("thinking", func(t *testing.T) {
-		got := TokenToUpdate(core.Token{Type: core.TokenTypeThinking, Content: "hmm"})
+		got := acpmapping.TokenToUpdate(core.Token{Type: core.TokenTypeThinking, Content: "hmm"})
 		if got.SessionUpdate != protocol.UpdateAgentThoughtChunk {
 			t.Fatalf("sessionUpdate = %q, want %q", got.SessionUpdate, protocol.UpdateAgentThoughtChunk)
 		}
@@ -737,7 +738,7 @@ func TestTokenToUpdateMapping(t *testing.T) {
 		}
 	})
 	t.Run("text", func(t *testing.T) {
-		got := TokenToUpdate(core.Token{Type: core.TokenTypeText, Content: "hi"})
+		got := acpmapping.TokenToUpdate(core.Token{Type: core.TokenTypeText, Content: "hi"})
 		if got.SessionUpdate != protocol.UpdateAgentMessageChunk {
 			t.Fatalf("sessionUpdate = %q, want %q", got.SessionUpdate, protocol.UpdateAgentMessageChunk)
 		}
@@ -747,7 +748,7 @@ func TestTokenToUpdateMapping(t *testing.T) {
 		}
 	})
 	t.Run("tool_call", func(t *testing.T) {
-		got := TokenToUpdate(core.Token{
+		got := acpmapping.TokenToUpdate(core.Token{
 			Type:    core.TokenTypeToolCall,
 			Content: "bash(ls)",
 			ToolCall: core.ToolCall{
@@ -774,7 +775,7 @@ func TestTokenToUpdateMapping(t *testing.T) {
 		}
 	})
 	t.Run("tool_result", func(t *testing.T) {
-		got := TokenToUpdate(core.Token{Type: core.TokenTypeToolResult, Content: "ok", ToolCallID: "t1"})
+		got := acpmapping.TokenToUpdate(core.Token{Type: core.TokenTypeToolResult, Content: "ok", ToolCallID: "t1"})
 		fields := decodeUpdateRaw(t, got)
 		if fields["sessionUpdate"] != protocol.UpdateToolCallUpdate {
 			t.Errorf("sessionUpdate = %v, want %s", fields["sessionUpdate"], protocol.UpdateToolCallUpdate)

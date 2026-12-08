@@ -14,7 +14,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/session"
-	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
+	"github.com/tinguo/goworker/daemon/internal/core/acpmapping"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
@@ -442,12 +442,12 @@ func roundUpdates(round []core.Message) []model.SessionUpdate {
 }
 
 // toolCallBody 构造一条 tool_call 透传体；空 call id 无法与 tool 结果配对，跳过。
-// 字段形状由 acpworker.ToolCallRaw 统一（与 live 路径同一份实现）。
+// 字段形状由 acpmapping.ToolCallRaw 统一（与 live 路径同一份实现）。
 func toolCallBody(tc core.ToolCall) (model.SessionUpdate, bool) {
 	if tc.ID == "" {
 		return model.SessionUpdate{}, false
 	}
-	raw, ok := acpworker.ToolCallRaw(tc)
+	raw, ok := acpmapping.ToolCallRaw(tc)
 	if !ok {
 		return model.SessionUpdate{}, false
 	}
@@ -460,7 +460,7 @@ func toolCallUpdateBody(id, output string) (model.SessionUpdate, bool) {
 	if id == "" {
 		return model.SessionUpdate{}, false
 	}
-	raw, ok := acpworker.ToolUpdateRaw(id, output)
+	raw, ok := acpmapping.ToolUpdateRaw(id, output)
 	if !ok {
 		return model.SessionUpdate{}, false
 	}

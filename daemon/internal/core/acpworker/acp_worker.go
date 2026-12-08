@@ -6,12 +6,10 @@ package acpworker
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +22,7 @@ import (
 	"github.com/tinguo/goworker/ai-runtime/reviewer"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-sandbox"
+	"github.com/tinguo/goworker/daemon/internal/core/acpmapping"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
@@ -178,7 +177,7 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 			rep.MessageChunk(sessionID, text)
 		},
 		EmitToken: func(token core.Token) {
-			rep.Update(sessionID, TokenToUpdate(token))
+			rep.Update(sessionID, acpmapping.TokenToUpdate(token))
 		},
 		// HITL 经 ACP 授权请求回传提交方（dispatcher 侧按 worker 的 on_permission
 		// 策略决定是自动放行还是转给订阅者）。决策失败一律拒绝，见 DecideViaACP。
@@ -201,99 +200,6 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 		return "", err
 	}
 	return protocol.StopEndTurn, nil
-}
-
-// TokenToUpdate 把结构化 runtime token 映射为 ACP session/update 的唯一映射：
-// stdio worker（acpWorker）与主会话 ACP 前端（core/service/acp 的 FrontendHandler）
-// 两处共用，保证两条 ACP 入口的工具生命周期/思考/正文渲染一致。
-func TokenToUpdate(token core.Token) protocol.SessionUpdateBody {
-	switch token.Type {
-	case core.TokenTypeThinking:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateAgentThoughtChunk,
-			Content:       &protocol.ContentBlock{Type: "text", Text: token.Content},
-		}
-	case core.TokenTypeToolCall:
-		raw, ok := ToolCallRaw(token.ToolCall)
-		if !ok {
-			return protocol.SessionUpdateBody{}
-		}
-		return protocol.SessionUpdateBody{Raw: raw}
-	case core.TokenTypeToolResult:
-		raw, ok := ToolUpdateRaw(token.ToolCallID, token.Content)
-		if !ok {
-			return protocol.SessionUpdateBody{}
-		}
-		return protocol.SessionUpdateBody{Raw: raw}
-	default:
-		return protocol.SessionUpdateBody{
-			SessionUpdate: protocol.UpdateAgentMessageChunk,
-			Content:       &protocol.ContentBlock{Type: "text", Text: token.Content},
-		}
-	}
-}
-
-// acpToolCall 是 tool_call 的透传载荷。title 只放工具名，参数走 rawInput；
-// 合法 JSON 对象原样内嵌，客户端按对象读取。
-type acpToolCall struct {
-	SessionUpdate string `json:"sessionUpdate"`
-	ToolCallID    string `json:"toolCallId"`
-	Title         string `json:"title,omitempty"`
-	Status        string `json:"status,omitempty"`
-	RawInput      any    `json:"rawInput,omitempty"`
-}
-
-// acpToolCallUpdate 是 tool_call_update 的透传载荷。输出走 rawOutput；title
-// 不填，客户端更新已有调用时保留 tool_call 里的工具名。
-type acpToolCallUpdate struct {
-	SessionUpdate string `json:"sessionUpdate"`
-	ToolCallID    string `json:"toolCallId"`
-	Status        string `json:"status,omitempty"`
-	RawOutput     string `json:"rawOutput,omitempty"`
-}
-
-// ToolCallRaw 构造 tool_call 的 Raw 载荷。live（TokenToUpdate）与历史重放
-// （plugins/agent）共用这一份，避免两条路径的字段语义漂移。
-func ToolCallRaw(tc core.ToolCall) (json.RawMessage, bool) {
-	data, err := json.Marshal(acpToolCall{
-		SessionUpdate: protocol.UpdateToolCall,
-		ToolCallID:    tc.ID,
-		Title:         tc.Function.Name,
-		Status:        "in_progress",
-		RawInput:      rawInputValue(tc.Function.Arguments),
-	})
-	if err != nil {
-		return nil, false
-	}
-	return data, true
-}
-
-// ToolUpdateRaw 构造 tool_call_update 的 Raw 载荷（status=completed，输出文本
-// 走 rawOutput）。与 ToolCallRaw 同理，live 与历史重放共用。
-func ToolUpdateRaw(toolCallID, output string) (json.RawMessage, bool) {
-	data, err := json.Marshal(acpToolCallUpdate{
-		SessionUpdate: protocol.UpdateToolCallUpdate,
-		ToolCallID:    toolCallID,
-		Status:        "completed",
-		RawOutput:     output,
-	})
-	if err != nil {
-		return nil, false
-	}
-	return data, true
-}
-
-// rawInputValue 把调用参数包装成客户端友好的形状：合法 JSON 对象内嵌为对象，
-// 其余退化为字符串；空串省略字段。
-func rawInputValue(args string) any {
-	args = strings.TrimSpace(args)
-	if args == "" {
-		return nil
-	}
-	if json.Valid([]byte(args)) && strings.HasPrefix(args, "{") {
-		return json.RawMessage(args)
-	}
-	return args
 }
 
 // statusError 生成 -32000 RPC 错误（protocol.Conn 会识别 *RPCError）。
