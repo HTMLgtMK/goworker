@@ -19,6 +19,13 @@ func WithMaxIterations(n int) Option {
 	}
 }
 
+// WithModelInputPreparer configures the optional per-request input preparation stage.
+func WithModelInputPreparer(preparer core.ModelInputPreparer) Option {
+	return func(a *Agent) {
+		a.modelInputPreparer = preparer
+	}
+}
+
 // NewAgent uses the assembled tool identities for policy and execution.
 func NewAgent(provider core.Provider, systemPrompt string, set *core.ToolSet, mws []core.Middleware, opts ...Option) *Agent {
 	var err error
@@ -48,6 +55,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 	}
 	a.fireMiddlewareEvent(&core.BeforeAgentEvent{Ctx: ctx, Input: input})
 	messages := a.buildMessages(history, input)
+	inputMsgID := messages[len(messages)-1].MsgID
 
 	ch := make(chan core.Token)
 	msgCh := make(chan []core.Message, 1)
@@ -63,13 +71,13 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 		}()
 
 		for iter := 0; iter < a.maxIterations; iter++ {
-			bmEv := &core.BeforeModelEvent{Ctx: ctx, Iteration: iter, History: messages, Input: input}
+			bmEv := &core.BeforeModelEvent{Ctx: ctx, Iteration: iter, History: messages, Input: input, InputMsgID: inputMsgID}
 			a.fireMiddlewareEvent(bmEv)
-			// 压缩等 middleware 可能整体替换 History —— 发请求前回读，无替换时等价于原值
-			messages = bmEv.History
+			prepared := a.prepareModelInput(bmEv)
+			messages = prepared.History
 			req := &core.ChatRequest{
 				Model:    a.provider.Model(),
-				Messages: messages,
+				Messages: prepared.RequestMessages,
 				Tools:    a.toolSet.Definitions(),
 			}
 
@@ -184,6 +192,17 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 	return ch, msgCh, nil
 }
 
+func (a *Agent) prepareModelInput(ev *core.BeforeModelEvent) core.PreparedModelInput {
+	prepared := core.PreparedModelInput{History: ev.History}
+	if a.modelInputPreparer != nil {
+		prepared = a.modelInputPreparer.PrepareModel(ev)
+	}
+	if prepared.RequestMessages == nil {
+		prepared.RequestMessages = prepared.History
+	}
+	return prepared
+}
+
 // chat 发起一次模型调用：优先走流式 —— thinking/text 增量即时透传给前端，
 // tool_calls 分片由 provider 在流结束时重组为完整响应；provider 不支持流式
 // （返回错误，如 anthropic 当前桩实现）则回退非流式。流式中断（ctx 取消）或
@@ -292,7 +311,7 @@ func (a *Agent) buildMessages(history []core.Message, input string) []core.Messa
 	sp := a.systemPrompt
 	msgs = append(msgs, core.Message{Role: "system", Content: sp})
 	msgs = append(msgs, history...)
-	msgs = append(msgs, core.Message{Role: "user", Content: input})
+	msgs = append(msgs, core.Message{Role: "user", Content: input, MsgID: core.NewMsgID()})
 	return msgs
 }
 

@@ -5,10 +5,9 @@ import (
 	"testing"
 
 	"github.com/tinguo/goworker/ai-core/core"
-	"github.com/tinguo/goworker/ai-runtime/middlewares"
 )
 
-// SDK 展示层 helper 的单元测试：消息描述、文本截断、记忆块过滤。
+// SDK 展示层 helper 的单元测试：消息描述、文本截断。
 
 func TestDescribeMessage_ToolCallExpandsName(t *testing.T) {
 	m := core.Message{
@@ -48,23 +47,5 @@ func TestTruncate(t *testing.T) {
 	}
 	if got := Truncate("x", 0); got != "x" {
 		t.Errorf("Truncate n=0 should not Truncate: %q", got)
-	}
-}
-
-func TestStripMemoryBlocks(t *testing.T) {
-	msgs := []core.Message{
-		{Role: "system", Content: middlewares.MemoryBlockPrefix + " 来自之前的会话，仅供参考"},
-		{Role: "user", Content: "hi"},
-		{Role: "system", Content: "压缩摘要：上次任务状态"}, // 普通 system 消息不受影响
-	}
-	got := stripMemoryBlocks(msgs)
-	if len(got) != 2 {
-		t.Fatalf("got %d messages, want 2 (%+v)", len(got), got)
-	}
-	if got[0].Role != "user" || got[0].Content != "hi" {
-		t.Errorf("user message lost: %+v", got[0])
-	}
-	if got[1].Content != "压缩摘要：上次任务状态" {
-		t.Errorf("non-memory system message should survive: %+v", got[1])
 	}
 }

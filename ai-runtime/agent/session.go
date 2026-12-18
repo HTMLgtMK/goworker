@@ -196,7 +196,10 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	mws := s.buildMiddlewareChain(cb, provider, sandboxCfg, cfg, decisions, errCap, policy, reviewer, policyEnabled, securitySnapshot.ApprovalMode == session.ApprovalModeAuto || securitySnapshot.ApprovalMode == session.ApprovalModeAcceptEdits, toolSet)
 	systemPrompt := s.buildSystemPrompt(cfg, tools)
 
-	opts := []coreagent.Option{coreagent.WithMaxIterations(cfg.LLM.MaxIterations)}
+	opts := []coreagent.Option{
+		coreagent.WithMaxIterations(cfg.LLM.MaxIterations),
+		coreagent.WithModelInputPreparer(s.newModelInputPreparer(provider, cfg)),
+	}
 	agent := coreagent.NewAgent(provider, systemPrompt, toolSet, mws, opts...)
 
 	// agentCtx 不设硬超时：多轮 tool call 总耗时不可控，5 分钟硬超时只会在工具循环
@@ -224,14 +227,12 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	}
 	s.streamTokens(cfg, cb, agentCtx, tokenCh, decisions)
 
-	// 保存对话历史（剔除首条 system prompt + memory 注入的记忆提醒块）。
-	// 记忆块只服务本次 run 的注入，若漏进 STM：下次 run 会重发它、检查点会把
-	// 它当对话内容固化（自指污染）—— 必须过滤掉。
+	// 保存对话历史；请求准备阶段的临时上下文不会写入 History。
 	messages := <-msgCh
 	// 等待 msgCh 与 agent goroutine 的发送建立 happens-before，确保错误捕获可见。
 	runErr := errCap.captured()
 	if len(messages) > 1 {
-		conv2 := stripMemoryBlocks(messages[1:]) // messages[0] 是 system prompt
+		conv2 := messages[1:] // messages[0] 是 system prompt
 		if s.deps.Store == nil {
 			// 纯内存模式：保持旧行为。内存 conversation 即事实源，RunCompleted 记 Persisted=true。
 			s.mu.Lock()
@@ -400,8 +401,7 @@ func sessionRuleEffects(names []string) (sandbox.Effects, bool) {
 	return effects, true
 }
 
-// buildMiddlewareChain 组装中间件；HITL 放在链尾，审批前的参数修改由其他 hook 完成。
-// memory 在 compression 前以便按注入后的历史计量；错误捕获读取 AfterAgentEvent.Err。
+// buildMiddlewareChain 组装普通中间件；HITL 放在链尾，审批前的参数修改由其他 hook 完成。
 func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, sandboxCfg *sandbox.Config, cfg *runtimeconfig.Config, decisions chan hitl.Decision, errCap *runErrorCapture, policy sandbox.PolicySnapshot, autoReviewer middlewares.AutoReviewer, policyEnabled, autoMode bool, toolSet *core.ToolSet) []core.Middleware {
 	publish := func(event string, data any) {
 		if cb.Publish != nil {
@@ -446,18 +446,7 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 	iterationMw := middlewares.NewIterationMiddleware(func() {
 		publish(runtimeconfig.EventIteration, nil)
 	})
-	// compress：自动压缩，protectSystem=true —— 保护本轮注入的系统提示
-	compressMw := middlewares.NewCompressionMiddleware(
-		s.newCompressor(provider, cfg, true),
-		contextWindow(cfg),
-		cfg.LLM.CompressAt,
-	)
-
 	mws := []core.Middleware{usageMw, iterationMw}
-	if s.deps.Memory != nil {
-		memMw := middlewares.NewMemoryMiddleware(&memoryClientAdapter{s.deps.Memory}, cfg.Memory, contextWindow(cfg))
-		mws = append(mws, memMw)
-	}
 	// Title updates outlive a run and use the host's session event publisher.
 	if s.deps.TitleStore != nil && provider != nil {
 		once := s.deps.TitleOnce
@@ -467,7 +456,17 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 		mws = append(mws, middlewares.NewTitleMiddleware(s.deps.TitleStore, once, provider, cfg, s.deps.SessionEvent))
 	}
 	// The policy must see the final arguments immediately before dispatch.
-	return append(mws, compressMw, errCap, hitlMw)
+	return append(mws, errCap, hitlMw)
+}
+
+func (s *Session) newModelInputPreparer(provider core.Provider, cfg *runtimeconfig.Config) *middlewares.ModelInputPreparer {
+	window := contextWindow(cfg)
+	var memoryMw *middlewares.MemoryMiddleware
+	if s.deps.Memory != nil {
+		memoryMw = middlewares.NewMemoryMiddleware(&memoryClientAdapter{s.deps.Memory}, cfg.Memory, window)
+	}
+	compressionMw := middlewares.NewCompressionMiddleware(s.newCompressor(provider, cfg, true), window, cfg.LLM.CompressAt)
+	return middlewares.NewModelInputPreparer(memoryMw, compressionMw)
 }
 
 func contextWindow(cfg *runtimeconfig.Config) int {
@@ -672,18 +671,6 @@ func (s *Session) LastUsageContextWindow() int {
 // UsageSnapshot 返回当前会话的用量数据（/usage 展示用，渲染留 Plugin 层）。
 func (s *Session) UsageSnapshot() ([]core.Usage, []core.Compaction, core.Usage) {
 	return s.usage.SnapshotAll()
-}
-
-// stripMemoryBlocks removes memory middleware system messages without removing compact summaries.
-func stripMemoryBlocks(msgs []core.Message) []core.Message {
-	var out []core.Message
-	for _, m := range msgs {
-		if m.Role == "system" && strings.HasPrefix(m.Content, middlewares.MemoryBlockPrefix) {
-			continue
-		}
-		out = append(out, m)
-	}
-	return out
 }
 
 // buildSystemPrompt 生成系统提示词。

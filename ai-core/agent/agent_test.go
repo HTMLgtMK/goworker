@@ -448,6 +448,53 @@ func TestAgent_SendsReplacedHistoryToChat(t *testing.T) {
 	<-msgCh
 }
 
+type modelInputPreparerFunc func(*core.BeforeModelEvent) core.PreparedModelInput
+
+func (f modelInputPreparerFunc) PrepareModel(ev *core.BeforeModelEvent) core.PreparedModelInput {
+	return f(ev)
+}
+
+func TestAgent_PrepareModelInputFallsBackToPreparedHistory(t *testing.T) {
+	original := []core.Message{{Role: "user", Content: "original"}}
+	compacted := []core.Message{{Role: "system", Content: "summary"}}
+	a := &Agent{modelInputPreparer: modelInputPreparerFunc(func(*core.BeforeModelEvent) core.PreparedModelInput {
+		return core.PreparedModelInput{History: compacted}
+	})}
+	got := a.prepareModelInput(&core.BeforeModelEvent{History: original})
+	if !reflect.DeepEqual(got.History, compacted) || !reflect.DeepEqual(got.RequestMessages, compacted) {
+		t.Fatalf("prepared input = %+v, want both histories to use %+v", got, compacted)
+	}
+}
+
+func TestAgent_PreparedRequestDoesNotMutateConversationHistory(t *testing.T) {
+	provider := &captureProvider{}
+	var inputMsgID string
+	preparer := modelInputPreparerFunc(func(ev *core.BeforeModelEvent) core.PreparedModelInput {
+		inputMsgID = ev.InputMsgID
+		request := append([]core.Message(nil), ev.History...)
+		request[len(request)-1].Content = "reference\\n" + request[len(request)-1].Content
+		return core.PreparedModelInput{History: ev.History, RequestMessages: request}
+	})
+	a := NewAgent(provider, "test", testToolSet(t, nil), nil, WithModelInputPreparer(preparer))
+
+	tokenCh, msgCh, err := a.Run(context.Background(), nil, "hello")
+	if err != nil {
+		t.Fatalf("Run err = %v", err)
+	}
+	for range tokenCh {
+	}
+	history := <-msgCh
+	if inputMsgID == "" || history[len(history)-2].MsgID != inputMsgID {
+		t.Fatalf("input message ID = %q, history=%+v", inputMsgID, history)
+	}
+	if got := provider.lastReq.Messages[len(provider.lastReq.Messages)-1].Content; got != "reference\\nhello" {
+		t.Fatalf("request content = %q, want prepared content", got)
+	}
+	if got := history[len(history)-2].Content; got != "hello" {
+		t.Fatalf("conversation input = %q, want original input", got)
+	}
+}
+
 // testTools 返回引擎测试用的最小工具集（DefaultTools 在 ai-runtime，引擎测试不依赖它）。
 func testTools() []core.Tool {
 	return []core.Tool{{
