@@ -56,14 +56,14 @@ func TestServiceScopedManualCRUDAndCanonicalKeyUniqueness(t *testing.T) {
 		t.Fatal("same key in a different scope reused the global item ID")
 	}
 
-	globalResults, err := service.Search(ctx, operator, memory.SearchQuery{Scope: memory.Scope{Kind: memory.ScopeGlobal}})
+	globalResults, err := service.Search(ctx, operator, memory.SearchQuery{Text: "English", Scope: memory.Scope{Kind: memory.ScopeGlobal}})
 	if err != nil {
 		t.Fatalf("search global scope: %v", err)
 	}
 	if len(globalResults) != 1 || globalResults[0].ID != global.ID {
 		t.Fatalf("global results = %+v", globalResults)
 	}
-	sessionResults, err := service.Search(ctx, memory.Actor{Kind: memory.ActorRun, ID: "session-a"}, memory.SearchQuery{Scope: memory.Scope{Kind: memory.ScopeSession, ID: "session-a"}})
+	sessionResults, err := service.Search(ctx, memory.Actor{Kind: memory.ActorRun, ID: "session-a"}, memory.SearchQuery{Text: "French", Scope: memory.Scope{Kind: memory.ScopeSession, ID: "session-a"}})
 	if err != nil {
 		t.Fatalf("search session scope: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestServiceScopedManualCRUDAndCanonicalKeyUniqueness(t *testing.T) {
 	if err := service.Forget(ctx, operator, archived.ID, archived.Revision); err != nil {
 		t.Fatalf("forget archived item: %v", err)
 	}
-	activeResults, err := service.Search(ctx, operator, memory.SearchQuery{Scope: memory.Scope{Kind: memory.ScopeGlobal}})
+	activeResults, err := service.Search(ctx, operator, memory.SearchQuery{Text: "French", Scope: memory.Scope{Kind: memory.ScopeGlobal}})
 	if err != nil {
 		t.Fatalf("search after forget: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestServiceRejectsStoreBoundToAnotherOwner(t *testing.T) {
 
 func TestServiceEvidenceNotifierIsExplicit(t *testing.T) {
 	store, _, _ := newManualService(t)
-	plain, err := memory.NewService(memory.OwnerID("owner-service-test"), store)
+	plain, err := memory.NewService(memory.OwnerID("owner-service-test"), store, memory.ServiceOptions{Searcher: retriever.New(memory.OwnerID("owner-service-test"), store)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestServiceEvidenceNotifierIsExplicit(t *testing.T) {
 		t.Fatal("service silently discarded a committed-evidence signal")
 	}
 	notifier := &evidenceNotifierStub{}
-	wired, err := memory.NewService(memory.OwnerID("owner-service-test"), store, memory.ServiceOptions{Notifier: notifier})
+	wired, err := memory.NewService(memory.OwnerID("owner-service-test"), store, memory.ServiceOptions{Searcher: retriever.New(memory.OwnerID("owner-service-test"), store), Notifier: notifier})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +206,13 @@ type evidenceNotifierStub struct {
 func (n *evidenceNotifierStub) NotifyCommitted(_ context.Context, _ memory.EvidenceSignal) error {
 	n.notified = true
 	return nil
+}
+
+func TestServiceRequiresConfiguredSearcher(t *testing.T) {
+	store, _, _ := newManualService(t)
+	if _, err := memory.NewService(memory.OwnerID("owner-service-test"), store); !errors.Is(err, memory.ErrInvalid) {
+		t.Fatalf("NewService() missing searcher error = %v, want ErrInvalid", err)
+	}
 }
 
 func TestServiceRejectsInvalidCategoryBeforeStoreWrite(t *testing.T) {
@@ -288,7 +295,7 @@ func newManualService(t *testing.T) (*sqlite.Store, memory.Service, string) {
 			t.Errorf("close sqlite store: %v", err)
 		}
 	})
-	service, err := memory.NewService(memory.OwnerID("owner-service-test"), store)
+	service, err := memory.NewService(memory.OwnerID("owner-service-test"), store, memory.ServiceOptions{Searcher: retriever.New(memory.OwnerID("owner-service-test"), store)})
 	if err != nil {
 		t.Fatalf("create memory service: %v", err)
 	}
