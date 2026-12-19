@@ -50,7 +50,7 @@ func NewCompressorWithCallbacks(provider core.Provider, keepLast int, protectSys
 // Compress 压缩 history。无可压缩内容（长度 <= keepLast 或找不到安全切点）时原样返回。
 func (c *Compressor) Compress(ctx context.Context, history []core.Message) ([]core.Message, error) {
 	keepHead := 0
-	// 保留前导 system 消息，避免提示词和注入的记忆进入摘要。
+	// 保留前导 system 消息，不把系统提示写进摘要。
 	if c.protectSystem {
 		for keepHead < len(history) && history[keepHead].Role == "system" {
 			keepHead++

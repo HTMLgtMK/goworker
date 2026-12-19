@@ -33,7 +33,11 @@ func (m *UsageMiddleware) OnAfterModel(ev *core.AfterModelEvent) *core.Middlewar
 	// 模型没返回 usage 时用发送前 messages 粗估（与压缩预检同一套估算）
 	var estimate int
 	if ev.Usage == nil {
-		estimate = core.EstimateTokens(ev.History)
+		if ev.Request != nil {
+			estimate = core.EstimateTokens(ev.Request.Messages)
+		} else {
+			estimate = core.EstimateTokens(ev.History)
+		}
 	}
 	m.tracker.RecordWithContextWindow(m.iter, estimate, ev.Usage, m.contextWindow)
 	m.iter++

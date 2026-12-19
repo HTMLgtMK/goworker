@@ -216,14 +216,27 @@ type AfterAgentEvent struct {
 	Err     error
 }
 
-// BeforeModelEvent BeforeModel 点位的事件。
+// BeforeModelEvent 是每次模型调用前的运行时上下文。
 type BeforeModelEvent struct {
 	Ctx       context.Context
 	Iteration int
-	History   []Message
-	Input     string
-	// History 可被 middleware 整体替换（如压缩历史）：Agent 循环 fire 事件后回读它作为实际发送的历史。
-	// 约定：只能整体赋值，不要改元素 —— 切片共享底层数组，改元素会污染调用方持有的数据。
+	// History 可由普通 middleware 整体替换；之后 ModelInputPreparer 决定最终历史与本次请求消息。
+	History []Message
+	Input   string
+	// InputMsgID 始终标识本次 Run 追加的用户消息。
+	InputMsgID string
+}
+
+// ModelInputPreparer 在普通 BeforeModel middleware 运行后，准备会话历史和模型请求消息。
+type ModelInputPreparer interface {
+	PrepareModel(*BeforeModelEvent) PreparedModelInput
+}
+
+// PreparedModelInput 分开返回后续会话历史和本次请求使用的消息。
+type PreparedModelInput struct {
+	History []Message
+	// RequestMessages 为 nil 时，Agent 使用 History 作为本次请求消息。
+	RequestMessages []Message
 }
 
 // AfterModelEvent AfterModel 点位的事件。

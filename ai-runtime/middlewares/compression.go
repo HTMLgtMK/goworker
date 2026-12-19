@@ -1,6 +1,7 @@
 package middlewares
 
 import (
+	"context"
 	"log/slog"
 
 	"github.com/tinguo/goworker/ai-core/core"
@@ -20,26 +21,34 @@ func NewCompressionMiddleware(compressor *Compressor, window int, compressAt flo
 func (m *CompressionMiddleware) Name() string { return "compress" }
 
 func (m *CompressionMiddleware) OnBeforeModel(ev *core.BeforeModelEvent) *core.MiddlewareResponse {
+	compacted, changed := m.CompressForRequest(ev.Ctx, ev.History, core.EstimateTokens(ev.History))
+	if changed {
+		ev.History = compacted
+		m.MarkDoneIfNoRelief(core.EstimateTokens(ev.History))
+	}
+	return nil
+}
+
+func (m *CompressionMiddleware) CompressForRequest(ctx context.Context, history []core.Message, requestTokens int) ([]core.Message, bool) {
 	if m.done || m.window <= 0 || m.compressAt <= 0 {
-		return nil
+		return history, false
 	}
 	threshold := int(float64(m.window) * m.compressAt)
-	if core.EstimateTokens(ev.History) < threshold {
-		return nil // 还有余量，别打扰模型
+	if requestTokens < threshold {
+		return history, false
 	}
 
-	compacted, err := m.compressor.Compress(ev.Ctx, ev.History)
+	compacted, err := m.compressor.Compress(ctx, history)
 	if err != nil {
 		// 压缩失败不打断会话：原历史继续发，最坏回到溢出 400 的老行为；但别静默
 		slog.Warn("compress history failed, sending original", "err", err)
-		return nil
+		return history, false
 	}
-	// 整体替换：Compressor 返回的是全新切片，不与原历史共享底层数组
-	ev.History = compacted
-	// 压缩后仍超阈值，说明保留的最近 keepLast 条本身太大，滚动压缩救不了 ——
-	// 置 done，避免后续迭代反复把同一条摘要重 roll 成摘要（token 白烧、精度损耗）
-	if core.EstimateTokens(ev.History) >= threshold {
+	return compacted, true
+}
+
+func (m *CompressionMiddleware) MarkDoneIfNoRelief(requestTokens int) {
+	if m.window > 0 && m.compressAt > 0 && requestTokens >= int(float64(m.window)*m.compressAt) {
 		m.done = true
 	}
-	return nil
 }

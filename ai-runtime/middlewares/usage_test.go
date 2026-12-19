@@ -86,6 +86,21 @@ func TestUsageMiddleware_EstimatesWhenNoUsage(t *testing.T) {
 	}
 }
 
+func TestUsageMiddleware_EstimatesRequestProjectionWhenNoUsage(t *testing.T) {
+	tracker := core.NewUsageTracker()
+	mw := NewUsageMiddleware(tracker, nil)
+	history := []core.Message{{Role: "user", Content: "hello"}}
+	request := []core.Message{{Role: "user", Content: "large temporary context and hello"}}
+	mw.OnAfterModel(&core.AfterModelEvent{
+		Ctx:     context.Background(),
+		History: history,
+		Request: &core.ChatRequest{Messages: request},
+	})
+	if got, want := tracker.Snapshot().EstimateTokens, core.EstimateTokens(request); got != want {
+		t.Fatalf("estimate = %d, want request estimate %d", got, want)
+	}
+}
+
 func TestUsageMiddleware_SkipsFailedCalls(t *testing.T) {
 	tracker := core.NewUsageTracker()
 	mw := NewUsageMiddleware(tracker, nil)
