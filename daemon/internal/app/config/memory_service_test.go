@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,6 +32,51 @@ func TestLoadMemoryServiceDefaultsAndYAMLOverrides(t *testing.T) {
 	}
 	if cfg.Memory.Service.DailyTokens != 40000 || cfg.Memory.Service.MaxAttempts != 3 {
 		t.Fatalf("omitted fields did not retain defaults: %+v", cfg.Memory.Service)
+	}
+}
+
+func TestLoadRejectsUnsafeHTTPTokenFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		contents string
+		mode     os.FileMode
+		missing  bool
+		symlink  bool
+	}{
+		{name: "missing file", missing: true},
+		{name: "permissive file", contents: "0123456789abcdef0123456789abcdef", mode: 0o644},
+		{name: "weak token", contents: "short-token", mode: 0o600},
+		{name: "symlink", contents: "0123456789abcdef0123456789abcdef", mode: 0o600, symlink: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			tokenPath := filepath.Join(base, "token")
+			if !tc.missing {
+				target := tokenPath
+				if tc.symlink {
+					target = filepath.Join(base, "target")
+				}
+				if err := os.WriteFile(target, []byte(tc.contents), tc.mode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(target, tc.mode); err != nil {
+					t.Fatal(err)
+				}
+				if tc.symlink {
+					if err := os.Symlink(target, tokenPath); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			configPath := filepath.Join(base, "config.yaml")
+			data := fmt.Sprintf("memory:\n  backend: service\n  service:\n    http:\n      enabled: true\n      token_file: %q\n", tokenPath)
+			if err := os.WriteFile(configPath, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if cfg := Load(configPath); cfg != nil {
+				t.Fatalf("unsafe HTTP token file accepted: %+v", cfg.Memory.Service.HTTP)
+			}
+		})
 	}
 }
 
