@@ -1,0 +1,194 @@
+package memory_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	memory "github.com/tinguo/goworker/ai-memory"
+	"github.com/tinguo/goworker/ai-memory/store/sqlite"
+	_ "modernc.org/sqlite"
+)
+
+func TestServiceScopedManualCRUDAndCanonicalKeyUniqueness(t *testing.T) {
+	store, service, _ := newManualService(t)
+	ctx := context.Background()
+	operator := memory.Actor{Kind: memory.ActorOperator, ID: "local-operator"}
+
+	global, err := service.Remember(ctx, operator, memory.ManualInput{
+		Key:      "  Locale  ",
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "English",
+	})
+	if err != nil {
+		t.Fatalf("remember global preference: %v", err)
+	}
+	if global.Owner != "owner-service-test" || global.Key != "locale" || global.Revision != 1 {
+		t.Fatalf("remembered item = %+v", global)
+	}
+	if global.CreatedAt.IsZero() || global.UpdatedAt.IsZero() || !global.CreatedAt.Equal(global.UpdatedAt) {
+		t.Fatalf("initial timestamps are invalid: created=%s updated=%s", global.CreatedAt, global.UpdatedAt)
+	}
+
+	if _, err := service.Remember(ctx, operator, memory.ManualInput{
+		Key:      "locale",
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "French",
+	}); !errors.Is(err, memory.ErrConflict) {
+		t.Fatalf("duplicate canonical key error = %v, want ErrConflict", err)
+	}
+
+	sessionItem, err := service.Remember(ctx, operator, memory.ManualInput{
+		Key:      "locale",
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeSession, ID: "session-a"},
+		Content:  "French",
+	})
+	if err != nil {
+		t.Fatalf("remember scoped preference: %v", err)
+	}
+	if sessionItem.ID == global.ID {
+		t.Fatal("same key in a different scope reused the global item ID")
+	}
+
+	globalResults, err := service.Search(ctx, operator, memory.SearchQuery{Scope: memory.Scope{Kind: memory.ScopeGlobal}})
+	if err != nil {
+		t.Fatalf("search global scope: %v", err)
+	}
+	if len(globalResults) != 1 || globalResults[0].ID != global.ID {
+		t.Fatalf("global results = %+v", globalResults)
+	}
+	sessionResults, err := service.Search(ctx, memory.Actor{Kind: memory.ActorRun, ID: "session-a"}, memory.SearchQuery{Scope: memory.Scope{Kind: memory.ScopeSession, ID: "session-a"}})
+	if err != nil {
+		t.Fatalf("search session scope: %v", err)
+	}
+	if len(sessionResults) != 1 || sessionResults[0].ID != sessionItem.ID {
+		t.Fatalf("session results = %+v", sessionResults)
+	}
+
+	updated, err := service.Update(ctx, operator, memory.UpdateInput{
+		ItemID:           global.ID,
+		ExpectedRevision: global.Revision,
+		ManualInput: memory.ManualInput{
+			Key:      "locale",
+			Category: memory.CategoryPreference,
+			Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+			Content:  "French",
+		},
+	})
+	if err != nil {
+		t.Fatalf("update item: %v", err)
+	}
+	if updated.Revision != global.Revision+1 || updated.Content != "French" || !updated.CreatedAt.Equal(global.CreatedAt) || !updated.UpdatedAt.After(global.UpdatedAt) {
+		t.Fatalf("updated item did not preserve revision/timestamp invariants: before=%+v after=%+v", global, updated)
+	}
+
+	archived, err := service.Archive(ctx, operator, global.ID, updated.Revision)
+	if err != nil {
+		t.Fatalf("archive item: %v", err)
+	}
+	if archived.Status != memory.ItemArchived || archived.Revision != updated.Revision+1 {
+		t.Fatalf("archived item = %+v", archived)
+	}
+	if err := service.Forget(ctx, operator, archived.ID, archived.Revision); err != nil {
+		t.Fatalf("forget archived item: %v", err)
+	}
+	activeResults, err := service.Search(ctx, operator, memory.SearchQuery{Scope: memory.Scope{Kind: memory.ScopeGlobal}})
+	if err != nil {
+		t.Fatalf("search after forget: %v", err)
+	}
+	if len(activeResults) != 0 {
+		t.Fatalf("forgotten item remains visible: %+v", activeResults)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+}
+
+func TestServiceRejectsInvalidCategoryBeforeStoreWrite(t *testing.T) {
+	_, service, _ := newManualService(t)
+	_, err := service.Remember(context.Background(), memory.Actor{Kind: memory.ActorOperator, ID: "operator"}, memory.ManualInput{
+		Category: memory.Category("made-up"),
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "value",
+	})
+	if !errors.Is(err, memory.ErrInvalid) {
+		t.Fatalf("invalid category error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestServicePreservesManualLockAndAuthorizesBeforeScopeValidation(t *testing.T) {
+	_, service, path := newManualService(t)
+	ctx := context.Background()
+	operator := memory.Actor{Kind: memory.ActorOperator, ID: "operator"}
+	item, err := service.Remember(ctx, operator, memory.ManualInput{
+		Key:      "timezone",
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "UTC",
+	})
+	if err != nil {
+		t.Fatalf("remember item: %v", err)
+	}
+
+	lockDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open lock database: %v", err)
+	}
+	defer lockDB.Close()
+	if _, err := lockDB.Exec(`UPDATE memory_items SET locked = 1 WHERE owner_id = ? AND item_id = ?`, string(item.Owner), string(item.ID)); err != nil {
+		t.Fatalf("lock item: %v", err)
+	}
+	updated, err := service.Update(ctx, operator, memory.UpdateInput{
+		ItemID:           item.ID,
+		ExpectedRevision: item.Revision,
+		ManualInput: memory.ManualInput{
+			Key:      item.Key,
+			Category: item.Category,
+			Scope:    item.Scope,
+			Content:  "UTC+00:00",
+		},
+	})
+	if err != nil {
+		t.Fatalf("explicit operator update of protected item: %v", err)
+	}
+	if !updated.Locked {
+		t.Fatal("manual update cleared the protection flag")
+	}
+
+	unauthorized := memory.Actor{Kind: memory.ActorRun, ID: "session-a"}
+	_, err = service.Remember(ctx, unauthorized, memory.ManualInput{
+		Category: memory.Category("invalid"),
+		Scope:    memory.Scope{Kind: memory.ScopeProject, ID: "/repo"},
+	})
+	if !errors.Is(err, memory.ErrUnauthorized) {
+		t.Fatalf("unauthorized actor/scope error = %v, want ErrUnauthorized before validation", err)
+	}
+	_, err = service.Remember(ctx, operator, memory.ManualInput{
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeProject, ID: "/repo"},
+	})
+	if !errors.Is(err, memory.ErrUnsupportedScope) {
+		t.Fatalf("authorized unsupported-scope error = %v, want ErrUnsupportedScope", err)
+	}
+}
+
+func newManualService(t *testing.T) (*sqlite.Store, memory.Service, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "memory.sqlite")
+	store, err := sqlite.Open(path, memory.OwnerID("owner-service-test"))
+	if err != nil {
+		t.Fatalf("open sqlite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close sqlite store: %v", err)
+		}
+	})
+	return store, memory.NewService(store), path
+}
