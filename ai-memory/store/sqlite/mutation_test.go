@@ -2,8 +2,11 @@ package sqlite
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	memory "github.com/tinguo/goworker/ai-memory"
 )
@@ -101,6 +104,18 @@ func TestManualForgetPurgesItemAndRevisionsAndWritesContentFreeFence(t *testing.
 	if _, err := store.Get(ctx, item.ID); !errors.Is(err, memory.ErrNotFound) {
 		t.Fatalf("Get() forgotten item error = %v, want ErrNotFound", err)
 	}
+	recreated, err := store.Remember(ctx, memory.ManualInput{
+		Key:      "private-note",
+		Category: memory.CategoryKnowledge,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "new explicit remember",
+	})
+	if err != nil {
+		t.Fatalf("re-remember explicitly forgotten key: %v", err)
+	}
+	if err := store.Forget(ctx, recreated.ID, recreated.Revision); err != nil {
+		t.Fatalf("forget re-remembered item: %v", err)
+	}
 
 	var itemCount, revisionCount, fenceCount, auditCount int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_items WHERE owner_id = ? AND item_id = ?`, string(store.ownerID), string(item.ID)).Scan(&itemCount); err != nil {
@@ -109,7 +124,7 @@ func TestManualForgetPurgesItemAndRevisionsAndWritesContentFreeFence(t *testing.
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_revisions WHERE owner_id = ? AND item_id = ?`, string(store.ownerID), string(item.ID)).Scan(&revisionCount); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_forget_fences WHERE owner_id = ? AND identity_key = ?`, string(store.ownerID), item.Key).Scan(&fenceCount); err != nil {
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_forget_fences WHERE owner_id = ? AND scope_kind = ? AND scope_id = ? AND category = ?`, string(store.ownerID), string(item.Scope.Kind), item.Scope.ID, string(item.Category)).Scan(&fenceCount); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_audit WHERE owner_id = ? AND item_id = ?`, string(store.ownerID), string(item.ID)).Scan(&auditCount); err != nil {
@@ -118,22 +133,36 @@ func TestManualForgetPurgesItemAndRevisionsAndWritesContentFreeFence(t *testing.
 	if itemCount != 0 || revisionCount != 0 || fenceCount != 1 || auditCount == 0 {
 		t.Fatalf("forget counts: items=%d revisions=%d fences=%d audit=%d", itemCount, revisionCount, fenceCount, auditCount)
 	}
+	var fenceIdentity string
+	if err := store.db.QueryRow(`SELECT identity_key FROM memory_forget_fences WHERE owner_id = ? AND scope_kind = ? AND scope_id = ? AND category = ?`, string(store.ownerID), string(item.Scope.Kind), item.Scope.ID, string(item.Category)).Scan(&fenceIdentity); err != nil {
+		t.Fatal(err)
+	}
+	if fenceIdentity == item.Key || strings.Contains(fenceIdentity, item.Key) {
+		t.Fatalf("forget fence exposed the free-form key: %q", fenceIdentity)
+	}
 	auditRows, err := store.db.Query(`SELECT operation, source_type, reason_code FROM memory_audit WHERE owner_id = ?`, string(store.ownerID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer auditRows.Close()
+	foundForgetAudit := false
 	for auditRows.Next() {
 		var operation, sourceType, reason string
 		if err := auditRows.Scan(&operation, &sourceType, &reason); err != nil {
 			t.Fatal(err)
 		}
-		if operation != "forget" || sourceType != "manual" || reason == "synthetic-sensitive-body" || reason == "replacement-body" {
-			t.Errorf("audit leaked content or has unexpected metadata: %q %q %q", operation, sourceType, reason)
+		if operation == "forget" && sourceType == "manual" {
+			foundForgetAudit = true
+		}
+		if reason == "synthetic-sensitive-body" || reason == "replacement-body" {
+			t.Errorf("audit leaked content: %q %q %q", operation, sourceType, reason)
 		}
 	}
 	if err := auditRows.Err(); err != nil {
 		t.Fatal(err)
+	}
+	if !foundForgetAudit {
+		t.Fatal("forget audit record is missing")
 	}
 }
 
@@ -153,6 +182,170 @@ func TestManualForgetRejectsStaleRevision(t *testing.T) {
 	}
 	if _, err := store.Get(context.Background(), item.ID); err != nil {
 		t.Fatalf("stale forget removed item: %v", err)
+	}
+}
+
+func TestManualMutationRejectsInvalidTaskValue(t *testing.T) {
+	store := newTransactionTestStore(t)
+	_, err := store.Remember(context.Background(), memory.ManualInput{
+		Category: memory.CategoryTask,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "task title",
+		Value:    []byte(`[]`),
+	})
+	if !errors.Is(err, memory.ErrInvalid) {
+		t.Fatalf("Remember() task value error = %v, want ErrInvalid", err)
+	}
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_items WHERE owner_id = ?`, string(store.ownerID)).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("invalid task value created %d items", count)
+	}
+}
+
+func TestSQLiteSearchFiltersOwnerScopeCategoryExpiryHistoryAndLimit(t *testing.T) {
+	store := newTransactionTestStore(t)
+	ctx := context.Background()
+	remember := func(key string, category memory.Category, scope memory.Scope) memory.Item {
+		t.Helper()
+		item, err := store.Remember(ctx, memory.ManualInput{Key: key, Category: category, Scope: scope, Content: key})
+		if err != nil {
+			t.Fatalf("Remember(%q): %v", key, err)
+		}
+		return item
+	}
+	globalPreference := remember("global-pref", memory.CategoryPreference, memory.Scope{Kind: memory.ScopeGlobal})
+	sessionPreference := remember("session-pref", memory.CategoryPreference, memory.Scope{Kind: memory.ScopeSession, ID: "session-a"})
+	globalKnowledge := remember("global-knowledge", memory.CategoryKnowledge, memory.Scope{Kind: memory.ScopeGlobal})
+	task := remember("global-task", memory.CategoryTask, memory.Scope{Kind: memory.ScopeGlobal})
+	archivedTask, err := store.Archive(ctx, task.ID, task.Revision)
+	if err != nil {
+		t.Fatalf("Archive() task: %v", err)
+	}
+	expired := remember("expired-pref", memory.CategoryPreference, memory.Scope{Kind: memory.ScopeGlobal})
+	if _, err := store.db.Exec(`UPDATE memory_items SET valid_until = ? WHERE owner_id = ? AND item_id = ?`, time.Now().Add(-time.Second).UnixNano(), string(store.ownerID), string(expired.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO memory_items (owner_id, item_id, category, scope_kind, content, status, updated_at) VALUES ('owner-b', 'other-owner', 'preference', 'global', 'foreign', 'active', ?)`, time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+
+	preferenceOnly, err := store.Search(ctx, memory.SearchQuery{
+		Scope:      memory.Scope{Kind: memory.ScopeGlobal},
+		Categories: []memory.Category{memory.CategoryPreference},
+		Limit:      1,
+	})
+	if err != nil {
+		t.Fatalf("Search(preferences): %v", err)
+	}
+	if len(preferenceOnly) != 1 || preferenceOnly[0].ID != globalPreference.ID {
+		t.Fatalf("bounded preference results = %+v", preferenceOnly)
+	}
+
+	globalHistory, err := store.Search(ctx, memory.SearchQuery{
+		Scope:          memory.Scope{Kind: memory.ScopeGlobal},
+		IncludeHistory: true,
+		Limit:          100,
+	})
+	if err != nil {
+		t.Fatalf("Search(history): %v", err)
+	}
+	found := make(map[memory.ItemID]memory.Item, len(globalHistory))
+	for _, item := range globalHistory {
+		found[item.ID] = item
+		if item.Owner != store.ownerID || item.Scope.Kind != memory.ScopeGlobal {
+			t.Errorf("Search() returned wrong owner or scope: %+v", item)
+		}
+	}
+	for _, id := range []memory.ItemID{globalPreference.ID, globalKnowledge.ID, archivedTask.ID} {
+		if _, ok := found[id]; !ok {
+			t.Errorf("Search(history) omitted %q: %+v", id, globalHistory)
+		}
+	}
+	for _, id := range []memory.ItemID{sessionPreference.ID, expired.ID, "other-owner"} {
+		if _, ok := found[id]; ok {
+			t.Errorf("Search(history) leaked %q: %+v", id, globalHistory)
+		}
+	}
+
+	sessionResults, err := store.Search(ctx, memory.SearchQuery{Scope: sessionPreference.Scope})
+	if err != nil {
+		t.Fatalf("Search(session): %v", err)
+	}
+	if len(sessionResults) != 1 || sessionResults[0].ID != sessionPreference.ID {
+		t.Fatalf("session results = %+v", sessionResults)
+	}
+}
+
+func TestSQLiteSearchRejectsInvalidScopeAndCategory(t *testing.T) {
+	store := newTransactionTestStore(t)
+	for _, query := range []memory.SearchQuery{
+		{Scope: memory.Scope{Kind: memory.ScopeProject, ID: "/repo"}},
+		{Scope: memory.Scope{Kind: memory.ScopeGlobal}, Categories: []memory.Category{"unknown"}},
+	} {
+		if _, err := store.Search(context.Background(), query); !errors.Is(err, memory.ErrInvalid) && !errors.Is(err, memory.ErrUnsupportedScope) {
+			t.Errorf("Search(%+v) error = %v, want scope/category validation", query, err)
+		}
+	}
+}
+
+func TestManualTaskStatePersistsAcrossUpdateAndArchive(t *testing.T) {
+	store := newTransactionTestStore(t)
+	ctx := context.Background()
+	task, err := store.Remember(ctx, memory.ManualInput{
+		Category: memory.CategoryTask,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "task title",
+		Value:    []byte(`{"details":"retained","status":"closed"}`),
+	})
+	if err != nil {
+		t.Fatalf("Remember() task: %v", err)
+	}
+	assertTaskState(t, store, task.ID, "open")
+	updated, err := store.Update(ctx, memory.UpdateInput{
+		ItemID:           task.ID,
+		ExpectedRevision: task.Revision,
+		ManualInput: memory.ManualInput{
+			Category: memory.CategoryTask,
+			Scope:    task.Scope,
+			Content:  "updated title",
+			Value:    []byte(`{"details":"updated"}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Update() task: %v", err)
+	}
+	var taskValue map[string]string
+	if err := json.Unmarshal(updated.Value, &taskValue); err != nil {
+		t.Fatal(err)
+	}
+	if taskValue["details"] != "updated" || taskValue["status"] != "open" {
+		t.Fatalf("updated task value = %s", updated.Value)
+	}
+	assertTaskState(t, store, task.ID, "open")
+	archived, err := store.Archive(ctx, task.ID, updated.Revision)
+	if err != nil {
+		t.Fatalf("Archive() task: %v", err)
+	}
+	if err := json.Unmarshal(archived.Value, &taskValue); err != nil {
+		t.Fatal(err)
+	}
+	if taskValue["status"] != "closed" {
+		t.Fatalf("archived task value = %s", archived.Value)
+	}
+	assertTaskState(t, store, task.ID, "closed")
+}
+
+func assertTaskState(t *testing.T, store *Store, itemID memory.ItemID, want string) {
+	t.Helper()
+	var got string
+	if err := store.db.QueryRow(`SELECT task_state FROM memory_items WHERE owner_id = ? AND item_id = ?`, string(store.ownerID), string(itemID)).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("task_state = %q, want %q", got, want)
 	}
 }
 
