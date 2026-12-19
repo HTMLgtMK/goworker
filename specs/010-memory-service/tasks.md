@@ -16,7 +16,7 @@ description: "MemoryService implementation tasks"
 
 ## Phase 2: Foundational (PR1 prerequisites)
 
-- [ ] T004 [P] Add RED tests for identity persistence, wrong-owner/corrupt/missing manifest, same-directory alias/process admission, and private file modes in `daemon/internal/app/memory_profile_test.go` and `ai-memory/store/sqlite/open_test.go` (FR-001/002, SC-001).
+- [X] T004 [P] Add RED tests for identity persistence, wrong-owner/corrupt/missing manifest, same-directory alias/process admission, and private file modes in `daemon/internal/app/memory_profile_test.go` and `ai-memory/store/sqlite/open_test.go` (FR-001/002, SC-001). Compile-time RED is confirmed on the not-yet-implemented `openMemoryProfile` and `sqlite.Open` paths.
 - [ ] T005 [P] Add RED tests for schema version, transactional rollback, idempotent CAS and owner-composite constraints in `ai-memory/store/sqlite/transaction_test.go` (FR-009, SC-003/004).
 - [ ] T006 [P] Add RED default/validation/config precedence tests in `ai-runtime/config/memory_service_test.go` and `daemon/internal/app/config/memory_service_test.go` (FR-005/011/013).
 - [ ] T007 Define typed domain models, scopes, actors, errors and narrow use-case/Store ports in `ai-memory/{model,ports,service}.go`; reserve unsupported scope kinds; make app capabilities explicit and do not expose raw change application (FR-001/002/003/008).
