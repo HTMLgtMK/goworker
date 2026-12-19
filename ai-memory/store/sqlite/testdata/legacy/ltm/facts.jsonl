@@ -1,0 +1,2 @@
+{"id":"fact-known","content":"The app uses Go modules for runtime dependencies.","topic":"engineering","source":"checkpoint:run-7","created_at":"2026-11-02T10:00:00Z","updated_at":"2026-11-03T11:00:00Z"}
+{"id":"fact-unknown","content":"A plugin-specific operational constraint.","topic":"operations","source":"unknown-plugin:abc","created_at":"2026-11-04T10:00:00Z","updated_at":"2026-11-04T10:30:00Z"}
