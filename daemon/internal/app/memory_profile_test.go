@@ -15,6 +15,16 @@ const (
 	profileDataEnv        = "GOWORKER_TEST_MEMORY_PROFILE_DATA"
 )
 
+func TestParseProfileManifestCutoverDataDomain(t *testing.T) {
+	manifest, err := parseProfileManifest([]byte(`{"version":1,"owner_id":"owner-a","cutover":{"data_domain":"service"}}`))
+	if err != nil {
+		t.Fatalf("parse valid cutover manifest: %v", err)
+	}
+	if manifest.Cutover == nil || manifest.Cutover.DataDomain != "service" {
+		t.Fatalf("cutover = %+v, want service data domain", manifest.Cutover)
+	}
+}
+
 func TestMemoryProfileOwnerPersistsAcrossReopen(t *testing.T) {
 	configDir, dataDir := filepath.Join(t.TempDir(), "config"), filepath.Join(t.TempDir(), "memory")
 	first, err := openMemoryProfile(configDir, dataDir)
@@ -45,7 +55,7 @@ func TestMemoryProfileOwnerPersistsAcrossReopen(t *testing.T) {
 	if err := json.Unmarshal(manifest, &metadata); err != nil {
 		t.Fatalf("decode profile manifest: %v", err)
 	}
-	if metadata.OwnerID != ownerID {
+	if metadata.OwnerID != string(ownerID) {
 		t.Fatalf("manifest owner = %q, want %q", metadata.OwnerID, ownerID)
 	}
 }
@@ -57,6 +67,9 @@ func TestMemoryProfileRejectsCorruptOrMissingManifestForExistingStore(t *testing
 	}{
 		{name: "corrupt", manifest: "{"},
 		{name: "missing"},
+		{name: "unsupported version", manifest: `{"version":2,"owner_id":"owner-a"}`},
+		{name: "empty owner", manifest: `{"version":1,"owner_id":""}`},
+		{name: "invalid cutover", manifest: `{"version":1,"owner_id":"owner-a","cutover":{"data_domain":""}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configDir, dataDir := t.TempDir(), t.TempDir()
@@ -142,6 +155,47 @@ func TestMemoryProfileLockSubprocess(t *testing.T) {
 	if err == nil {
 		_ = profile.Close()
 		t.Fatal("second process acquired a live profile")
+	}
+}
+
+func TestMemoryProfileRejectsLockFileSymlink(t *testing.T) {
+	base := t.TempDir()
+	configDir, dataDir := filepath.Join(base, "config"), filepath.Join(base, "memory")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "unrelated-file")
+	if err := os.WriteFile(target, []byte("keep permissions"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(configDir, ".memory-profile.lock")); err != nil {
+		t.Fatal(err)
+	}
+
+	profile, err := openMemoryProfile(configDir, dataDir)
+	if profile != nil {
+		_ = profile.Close()
+	}
+	if err == nil {
+		t.Fatal("profile opened through a symlinked lock file")
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o644 {
+		t.Fatalf("symlink target mode = %#o, want %#o", got, 0o644)
+	}
+}
+
+func TestMemoryProfileRejectsConfigPathThatIsAFile(t *testing.T) {
+	configFile := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(configFile, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if profile, err := openMemoryProfile(configFile, filepath.Join(t.TempDir(), "memory")); err == nil {
+		_ = profile.Close()
+		t.Fatal("profile accepted a regular file as its config directory")
 	}
 }
 
