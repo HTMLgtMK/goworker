@@ -1,0 +1,36 @@
+package memory
+
+import "context"
+
+type ReadStore interface {
+	Search(context.Context, SearchQuery) ([]Item, error)
+	Get(context.Context, ItemID) (Item, error)
+}
+
+type ManualStore interface {
+	Remember(context.Context, ManualInput) (Item, error)
+	Update(context.Context, UpdateInput) (Item, error)
+	Archive(context.Context, ItemID, Revision) (Item, error)
+	Forget(context.Context, ItemID, Revision) error
+}
+
+type ServiceStore interface {
+	ReadStore
+	ManualStore
+	Close() error
+}
+
+type ReaderCapability interface {
+	Search(context.Context, Actor, SearchQuery) ([]Item, error)
+}
+
+type ManagementCapability interface {
+	Remember(context.Context, Actor, ManualInput) (Item, error)
+	Update(context.Context, Actor, UpdateInput) (Item, error)
+	Archive(context.Context, Actor, ItemID, Revision) (Item, error)
+	Forget(context.Context, Actor, ItemID, Revision) error
+}
+
+type EvidenceNotifier interface {
+	NotifyCommitted(context.Context, EvidenceSignal) error
+}
