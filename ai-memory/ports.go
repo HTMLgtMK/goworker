@@ -2,6 +2,10 @@ package memory
 
 import "context"
 
+type Searcher interface {
+	Search(context.Context, SearchQuery) ([]Item, error)
+}
+
 type ReadStore interface {
 	Search(context.Context, SearchQuery) ([]Item, error)
 	Get(context.Context, ItemID) (Item, error)
@@ -17,6 +21,7 @@ type ManualStore interface {
 type ServiceStore interface {
 	ReadStore
 	ManualStore
+	OwnerID() OwnerID
 	Close() error
 }
 

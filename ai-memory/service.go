@@ -12,13 +12,19 @@ type Service interface {
 	EvidenceNotifier
 }
 
+type ServiceOptions struct {
+	Searcher Searcher
+	Notifier EvidenceNotifier
+}
+
 type memoryService struct {
 	owner    OwnerID
 	store    ServiceStore
+	searcher Searcher
 	notifier EvidenceNotifier
 }
 
-func NewService(owner OwnerID, store ServiceStore, notifiers ...EvidenceNotifier) (Service, error) {
+func NewService(owner OwnerID, store ServiceStore, options ...ServiceOptions) (Service, error) {
 	if err := owner.Validate(); err != nil {
 		return nil, err
 	}
@@ -28,17 +34,14 @@ func NewService(owner OwnerID, store ServiceStore, notifiers ...EvidenceNotifier
 	if store.OwnerID() != owner {
 		return nil, fmt.Errorf("memory: store belongs to another owner: %w", ErrOwnerMismatch)
 	}
-	if len(notifiers) > 1 {
-		return nil, fmt.Errorf("memory: at most one evidence notifier may be configured: %w", ErrInvalid)
+	if len(options) != 1 {
+		return nil, fmt.Errorf("memory: exactly one service options value is required: %w", ErrInvalid)
 	}
-	var notifier EvidenceNotifier
-	if len(notifiers) == 1 {
-		if notifiers[0] == nil {
-			return nil, fmt.Errorf("memory: evidence notifier cannot be nil: %w", ErrInvalid)
-		}
-		notifier = notifiers[0]
+	configured := options[0]
+	if configured.Searcher == nil {
+		return nil, fmt.Errorf("memory: searcher is required: %w", ErrInvalid)
 	}
-	return &memoryService{owner: owner, store: store, notifier: notifier}, nil
+	return &memoryService{owner: owner, store: store, searcher: configured.Searcher, notifier: configured.Notifier}, nil
 }
 
 func (s *memoryService) Search(ctx context.Context, actor Actor, query SearchQuery) ([]Item, error) {
@@ -57,7 +60,7 @@ func (s *memoryService) Search(ctx context.Context, actor Actor, query SearchQue
 	if err := validateSearchQuery(query); err != nil {
 		return nil, err
 	}
-	items, err := s.store.Search(ctx, query)
+	items, err := s.searcher.Search(ctx, query)
 	if err != nil {
 		return nil, err
 	}
