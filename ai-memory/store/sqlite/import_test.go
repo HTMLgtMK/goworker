@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,6 +13,90 @@ import (
 
 	memory "github.com/tinguo/goworker/ai-memory"
 )
+
+func TestLegacyImportValidationRejectsUnsafeOrAmbiguousSources(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   string
+		want bool
+	}{
+		{name: "empty", id: "", want: true},
+		{name: "whitespace", id: "  ", want: true},
+		{name: "padded", id: " id ", want: true},
+		{name: "too long", id: strings.Repeat("x", legacyImportMaxIDBytes+1), want: true},
+		{name: "valid", id: "legacy-id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateLegacyID(tc.id)
+			if (err != nil) != tc.want {
+				t.Fatalf("validateLegacyID(%q) error = %v, wantError=%t", tc.id, err, tc.want)
+			}
+		})
+	}
+
+	if _, err := parseLegacyFacts([]byte("{}\n{}\n")); err == nil {
+		t.Fatal("facts with missing IDs were accepted")
+	}
+	if _, err := parseLegacyFacts([]byte("{\"id\":\"same\"}\n{\"id\":\"same\"}\n")); err == nil {
+		t.Fatal("duplicate fact IDs were accepted")
+	}
+	if _, err := parseLegacyTasks([]byte("{\"id\":\"task\",\"status\":\"queued\"}\n")); err == nil {
+		t.Fatal("unsupported task state was accepted")
+	}
+	if _, err := parseLegacyTasks([]byte("{\"id\":\"same\",\"status\":\"open\"}\n{\"id\":\"same\",\"status\":\"closed\"}\n")); err == nil {
+		t.Fatal("duplicate task IDs were accepted")
+	}
+	if err := scanLegacyJSONL(bytes.Repeat([]byte("x"), legacyImportMaxLineBytes+1), func([]byte, int) error { return nil }); err == nil {
+		t.Fatal("oversized JSONL line was accepted")
+	}
+}
+
+func TestReadLegacyFileRejectsSymlinkNonRegularAndOversizedFiles(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target.jsonl")
+	if err := os.WriteFile(target, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlink := filepath.Join(base, "link.jsonl")
+	if err := os.Symlink(target, symlink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readLegacyFile(symlink); err == nil {
+		t.Fatal("symlinked legacy file was accepted")
+	}
+	if _, err := readLegacyFile(base); err == nil {
+		t.Fatal("directory was accepted as a legacy file")
+	}
+	oversized := filepath.Join(base, "oversized.jsonl")
+	file, err := os.Create(oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(legacyImportMaxFileBytes + 1); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readLegacyFile(oversized); err == nil {
+		t.Fatal("oversized legacy file was accepted")
+	}
+}
+
+func TestImportLegacyHandlesEmptySnapshotAndRejectsEmptySourcePath(t *testing.T) {
+	store := newImportTestStore(t, "owner-import-empty")
+	if _, err := store.ImportLegacy(context.Background(), " "); err == nil {
+		t.Fatal("empty legacy source directory was accepted")
+	}
+	result, err := store.ImportLegacy(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatalf("import empty legacy snapshot: %v", err)
+	}
+	if result.Facts != 0 || result.Tasks != 0 || result.SnapshotID == "" {
+		t.Fatalf("empty snapshot result = %+v", result)
+	}
+}
 
 func TestImportLegacyProjectsRealFormatFixture(t *testing.T) {
 	store := newImportTestStore(t, "owner-import-fixture")
