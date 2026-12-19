@@ -110,6 +110,44 @@ func TestServiceScopedManualCRUDAndCanonicalKeyUniqueness(t *testing.T) {
 	}
 }
 
+func TestServiceRejectsStoreBoundToAnotherOwner(t *testing.T) {
+	store, _, _ := newManualService(t)
+	if _, err := memory.NewService(memory.OwnerID("owner-b"), store); !errors.Is(err, memory.ErrOwnerMismatch) {
+		t.Fatalf("NewService() owner mismatch error = %v, want ErrOwnerMismatch", err)
+	}
+}
+
+func TestServiceEvidenceNotifierIsExplicit(t *testing.T) {
+	store, _, _ := newManualService(t)
+	plain, err := memory.NewService(memory.OwnerID("owner-service-test"), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plain.NotifyCommitted(context.Background(), memory.EvidenceSignal{SessionID: "session-a"}); err == nil {
+		t.Fatal("service silently discarded a committed-evidence signal")
+	}
+	notifier := &evidenceNotifierStub{}
+	wired, err := memory.NewService(memory.OwnerID("owner-service-test"), store, notifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wired.NotifyCommitted(context.Background(), memory.EvidenceSignal{SessionID: "session-a"}); err != nil {
+		t.Fatalf("forward committed-evidence signal: %v", err)
+	}
+	if !notifier.notified {
+		t.Fatal("committed-evidence signal was not forwarded")
+	}
+}
+
+type evidenceNotifierStub struct {
+	notified bool
+}
+
+func (n *evidenceNotifierStub) NotifyCommitted(_ context.Context, _ memory.EvidenceSignal) error {
+	n.notified = true
+	return nil
+}
+
 func TestServiceRejectsInvalidCategoryBeforeStoreWrite(t *testing.T) {
 	_, service, _ := newManualService(t)
 	_, err := service.Remember(context.Background(), memory.Actor{Kind: memory.ActorOperator, ID: "operator"}, memory.ManualInput{
@@ -190,5 +228,9 @@ func newManualService(t *testing.T) (*sqlite.Store, memory.Service, string) {
 			t.Errorf("close sqlite store: %v", err)
 		}
 	})
-	return store, memory.NewService(store), path
+	service, err := memory.NewService(memory.OwnerID("owner-service-test"), store)
+	if err != nil {
+		t.Fatalf("create memory service: %v", err)
+	}
+	return store, service, path
 }

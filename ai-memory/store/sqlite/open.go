@@ -156,6 +156,10 @@ func bindDatabaseOwner(db *sql.DB, ownerID memory.OwnerID) error {
 	return nil
 }
 
+func (s *Store) OwnerID() memory.OwnerID {
+	return s.ownerID
+}
+
 func (s *Store) Close() error {
 	s.once.Do(func() {
 		s.closeErr = s.db.Close()
