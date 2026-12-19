@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/logger"
@@ -533,6 +535,82 @@ func (c *Config) setLLMModelField(providerName, path, value string) error {
 	return nil
 }
 
+func validateMemoryHTTPTokenFile(memoryConfig runtimeconfig.MemoryConfig) error {
+	httpConfig := memoryConfig.Service.HTTP
+	if !httpConfig.Enabled {
+		return nil
+	}
+	tokenPath := strings.TrimSpace(httpConfig.TokenFile)
+	tokenFile, err := os.OpenFile(tokenPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("memory HTTP token file is unavailable: %w", err)
+	}
+	defer tokenFile.Close()
+
+	info, err := tokenFile.Stat()
+	if err != nil {
+		return fmt.Errorf("memory HTTP token file cannot be inspected: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("memory HTTP token file must be a regular file")
+	}
+	mode := info.Mode().Perm()
+	if mode&0o077 != 0 || mode&0o400 == 0 {
+		return fmt.Errorf("memory HTTP token file must be owner-readable and private")
+	}
+	if info.Size() > 4097 {
+		return fmt.Errorf("memory HTTP token file exceeds its size limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(tokenFile, 4098))
+	if err != nil {
+		return fmt.Errorf("memory HTTP token file cannot be read: %w", err)
+	}
+	token := strings.TrimSpace(string(data))
+	if len(token) < 32 || len(token) > 4096 {
+		return fmt.Errorf("memory HTTP token must contain between 32 and 4096 bytes")
+	}
+	for _, char := range token {
+		if char < '!' || char > '~' {
+			return fmt.Errorf("memory HTTP token must contain only visible ASCII characters")
+		}
+	}
+	if !hasHighEntropyMemoryHTTPToken(token) {
+		return fmt.Errorf("memory HTTP token has insufficient character diversity")
+	}
+	return nil
+}
+
+func hasHighEntropyMemoryHTTPToken(token string) bool {
+	counts := make(map[byte]int)
+	for i := range token {
+		counts[token[i]]++
+	}
+	entropy := 0.0
+	for _, count := range counts {
+		probability := float64(count) / float64(len(token))
+		entropy -= probability * math.Log2(probability)
+	}
+	if entropy < 3.5 {
+		return false
+	}
+	for period := 1; period <= len(token)/2; period++ {
+		if len(token)%period != 0 {
+			continue
+		}
+		repeated := true
+		for i := period; i < len(token); i++ {
+			if token[i] != token[i%period] {
+				repeated = false
+				break
+			}
+		}
+		if repeated {
+			return false
+		}
+	}
+	return true
+}
+
 // Load 读取 YAML 配置文件，返回合并默认值后的 Config。
 // 文件不存在时返回默认配置；无效配置返回 nil，调用方必须停止启动而不是带着默认值瞎跑。
 func Load(path string) *Config {
@@ -622,6 +700,14 @@ func Load(path string) *Config {
 		slog.Error("config: invalid dispatch configuration", "err", err)
 		return nil
 	}
+	if err := cfg.Memory.Validate(); err != nil {
+		slog.Error("config: invalid memory configuration", "err", err)
+		return nil
+	}
+	if err := validateMemoryHTTPTokenFile(cfg.Memory); err != nil {
+		slog.Error("config: invalid memory HTTP token file", "err", err)
+		return nil
+	}
 	return cfg
 }
 
@@ -632,6 +718,12 @@ func Save(cfg *Config, path string) error {
 	}
 	if err := cfg.Reviewer.ValidateWithLLM(cfg.LLM); err != nil {
 		return fmt.Errorf("config: invalid reviewer configuration: %w", err)
+	}
+	if err := cfg.Memory.Validate(); err != nil {
+		return fmt.Errorf("config: invalid memory configuration: %w", err)
+	}
+	if err := validateMemoryHTTPTokenFile(cfg.Memory); err != nil {
+		return fmt.Errorf("config: invalid memory HTTP token file: %w", err)
 	}
 	data, err := yaml.Marshal(cfg)
 	if err != nil {

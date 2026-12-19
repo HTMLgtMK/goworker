@@ -431,7 +431,12 @@ func TestDefaultConfig(t *testing.T) {
 		t.Fatal("Default() returned nil")
 	}
 	wantMemory := MemoryConfig{
-		Enabled: true, TaskKeep: 50, TaskInjectN: 3, LtmInjectTopK: 8, LtmExtract: true,
+		Enabled: true, Backend: MemoryBackendLegacy,
+		Service: MemoryServiceConfig{
+			IdleSeconds: 1800, ExtractTokens: 8000, ConsolidateIdleSeconds: 300,
+			DailyTokens: 40000, JobTimeoutSeconds: 30, MaxAttempts: 3,
+		},
+		TaskKeep: 50, TaskInjectN: 3, LtmInjectTopK: 8, LtmExtract: true,
 		InjectBudgetRatio: 0.15, UserMaxChars: 1500, AgentsMaxChars: 4096,
 	}
 	if cfg.Memory != wantMemory {
