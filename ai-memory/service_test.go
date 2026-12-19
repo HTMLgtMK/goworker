@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	memory "github.com/tinguo/goworker/ai-memory"
+	"github.com/tinguo/goworker/ai-memory/retriever"
 	"github.com/tinguo/goworker/ai-memory/store/sqlite"
 	_ "modernc.org/sqlite"
 )
@@ -110,6 +111,65 @@ func TestServiceScopedManualCRUDAndCanonicalKeyUniqueness(t *testing.T) {
 	}
 }
 
+func TestServiceUsesRetrieverForActiveAndExplicitHistorySearch(t *testing.T) {
+	store, _, _ := newManualService(t)
+	ctx := context.Background()
+	owner := memory.OwnerID("owner-service-test")
+	operator := memory.Actor{Kind: memory.ActorOperator, ID: "operator"}
+	content, err := store.Remember(ctx, memory.ManualInput{
+		Category: memory.CategoryKnowledge,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "language preference details",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exactKey, err := store.Remember(ctx, memory.ManualInput{
+		Key:      "language",
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "English",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.Remember(ctx, memory.ManualInput{
+		Category: memory.CategoryTask,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "language migration",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Archive(ctx, task.ID, task.Revision); err != nil {
+		t.Fatal(err)
+	}
+	backend := retriever.New(owner, store)
+	service, err := memory.NewService(owner, store, memory.ServiceOptions{Searcher: backend})
+	if err != nil {
+		t.Fatalf("NewService(): %v", err)
+	}
+	active, err := service.Search(ctx, operator, memory.SearchQuery{Text: "language", Scope: memory.Scope{Kind: memory.ScopeGlobal}})
+	if err != nil {
+		t.Fatalf("active Search(): %v", err)
+	}
+	if len(active) != 2 || active[0].ID != exactKey.ID || active[1].ID != content.ID {
+		t.Fatalf("active retrieval results = %+v", active)
+	}
+	history, err := service.Search(ctx, operator, memory.SearchQuery{
+		Text:           "language",
+		Scope:          memory.Scope{Kind: memory.ScopeGlobal},
+		Categories:     []memory.Category{memory.CategoryTask},
+		IncludeHistory: true,
+	})
+	if err != nil {
+		t.Fatalf("history Search(): %v", err)
+	}
+	if len(history) != 1 || history[0].ID != task.ID || history[0].Status != memory.ItemArchived {
+		t.Fatalf("history retrieval results = %+v", history)
+	}
+}
+
 func TestServiceRejectsStoreBoundToAnotherOwner(t *testing.T) {
 	store, _, _ := newManualService(t)
 	if _, err := memory.NewService(memory.OwnerID("owner-b"), store); !errors.Is(err, memory.ErrOwnerMismatch) {
@@ -127,7 +187,7 @@ func TestServiceEvidenceNotifierIsExplicit(t *testing.T) {
 		t.Fatal("service silently discarded a committed-evidence signal")
 	}
 	notifier := &evidenceNotifierStub{}
-	wired, err := memory.NewService(memory.OwnerID("owner-service-test"), store, notifier)
+	wired, err := memory.NewService(memory.OwnerID("owner-service-test"), store, memory.ServiceOptions{Notifier: notifier})
 	if err != nil {
 		t.Fatal(err)
 	}
