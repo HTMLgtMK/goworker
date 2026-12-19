@@ -12,7 +12,10 @@
 
 **Decision**：用 SQLite 单文件逻辑库及明确的跨实体事务，根包经窄 port 调用；现有 FileStore 仅保留作旧后端和迁移源。首选 CGO-free [`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite)。PR1 用临时 build tag 把同一候选适配器及驱动实际接入发布 CLI 入口和 `daemon/mobile` 验证产物；在确认 Android `./mobile` 的依赖闭包包含驱动、且通过实际 AAR JNI 路径在 app 私有目录完成读写/回滚/重开后才锁版本。Linux/Darwin 无 CGO 发布矩阵也必须构建含驱动的产物。普通 AAR 编译通过、孤立模块测试或只看 `go list` 都不能替代这个门禁；探针不进默认产物。SQLite API 用 `database/sql`，driver 只落在实现包；短写事务从 immediate 开始，有界 busy 与取消；连接初始化校验事务耐久参数和外键。首版不以 WAL 提升吞吐为目标，采用默认 rollback-journal + FULL synchronous 验证单写；不能把 SQLite 的写事务锁当成宿主所有权锁。
 
-**T001 implementation check (2026-12-19)**：`modernc.org/sqlite@v1.64.0` 是目前候选；模块声明 `go 1.26.0`，与三个目标模块 `go 1.26.1` 相容，CGo-free。它在本机通过 `GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOWORK=off go -C <module-cache>/modernc.org/sqlite@v1.64.0 build .`；模块 `go.mod` 有 5 个 direct 和 6 个 indirect requirements，包闭包 144 项。上游 pkg.go.dev 平台表未列 Android，因此只算初筛，不算正式支持证据。`gomobile` 存在但报告 binary out-of-date；当前 `adb devices -l` 无设备。T002 必须先在隔离 GOBIN 安装仓库锁定的 gomobile revision，再构建**实际含驱动**的 AAR；没有 Android runtime smoke 的授权设备就保持 T002/PR1 未通过，不能 pin 版本或继续 T004–T017。
+**T001 implementation check (2026-12-19)**：`modernc.org/sqlite@v1.64.0` 是目前候选；模块声明 `go 1.26.0`，与三个目标模块 `go 1.26.1` 相容，CGo-free。它在本机通过 `GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOWORK=off go -C <module-cache>/modernc.org/sqlite@v1.64.0 build .`；模块 `go.mod` 有 5 个 direct 和 6 个 indirect requirements，包闭包 144 项。上游 pkg.go.dev 平台表未列 Android，因此只算初筛，不算正式支持证据。T002 完成了以下实测后才关闭兼容门禁。
+
+**T002 implementation check (2026-12-19)**：隔离安装仓库锁定 revision 的 `gomobile`/`gobind` 并初始化；候选驱动链接的 CLI smoke 与 Android AAR 均在 CGO 关闭下成功，AAR 包含四个 ABI 的 `libgojni.so`，绑定导出了仅由 `memory_sqlite_smoke` tag 提供的探针。对应 `go list -deps` 闭包包含 `modernc.org/sqlite`。通过 `goworkerclient` 的 instrumentation harness 在 Redmi Note 8 Pro（Android 11）app-private files 目录实际打开数据库、写入、回滚、关闭并重开验证，4 个 client instrumentation tests 全部通过。原 AAR 已恢复、临时 Kotlin harness 已移除；`ai-memory/go.mod` 尚未 pin，留给 T003。
+
 
 **Rationale**：旧 `ai-memory/store.go` 在独立 JSONL 文件各自提交，不能同时提交变更、候选处置、作业和游标。SQLite 提供原子事务、复合唯一约束和 CAS，不必维护自制 WAL。数据读写量和部署形态不需要外部数据库或分布式队列。SQLite 的事务锁不等于宿主所有权锁，运行期间还需私有目录中的非阻塞文件锁。
 
