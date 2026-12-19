@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func newTransactionTestStore(t *testing.T) *Store {
@@ -39,11 +41,43 @@ func TestOpenCreatesMemoryServiceSchema(t *testing.T) {
 	for _, name := range []string{
 		"memory_metadata", "memory_items", "memory_revisions", "memory_dirty_sessions",
 		"memory_extraction_progress", "memory_jobs", "memory_candidate_batches",
-		"memory_candidates", "memory_forget_fences", "memory_revoked_evidence", "memory_audit",
+		"memory_candidates", "memory_conflicts", "memory_forget_fences", "memory_revoked_evidence", "memory_audit",
 	} {
 		if !found[name] {
 			t.Errorf("schema is missing table %q", name)
 		}
+	}
+}
+
+func TestWriteTransactionBoundsBusyWait(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.sqlite")
+	store, err := Open(path, "owner-a")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	locker, err := sql.Open("sqlite", databaseDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	locker.SetMaxOpenConns(1)
+	lockTx, err := locker.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin competing writer: %v", err)
+	}
+	defer lockTx.Rollback()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err = store.writeTx(ctx, func(*sql.Tx) error { return nil })
+	if err == nil {
+		t.Fatal("write transaction succeeded while another writer held the database")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("busy write took %s, exceeded the bounded wait", elapsed)
 	}
 }
 
@@ -68,6 +102,124 @@ func TestOpenSetsSchemaVersion(t *testing.T) {
 	}
 	if version != 1 {
 		t.Fatalf("schema version = %d, want 1", version)
+	}
+}
+
+func TestOpenValidatesDurableConnectionSettings(t *testing.T) {
+	store := newTransactionTestStore(t)
+	var foreignKeys, synchronous int
+	var journalMode string
+	if err := store.db.QueryRow(`PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`PRAGMA synchronous`).Scan(&synchronous); err != nil {
+		t.Fatal(err)
+	}
+	if foreignKeys != 1 || !strings.EqualFold(journalMode, "delete") || synchronous != 2 {
+		t.Fatalf("connection settings = foreign_keys:%d journal_mode:%q synchronous:%d", foreignKeys, journalMode, synchronous)
+	}
+}
+
+func TestOpenRejectsUnsupportedSchemaVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.sqlite")
+	store, err := Open(path, "owner-a")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if _, err := store.db.Exec(`PRAGMA user_version = 2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, "owner-a")
+	if reopened != nil {
+		_ = reopened.Close()
+	}
+	if err == nil {
+		t.Fatal("unsupported schema version was accepted")
+	}
+}
+
+func TestVerifyConnectionSettingsRejectsUnsafePragma(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pragma string
+	}{
+		{name: "foreign keys disabled", pragma: `PRAGMA foreign_keys = OFF`},
+		{name: "write-ahead journal", pragma: `PRAGMA journal_mode = WAL`},
+		{name: "non-full synchronous", pragma: `PRAGMA synchronous = NORMAL`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTransactionTestStore(t)
+			if _, err := store.db.Exec(tc.pragma); err != nil {
+				t.Fatalf("change pragma: %v", err)
+			}
+			if err := verifyConnectionSettings(store.db); err == nil {
+				t.Fatal("unsafe SQLite connection settings were accepted")
+			}
+		})
+	}
+}
+
+func TestInitializeSchemaRejectsUnversionedApplicationTables(t *testing.T) {
+	store := newTransactionTestStore(t)
+	if _, err := store.db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`CREATE TABLE unexpected (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSchema(store.db); err == nil {
+		t.Fatal("unversioned application tables were accepted")
+	}
+}
+
+func TestInitializeSchemaRollsBackAfterDDLFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.sqlite")
+	db, err := sql.Open("sqlite", databaseDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE memory_metadata (singleton INTEGER PRIMARY KEY, owner_id TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO memory_metadata (singleton, owner_id) VALUES (1, 'owner-a')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA query_only = ON`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSchema(db); err == nil {
+		t.Fatal("schema initialization succeeded on a read-only connection")
+	}
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 0 {
+		t.Fatalf("schema version after failed initialization = %d, want 0", version)
+	}
+}
+
+func TestSQLiteSetupRejectsClosedDatabase(t *testing.T) {
+	store := newTransactionTestStore(t)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := bindDatabaseOwner(store.db, "owner-a"); err == nil {
+		t.Fatal("owner binding succeeded on a closed database")
+	}
+	if err := initializeSchema(store.db); err == nil {
+		t.Fatal("schema initialization succeeded on a closed database")
+	}
+	if err := verifyConnectionSettings(store.db); err == nil {
+		t.Fatal("connection verification succeeded on a closed database")
 	}
 }
 

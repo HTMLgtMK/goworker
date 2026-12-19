@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +30,7 @@ func Open(path string, ownerID memory.OwnerID) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: prepare database: %w", err)
 	}
-	db, err := sql.Open("sqlite", absolutePath)
+	db, err := sql.Open("sqlite", databaseDSN(absolutePath))
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: open database: %w", err)
 	}
@@ -38,7 +39,15 @@ func Open(path string, ownerID memory.OwnerID) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite: verify database: %w", err)
 	}
+	if err := verifyConnectionSettings(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := bindDatabaseOwner(db, ownerID); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := initializeSchema(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -152,4 +161,35 @@ func (s *Store) Close() error {
 		s.closeErr = s.db.Close()
 	})
 	return s.closeErr
+}
+
+func databaseDSN(path string) string {
+	query := url.Values{
+		"_busy_timeout": {"1000"},
+		"_foreign_keys": {"on"},
+		"_journal_mode": {"DELETE"},
+		"_synchronous":  {"FULL"},
+		"_txlock":       {"immediate"},
+	}
+	databaseURI := url.URL{Scheme: "file", Path: path}
+	databaseURI.RawQuery = query.Encode()
+	return databaseURI.String()
+}
+
+func verifyConnectionSettings(db *sql.DB) error {
+	var foreignKeys, synchronous int
+	var journalMode string
+	if err := db.QueryRow(`PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
+		return fmt.Errorf("sqlite: verify foreign key enforcement: %w", err)
+	}
+	if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		return fmt.Errorf("sqlite: verify journal mode: %w", err)
+	}
+	if err := db.QueryRow(`PRAGMA synchronous`).Scan(&synchronous); err != nil {
+		return fmt.Errorf("sqlite: verify synchronous mode: %w", err)
+	}
+	if foreignKeys != 1 || !strings.EqualFold(journalMode, "delete") || synchronous != 2 {
+		return fmt.Errorf("sqlite: unsafe connection settings: foreign_keys=%d journal_mode=%q synchronous=%d", foreignKeys, journalMode, synchronous)
+	}
+	return nil
 }
