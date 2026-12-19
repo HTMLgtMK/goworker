@@ -23,6 +23,36 @@ func TestDefaultMemoryServiceIsDisabledAndUsesLegacyBackend(t *testing.T) {
 	}
 }
 
+func TestMemoryConfigValidateWithLLMRejectsUnknownAutomaticProviderOrModel(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		providerName string
+		model        string
+	}{
+		{name: "unknown provider", providerName: "missing-provider", model: "gpt-4o"},
+		{name: "unknown model", providerName: "openai", model: "missing-model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := DefaultMemory()
+			memory.Backend = MemoryBackendService
+			memory.Service.Automatic = true
+			memory.Service.ProviderName = tc.providerName
+			memory.Service.Model = tc.model
+
+			if err := memory.ValidateWithLLM(DefaultLLM()); err == nil {
+				t.Fatalf("automatic memory config with unregistered %s %q/%q was accepted", tc.name, tc.providerName, tc.model)
+			}
+		})
+	}
+}
+
+func TestDefaultMemoryConfigValidateWithLLMRemainsDisabled(t *testing.T) {
+	memory := DefaultMemory()
+	if err := memory.ValidateWithLLM(DefaultLLM()); err != nil {
+		t.Fatalf("validate disabled default memory config: %v", err)
+	}
+}
+
 func TestMemoryConfigValidation(t *testing.T) {
 	valid := DefaultMemory()
 	if err := valid.Validate(); err != nil {

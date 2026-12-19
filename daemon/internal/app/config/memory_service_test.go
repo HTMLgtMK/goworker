@@ -149,3 +149,56 @@ func TestLoadRejectsInvalidMemoryServiceConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadRejectsUnregisteredAutomaticMemoryProviderOrModel(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		providerName string
+		model        string
+	}{
+		{name: "unknown provider", providerName: "missing-provider", model: "gpt-4o"},
+		{name: "unknown model", providerName: "openai", model: "missing-model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			data := fmt.Sprintf(`memory:
+  backend: service
+  service:
+    automatic: true
+    provider_name: %q
+    model: %q
+`, tc.providerName, tc.model)
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if cfg := Load(path); cfg != nil {
+				t.Fatalf("Load accepted unregistered automatic memory %s %q/%q", tc.name, tc.providerName, tc.model)
+			}
+		})
+	}
+}
+
+func TestSaveRejectsUnregisteredAutomaticMemoryProviderOrModel(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		providerName string
+		model        string
+	}{
+		{name: "unknown provider", providerName: "missing-provider", model: "gpt-4o"},
+		{name: "unknown model", providerName: "openai", model: "missing-model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.Memory.Backend = "service"
+			cfg.Memory.Service.Automatic = true
+			cfg.Memory.Service.ProviderName = tc.providerName
+			cfg.Memory.Service.Model = tc.model
+			path := filepath.Join(t.TempDir(), "config.yaml")
+
+			if err := Save(cfg, path); err == nil {
+				t.Fatalf("Save accepted unregistered automatic memory %s %q/%q", tc.name, tc.providerName, tc.model)
+			}
+		})
+	}
+}
