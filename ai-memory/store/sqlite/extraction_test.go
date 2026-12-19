@@ -6,7 +6,26 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 )
+
+func TestCompleteExtractionRejectsInvalidRequest(t *testing.T) {
+	store := newTransactionTestStore(t)
+	for _, tc := range []struct {
+		name       string
+		completion ExtractionCompletion
+	}{
+		{name: "invalid result", completion: ExtractionCompletion{JobID: "job", BatchID: "batch"}},
+		{name: "missing job", completion: ExtractionCompletion{BatchID: "batch", ResultValid: true}},
+		{name: "missing batch", completion: ExtractionCompletion{JobID: "job", ResultValid: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := store.CompleteExtraction(context.Background(), tc.completion); err == nil {
+				t.Fatal("CompleteExtraction() accepted an invalid request")
+			}
+		})
+	}
+}
 
 func TestCompleteExtractionAcknowledgesSuccessfulEmptyResult(t *testing.T) {
 	store := newTransactionTestStore(t)
@@ -17,10 +36,10 @@ func TestCompleteExtractionAcknowledgesSuccessfulEmptyResult(t *testing.T) {
 	}
 	reservation := ExtractionReservation{
 		JobID: "job-empty", SessionID: "session-a", Incarnation: "incarnation-a",
-		Generation: generation,
-		Evidence:   []EvidenceRef{{MessageID: "message-a", HeadOffset: 12}},
+		Generation: generation, MaxAttempts: 2, DailyQuota: 100, BudgetTokens: 10,
+		Evidence: []EvidenceRef{{MessageID: "message-a", HeadOffset: 12}},
 	}
-	if err := store.ReserveExtraction(ctx, reservation); err != nil {
+	if err := store.ReserveExtraction(ctx, reservation, time.Now()); err != nil {
 		t.Fatalf("reserve empty extraction: %v", err)
 	}
 	if err := store.CompleteExtraction(ctx, ExtractionCompletion{
@@ -48,10 +67,10 @@ func TestCompleteExtractionRollsBackAfterPartialDatabaseCompletion(t *testing.T)
 	}
 	reservation := ExtractionReservation{
 		JobID: "job-atomic", SessionID: "session-a", Incarnation: "incarnation-a",
-		Generation: generation,
-		Evidence:   []EvidenceRef{{MessageID: "message-a", HeadOffset: 12}},
+		Generation: generation, MaxAttempts: 2, DailyQuota: 100, BudgetTokens: 10,
+		Evidence: []EvidenceRef{{MessageID: "message-a", HeadOffset: 12}},
 	}
-	if err := store.ReserveExtraction(ctx, reservation); err != nil {
+	if err := store.ReserveExtraction(ctx, reservation, time.Now()); err != nil {
 		t.Fatalf("reserve extraction: %v", err)
 	}
 	before := readProgressRow(t, store.db, "session-a", "incarnation-a")
@@ -90,9 +109,9 @@ func TestCompleteExtractionRejectsChangedDirtyGeneration(t *testing.T) {
 	}
 	if err := store.ReserveExtraction(ctx, ExtractionReservation{
 		JobID: "job-stale", SessionID: "session-a", Incarnation: "incarnation-a",
-		Generation: reservedGeneration,
-		Evidence:   []EvidenceRef{{MessageID: "message-a", HeadOffset: 12}},
-	}); err != nil {
+		Generation: reservedGeneration, MaxAttempts: 2, DailyQuota: 100, BudgetTokens: 10,
+		Evidence: []EvidenceRef{{MessageID: "message-a", HeadOffset: 12}},
+	}, time.Now()); err != nil {
 		t.Fatalf("reserve extraction: %v", err)
 	}
 	if _, err := store.MarkDirty(ctx, "session-a", "incarnation-a", "branch-a", 24, "committed"); err != nil {
@@ -115,6 +134,71 @@ func TestCompleteExtractionRejectsChangedDirtyGeneration(t *testing.T) {
 	assertJobStatus(t, store.db, "job-stale", "running")
 }
 
+func TestReserveExtractionRejectsInvalidAndStaleRequests(t *testing.T) {
+	t.Run("missing evidence identity", func(t *testing.T) {
+		store := newTransactionTestStore(t)
+		if err := store.ReserveExtraction(context.Background(), ExtractionReservation{JobID: "job", SessionID: "session", Incarnation: "inc"}, time.Now()); err == nil {
+			t.Fatal("ReserveExtraction() accepted an empty evidence set")
+		}
+	})
+
+	t.Run("budget exceeds quota", func(t *testing.T) {
+		store := newTransactionTestStore(t)
+		reservation := reserveTestExtraction(t, store, "job-budget-invalid", "session-budget-invalid", 5, 6)
+		if err := store.ReserveExtraction(context.Background(), reservation, time.Now()); !errors.Is(err, ErrDailyQuotaExceeded) {
+			t.Fatalf("ReserveExtraction() error = %v, want ErrDailyQuotaExceeded", err)
+		}
+	})
+
+	t.Run("generation changed", func(t *testing.T) {
+		store := newTransactionTestStore(t)
+		reservation := reserveTestExtraction(t, store, "job-stale-generation", "session-stale-generation", 100, 10)
+		if _, err := store.MarkDirty(context.Background(), reservation.SessionID, reservation.Incarnation, "branch-a", 24, "committed"); err != nil {
+			t.Fatalf("advance generation: %v", err)
+		}
+		if err := store.ReserveExtraction(context.Background(), reservation, time.Now()); err == nil {
+			t.Fatal("ReserveExtraction() accepted a stale generation")
+		}
+	})
+
+	t.Run("conflicting active reservation", func(t *testing.T) {
+		store := newTransactionTestStore(t)
+		first := reserveTestExtraction(t, store, "job-active-a", "session-active", 100, 10)
+		if err := store.ReserveExtraction(context.Background(), first, time.Now()); err != nil {
+			t.Fatalf("reserve first job: %v", err)
+		}
+		second := reserveTestExtraction(t, store, "job-active-b", "session-active", 100, 10)
+		if err := store.ReserveExtraction(context.Background(), second, time.Now()); err == nil {
+			t.Fatal("ReserveExtraction() accepted a second active job for the same session")
+		}
+	})
+
+	t.Run("changed evidence snapshot", func(t *testing.T) {
+		store := newTransactionTestStore(t)
+		reservation := reserveTestExtraction(t, store, "job-changed-evidence", "session-changed-evidence", 100, 10)
+		now := time.Now().UTC().Truncate(time.Second)
+		if err := store.ReserveExtraction(context.Background(), reservation, now); err != nil {
+			t.Fatalf("reserve first attempt: %v", err)
+		}
+		retryAt := now.Add(-time.Second)
+		if err := store.FailExtraction(context.Background(), reservation.JobID, "provider_error", reservation.MaxAttempts, now, retryAt); err != nil {
+			t.Fatalf("fail first attempt: %v", err)
+		}
+		reservation.Evidence = append([]EvidenceRef(nil), reservation.Evidence...)
+		reservation.Evidence[0].MessageID = "different-message"
+		if err := store.ReserveExtraction(context.Background(), reservation, now); err == nil {
+			t.Fatal("ReserveExtraction() accepted changed evidence for an existing job")
+		}
+	})
+}
+
+func TestFailExtractionRejectsMissingRunningJob(t *testing.T) {
+	store := newTransactionTestStore(t)
+	if err := store.FailExtraction(context.Background(), "missing-job", "provider_error", 1, time.Now(), time.Now()); err == nil {
+		t.Fatal("FailExtraction() succeeded without a running job")
+	}
+}
+
 func TestReserveExtractionRejectsCancelledContext(t *testing.T) {
 	store := newTransactionTestStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -122,7 +206,7 @@ func TestReserveExtractionRejectsCancelledContext(t *testing.T) {
 	if err := store.ReserveExtraction(ctx, ExtractionReservation{
 		JobID: "job-cancelled", SessionID: "session-a", Incarnation: "incarnation-a",
 		Evidence: []EvidenceRef{{MessageID: "message-a", HeadOffset: 12}},
-	}); !errors.Is(err, context.Canceled) {
+	}, time.Now()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("reserve with cancelled context error = %v, want context.Canceled", err)
 	}
 	var jobs int
@@ -159,5 +243,198 @@ func assertJobStatus(t *testing.T, db *sql.DB, jobID, want string) {
 	}
 	if got != want {
 		t.Fatalf("job status = %q, want %q", got, want)
+	}
+}
+
+func reserveTestExtraction(t *testing.T, store *Store, jobID, sessionID string, quota, budget int) ExtractionReservation {
+	t.Helper()
+	generation, err := store.MarkDirty(context.Background(), sessionID, "incarnation-"+sessionID, "branch-a", 12, "committed")
+	if err != nil {
+		t.Fatalf("mark %s dirty: %v", sessionID, err)
+	}
+	return ExtractionReservation{
+		JobID: jobID, SessionID: sessionID, Incarnation: "incarnation-" + sessionID,
+		Generation: generation, Evidence: []EvidenceRef{{MessageID: "message-" + sessionID, HeadOffset: 12}},
+		MaxAttempts: 3, DailyQuota: quota, BudgetTokens: budget,
+	}
+}
+
+func TestReserveExtractionRejectsExhaustedQuota(t *testing.T) {
+	store := newTransactionTestStore(t)
+	reservation := reserveTestExtraction(t, store, "job-zero-budget", "session-zero-budget", 0, 1)
+	if err := store.ReserveExtraction(context.Background(), reservation, time.Now()); !errors.Is(err, ErrDailyQuotaExceeded) {
+		t.Fatalf("zero-quota reservation error = %v, want quota exceeded", err)
+	}
+	var jobs int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_jobs WHERE owner_id = ? AND job_id = ?`,
+		string(store.ownerID), reservation.JobID).Scan(&jobs); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Fatalf("jobs created with exhausted quota = %d, want 0", jobs)
+	}
+}
+
+func TestDailyBudgetReservationsPreventConcurrentOverspend(t *testing.T) {
+	store := newTransactionTestStore(t)
+	reservations := []ExtractionReservation{
+		reserveTestExtraction(t, store, "job-budget-a", "session-budget-a", 10, 6),
+		reserveTestExtraction(t, store, "job-budget-b", "session-budget-b", 10, 6),
+	}
+	start := make(chan struct{})
+	results := make(chan error, len(reservations))
+	for _, reservation := range reservations {
+		go func(reservation ExtractionReservation) {
+			<-start
+			results <- store.ReserveExtraction(context.Background(), reservation, time.Now())
+		}(reservation)
+	}
+	close(start)
+	var admitted, denied int
+	for range reservations {
+		err := <-results
+		switch {
+		case err == nil:
+			admitted++
+		case errors.Is(err, ErrDailyQuotaExceeded):
+			denied++
+		default:
+			t.Fatalf("reservation error = %v", err)
+		}
+	}
+	if admitted != 1 || denied != 1 {
+		t.Fatalf("admitted=%d denied=%d, want one of each", admitted, denied)
+	}
+}
+
+func TestSuccessfulExtractionChargesFixedReservation(t *testing.T) {
+	store := newTransactionTestStore(t)
+	reservation := reserveTestExtraction(t, store, "job-settled", "session-settled", 10, 7)
+	if err := store.ReserveExtraction(context.Background(), reservation, time.Now()); err != nil {
+		t.Fatalf("reserve extraction: %v", err)
+	}
+	activeReserved, activeUsage, err := store.ExtractionBudget(context.Background(), reservation.JobID)
+	if err != nil {
+		t.Fatalf("read active extraction budget: %v", err)
+	}
+	if activeReserved != 7 || activeUsage != 0 {
+		t.Fatalf("active budget = (%d, %d), want (7, 0)", activeReserved, activeUsage)
+	}
+	if err := store.CompleteExtraction(context.Background(), ExtractionCompletion{
+		JobID: reservation.JobID, BatchID: "batch-settled", ResultValid: true,
+	}); err != nil {
+		t.Fatalf("complete extraction: %v", err)
+	}
+	var status string
+	var charged int
+	if err := store.db.QueryRow(`SELECT status, reserved_tokens FROM memory_job_attempts WHERE owner_id = ? AND job_id = ? AND attempt_no = 1`,
+		string(store.ownerID), reservation.JobID).Scan(&status, &charged); err != nil {
+		t.Fatalf("read settled attempt: %v", err)
+	}
+	if status != "charged" || charged != 7 {
+		t.Fatalf("settled attempt = (%q, %d), want (charged, 7)", status, charged)
+	}
+	reservedAfter, usageAfter, err := store.ExtractionBudget(context.Background(), reservation.JobID)
+	if err != nil {
+		t.Fatalf("read settled job budget: %v", err)
+	}
+	if reservedAfter != 0 || usageAfter != 7 {
+		t.Fatalf("settled job budget = (%d, %d), want (0, 7)", reservedAfter, usageAfter)
+	}
+}
+
+func TestRecoveryTerminalizesCrashOnFinalAttempt(t *testing.T) {
+	store := newTransactionTestStore(t)
+	reservation := reserveTestExtraction(t, store, "job-final-crash", "session-final-crash", 10, 6)
+	reservation.MaxAttempts = 1
+	if err := store.ReserveExtraction(context.Background(), reservation, time.Now()); err != nil {
+		t.Fatalf("reserve final attempt: %v", err)
+	}
+	jobs, err := store.RecoverableExtractions(context.Background(), time.Now())
+	if err != nil {
+		t.Fatalf("recover interrupted final attempt: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].Status != "failed" || jobs[0].Attempts != 1 || jobs[0].MaxAttempts != 1 {
+		t.Fatalf("recovered final attempt = %+v, want terminal failed state", jobs)
+	}
+	reserved, charged, err := store.ExtractionBudget(context.Background(), reservation.JobID)
+	if err != nil {
+		t.Fatalf("read final-attempt budget: %v", err)
+	}
+	if reserved != 0 || charged != 6 {
+		t.Fatalf("final-attempt budget = (%d, %d), want (0, 6)", reserved, charged)
+	}
+}
+
+func TestRecoveryChargesInterruptedAttemptOnItsUTCDate(t *testing.T) {
+	store := newTransactionTestStore(t)
+	reservation := reserveTestExtraction(t, store, "job-restart", "session-restart", 10, 6)
+	if err := store.ReserveExtraction(context.Background(), reservation, time.Now()); err != nil {
+		t.Fatalf("reserve extraction: %v", err)
+	}
+	priorDay := time.Now().UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour).Unix()
+	if _, err := store.db.Exec(`UPDATE memory_job_attempts SET budget_day = ? WHERE owner_id = ? AND job_id = ? AND attempt_no = 1`,
+		priorDay, string(store.ownerID), reservation.JobID); err != nil {
+		t.Fatalf("simulate previous-day attempt: %v", err)
+	}
+	jobs, err := store.RecoverableExtractions(context.Background(), time.Now())
+	if err != nil {
+		t.Fatalf("recover interrupted extraction: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].Status != "retry_wait" || jobs[0].Attempts != 1 {
+		t.Fatalf("recovered jobs = %+v, want one charged retry_wait attempt", jobs)
+	}
+	progress, err := store.ExtractionProgress(context.Background(), reservation.SessionID, reservation.Incarnation)
+	if err != nil {
+		t.Fatalf("read recovered progress: %v", err)
+	}
+	if progress.ReservedBatchID != "" {
+		t.Fatalf("recovered reservation = %q, want released", progress.ReservedBatchID)
+	}
+	reserved, charged, err := store.ExtractionBudget(context.Background(), reservation.JobID)
+	if err != nil {
+		t.Fatalf("read recovered job budget: %v", err)
+	}
+	if reserved != 0 || charged != 6 {
+		t.Fatalf("recovered job budget = (%d, %d), want (0, 6)", reserved, charged)
+	}
+	if err := store.ReserveExtraction(context.Background(), reservation, time.Now()); err != nil {
+		t.Fatalf("reserve retry on current UTC day: %v", err)
+	}
+	second := reserveTestExtraction(t, store, "job-after-restart", "session-after-restart", 10, 5)
+	if err := store.ReserveExtraction(context.Background(), second, time.Now()); !errors.Is(err, ErrDailyQuotaExceeded) {
+		t.Fatalf("current-day reservation error = %v, want quota exceeded", err)
+	}
+	var priorDayCharge, currentDayCharge int
+	if err := store.db.QueryRow(`SELECT SUM(reserved_tokens) FROM memory_job_attempts WHERE owner_id = ? AND budget_day = ?`,
+		string(store.ownerID), priorDay).Scan(&priorDayCharge); err != nil {
+		t.Fatalf("read prior-day charge: %v", err)
+	}
+	currentDay := time.Now().UTC().Truncate(24 * time.Hour).Unix()
+	if err := store.db.QueryRow(`SELECT SUM(reserved_tokens) FROM memory_job_attempts WHERE owner_id = ? AND budget_day = ?`,
+		string(store.ownerID), currentDay).Scan(&currentDayCharge); err != nil {
+		t.Fatalf("read current-day charge: %v", err)
+	}
+	if priorDayCharge != 6 || currentDayCharge != 6 {
+		t.Fatalf("prior/current day charges = %d/%d, want 6/6", priorDayCharge, currentDayCharge)
+	}
+}
+
+func TestReserveExtractionChecksRetryDeadlineBeforeChangedAttemptLimit(t *testing.T) {
+	store := newTransactionTestStore(t)
+	reservation := reserveTestExtraction(t, store, "job-changed-limit", "session-changed-limit", 100, 10)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := store.ReserveExtraction(context.Background(), reservation, now); err != nil {
+		t.Fatalf("reserve first attempt: %v", err)
+	}
+	retryAt := now.Add(time.Minute)
+	if err := store.FailExtraction(context.Background(), reservation.JobID, "provider_error", reservation.MaxAttempts, now, retryAt); err != nil {
+		t.Fatalf("fail first attempt: %v", err)
+	}
+
+	changed := reservation
+	changed.MaxAttempts++
+	if err := store.ReserveExtraction(context.Background(), changed, now); !errors.Is(err, ErrRetryNotDue) {
+		t.Fatalf("reserve before retry deadline with changed attempt limit error = %v, want ErrRetryNotDue", err)
 	}
 }
