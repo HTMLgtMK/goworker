@@ -14,7 +14,9 @@
 
 **T001 implementation check (2026-12-19)**：`modernc.org/sqlite@v1.64.0` 是目前候选；模块声明 `go 1.26.0`，与三个目标模块 `go 1.26.1` 相容，CGo-free。它在本机通过 `GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOWORK=off go -C <module-cache>/modernc.org/sqlite@v1.64.0 build .`；模块 `go.mod` 有 5 个 direct 和 6 个 indirect requirements，包闭包 144 项。上游 pkg.go.dev 平台表未列 Android，因此只算初筛，不算正式支持证据。T002 完成了以下实测后才关闭兼容门禁。
 
-**T002 implementation check (2026-12-19)**：隔离安装仓库锁定 revision 的 `gomobile`/`gobind` 并初始化；候选驱动链接的 CLI smoke 与 Android AAR 均在 CGO 关闭下成功，AAR 包含四个 ABI 的 `libgojni.so`，绑定导出了仅由 `memory_sqlite_smoke` tag 提供的探针。对应 `go list -deps` 闭包包含 `modernc.org/sqlite`。通过 `goworkerclient` 的 instrumentation harness 在 Redmi Note 8 Pro（Android 11）app-private files 目录实际打开数据库、写入、回滚、关闭并重开验证，4 个 client instrumentation tests 全部通过。原 AAR 已恢复、临时 Kotlin harness 已移除；`ai-memory/go.mod` 尚未 pin，留给 T003。
+**T002 implementation check (2026-12-19)**：隔离安装仓库锁定 revision 的 `gomobile`/`gobind` 并初始化；候选驱动链接的 CLI smoke 与 Android AAR 均在 CGO 关闭下成功，AAR 包含四个 ABI 的 `libgojni.so`，绑定导出了仅由 `memory_sqlite_smoke` tag 提供的探针。对应 `go list -deps` 闭包包含 `modernc.org/sqlite`。通过 `goworkerclient` 的 instrumentation harness 在 Redmi Note 8 Pro（Android 11）app-private files 目录实际打开数据库、写入、回滚、关闭并重开验证，4 个 client instrumentation tests 全部通过。原 AAR 已恢复、临时 Kotlin harness 已移除。
+
+**T003 implementation check (2026-12-19)**：在 `ai-memory/go.mod` 固定 `modernc.org/sqlite@v1.64.0`，模块声明仍为 Go 1.26.1；`ai-memory/go.sum` 收录该驱动及传递依赖校验和。默认构建依赖闭包不含驱动；`memory_sqlite_smoke` tag 下驱动被链接，单测、race 测试及 Android arm64 CGO-off build 通过。独立 daemon mobile 默认构建不含该驱动，只有 smoke tag 包含；`ai-core` 无 SQLite 依赖。
 
 
 **Rationale**：旧 `ai-memory/store.go` 在独立 JSONL 文件各自提交，不能同时提交变更、候选处置、作业和游标。SQLite 提供原子事务、复合唯一约束和 CAS，不必维护自制 WAL。数据读写量和部署形态不需要外部数据库或分布式队列。SQLite 的事务锁不等于宿主所有权锁，运行期间还需私有目录中的非阻塞文件锁。
