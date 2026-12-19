@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync"
 
+	memory "github.com/tinguo/goworker/ai-memory"
 	"github.com/tinguo/goworker/daemon/internal/app"
 )
 
@@ -174,6 +175,9 @@ func (h *Host) Start() (err error) {
 		// This pipe is created and owned by this in-process mobile Host; explicitly
 		// retain the trusted local client's global config write capability.
 		app.WithACPProviderWriteAuthorizer(func(string) bool { return true }),
+		app.WithACPMemoryTransportGrantIssuer(func(string) memory.ACPTransportGrant {
+			return memory.NewOwnedPipeACPTransportGrant()
+		}),
 	)
 	assembling = false
 	if err != nil {

@@ -162,6 +162,7 @@ func (p *AgentPlugin) admitAgent(ctx *model.Context, input string) (runtimeagent
 		Input:           core.TextInput(input),
 		ToolSource:      ctx.ToolSource,
 		ToolOptions:     ctx.ToolOptions,
+		MemoryGrant:     p.admitMemoryRunGrant(rt.ID, agentcontrol.ACPMemoryTransportGrantFromCtx(reqCtx)),
 	}, callbacksFromPlugin(ctx))
 	if err != nil {
 		return runtimeagent.RunHandle{}, err

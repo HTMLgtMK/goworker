@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 
+	memory "github.com/tinguo/goworker/ai-memory"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/session"
 )
@@ -107,6 +108,23 @@ func WithClientID(ctx context.Context, clientID string) context.Context {
 func ClientIDFromCtx(ctx context.Context) string {
 	id, _ := ctx.Value(clientIDContextKey{}).(string)
 	return id
+}
+
+type acpMemoryTransportGrantKey struct{}
+
+func WithACPMemoryTransportGrant(ctx context.Context, grant memory.ACPTransportGrant) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, acpMemoryTransportGrantKey{}, grant)
+}
+
+func ACPMemoryTransportGrantFromCtx(ctx context.Context) memory.ACPTransportGrant {
+	if ctx == nil {
+		return memory.ACPTransportGrant{}
+	}
+	grant, _ := ctx.Value(acpMemoryTransportGrantKey{}).(memory.ACPTransportGrant)
+	return grant
 }
 
 type providerWriteAuthorizationKey struct{}

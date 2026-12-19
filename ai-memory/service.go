@@ -8,20 +8,25 @@ import (
 
 type Service interface {
 	ReaderCapability
+	RunReaderCapability
 	ManagementCapability
 	EvidenceNotifier
 }
 
 type ServiceOptions struct {
-	Searcher Searcher
-	Notifier EvidenceNotifier
+	Searcher        Searcher
+	Notifier        EvidenceNotifier
+	Authority       Authority
+	ManagementGrant ManagementGrant
 }
 
 type memoryService struct {
-	owner    OwnerID
-	store    ServiceStore
-	searcher Searcher
-	notifier EvidenceNotifier
+	owner           OwnerID
+	store           ServiceStore
+	searcher        Searcher
+	notifier        EvidenceNotifier
+	authority       Authority
+	managementGrant ManagementGrant
 }
 
 func NewService(owner OwnerID, store ServiceStore, options ...ServiceOptions) (Service, error) {
@@ -41,21 +46,45 @@ func NewService(owner OwnerID, store ServiceStore, options ...ServiceOptions) (S
 	if configured.Searcher == nil {
 		return nil, fmt.Errorf("memory: searcher is required: %w", ErrInvalid)
 	}
-	return &memoryService{owner: owner, store: store, searcher: configured.Searcher, notifier: configured.Notifier}, nil
+	if configured.Authority.state != nil && configured.Authority.OwnerID() != owner {
+		return nil, fmt.Errorf("memory: authority belongs to another owner: %w", ErrOwnerMismatch)
+	}
+	if configured.ManagementGrant.state != nil && !configured.Authority.AllowsManagement(configured.ManagementGrant) {
+		return nil, fmt.Errorf("memory: management grant belongs to another authority: %w", ErrUnauthorized)
+	}
+	return &memoryService{
+		owner: owner, store: store, searcher: configured.Searcher, notifier: configured.Notifier,
+		authority: configured.Authority, managementGrant: configured.ManagementGrant,
+	}, nil
+}
+
+func (s *memoryService) authorizeManagement(actor Actor) error {
+	if !s.authority.AllowsManagement(s.managementGrant) {
+		return fmt.Errorf("memory: host management grant is required: %w", ErrUnauthorized)
+	}
+	return actor.Validate()
 }
 
 func (s *memoryService) Search(ctx context.Context, actor Actor, query SearchQuery) ([]Item, error) {
-	if err := authorizeRead(actor); err != nil {
+	if err := s.authorizeManagement(actor); err != nil {
 		return nil, err
 	}
+	return s.search(ctx, query)
+}
+
+func (s *memoryService) SearchRun(ctx context.Context, actor Actor, grant RunGrant, query SearchQuery) ([]Item, error) {
 	if err := actor.Validate(); err != nil {
 		return nil, err
 	}
+	if !s.authority.AllowsRecallScope(grant, query.Scope) {
+		return nil, fmt.Errorf("memory: run grant does not allow this scope: %w", ErrUnauthorized)
+	}
+	return s.search(ctx, query)
+}
+
+func (s *memoryService) search(ctx context.Context, query SearchQuery) ([]Item, error) {
 	if err := query.Scope.Validate(); err != nil {
 		return nil, err
-	}
-	if actor.Kind == ActorRun && query.Scope.Kind == ScopeSession && actor.ID != query.Scope.ID {
-		return nil, fmt.Errorf("memory: run cannot read another session: %w", ErrUnauthorized)
 	}
 	if err := validateSearchQuery(query); err != nil {
 		return nil, err
@@ -73,7 +102,7 @@ func (s *memoryService) Search(ctx context.Context, actor Actor, query SearchQue
 }
 
 func (s *memoryService) Remember(ctx context.Context, actor Actor, input ManualInput) (Item, error) {
-	if err := authorizeManagement(actor); err != nil {
+	if err := s.authorizeManagement(actor); err != nil {
 		return Item{}, err
 	}
 	if err := actor.Validate(); err != nil {
@@ -94,7 +123,7 @@ func (s *memoryService) Remember(ctx context.Context, actor Actor, input ManualI
 }
 
 func (s *memoryService) Update(ctx context.Context, actor Actor, input UpdateInput) (Item, error) {
-	if err := authorizeManagement(actor); err != nil {
+	if err := s.authorizeManagement(actor); err != nil {
 		return Item{}, err
 	}
 	if err := actor.Validate(); err != nil {
@@ -119,7 +148,7 @@ func (s *memoryService) Update(ctx context.Context, actor Actor, input UpdateInp
 }
 
 func (s *memoryService) Archive(ctx context.Context, actor Actor, id ItemID, revision Revision) (Item, error) {
-	if err := authorizeManagement(actor); err != nil {
+	if err := s.authorizeManagement(actor); err != nil {
 		return Item{}, err
 	}
 	if err := actor.Validate(); err != nil {
@@ -139,7 +168,7 @@ func (s *memoryService) Archive(ctx context.Context, actor Actor, id ItemID, rev
 }
 
 func (s *memoryService) Forget(ctx context.Context, actor Actor, id ItemID, revision Revision) error {
-	if err := authorizeManagement(actor); err != nil {
+	if err := s.authorizeManagement(actor); err != nil {
 		return err
 	}
 	if err := actor.Validate(); err != nil {

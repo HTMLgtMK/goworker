@@ -262,8 +262,9 @@ func (h *FrontendHandler) xgwRunStart(ctx context.Context, params json.RawMessag
 	}
 	h.bindDeviceTools(req.SessionID)
 	options := model.RunToolOptions{
-		ToolOptions: model.ToolCollectionOptions{DisableDefaultTools: h.mobileClientEnabled()},
-		ToolSource:  h.deviceToolSource(req.SessionID),
+		ToolOptions:    model.ToolCollectionOptions{DisableDefaultTools: h.mobileClientEnabled()},
+		ToolSource:     h.deviceToolSource(req.SessionID),
+		TransportGrant: h.memoryTransportGrant,
 	}
 	runID, state, err := h.runs.StartRun(req.SessionID, h.connectionID, req.Input, req.RequestID, options)
 	if err != nil {
