@@ -95,6 +95,114 @@ func TestWriteTransactionHonorsCancellation(t *testing.T) {
 	}
 }
 
+func TestWriteTransactionRollsBackWhenCanceledAfterCallbackStarts(t *testing.T) {
+	store := newTransactionTestStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err := store.writeTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO memory_items (owner_id, item_id, revision) VALUES (?, ?, ?)`, "owner-a", "item-canceled", 1); err != nil {
+			return err
+		}
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("writeTx error = %v, want context.Canceled", err)
+	}
+
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_items WHERE owner_id = ? AND item_id = ?`, "owner-a", "item-canceled").Scan(&count); err != nil {
+		t.Fatalf("count after canceled transaction: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("rows after canceled transaction = %d, want 0", count)
+	}
+}
+
+func TestCandidateForeignKeyIndexesHaveLeadingColumns(t *testing.T) {
+	store := newTransactionTestStore(t)
+	for _, tt := range []struct {
+		table   string
+		columns []string
+	}{
+		{table: "memory_candidates", columns: []string{"owner_id", "batch_id"}},
+		{table: "memory_conflicts", columns: []string{"owner_id", "candidate_id"}},
+	} {
+		t.Run(tt.table, func(t *testing.T) {
+			assertIndexWithLeadingColumns(t, store, tt.table, tt.columns)
+		})
+	}
+}
+
+func assertIndexWithLeadingColumns(t *testing.T, store *Store, table string, want []string) {
+	t.Helper()
+
+	rows, err := store.db.Query(`PRAGMA index_list(` + table + `)`)
+	if err != nil {
+		t.Fatalf("list indexes for %s: %v", table, err)
+	}
+	var indexNames []string
+	for rows.Next() {
+		var seq, unique, partial int
+		var name, origin string
+		if err := rows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+			rows.Close()
+			t.Fatalf("scan index for %s: %v", table, err)
+		}
+		indexNames = append(indexNames, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("iterate indexes for %s: %v", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close indexes for %s: %v", table, err)
+	}
+
+	for _, name := range indexNames {
+		quotedName := `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+		columns, err := store.db.Query(`PRAGMA index_info(` + quotedName + `)`)
+		if err != nil {
+			t.Fatalf("read columns for index %q: %v", name, err)
+		}
+		var got []string
+		for columns.Next() {
+			var seq, columnID int
+			var column string
+			if err := columns.Scan(&seq, &columnID, &column); err != nil {
+				columns.Close()
+				t.Fatalf("scan columns for index %q: %v", name, err)
+			}
+			got = append(got, column)
+		}
+		if err := columns.Err(); err != nil {
+			columns.Close()
+			t.Fatalf("iterate columns for index %q: %v", name, err)
+		}
+		if err := columns.Close(); err != nil {
+			t.Fatalf("close columns for index %q: %v", name, err)
+		}
+		if hasLeadingColumns(got, want) {
+			return
+		}
+	}
+
+	t.Fatalf("%s has no index with leading columns %v", table, want)
+}
+
+func hasLeadingColumns(got, want []string) bool {
+	if len(got) < len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func TestOpenSetsSchemaVersion(t *testing.T) {
 	store := newTransactionTestStore(t)
 	var version int
