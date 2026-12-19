@@ -11,6 +11,74 @@ import (
 	memory "github.com/tinguo/goworker/ai-memory"
 )
 
+func TestManualMutationsRejectMissingStaleAndIdentityChanges(t *testing.T) {
+	store := newTransactionTestStore(t)
+	ctx := context.Background()
+	if _, err := store.Get(ctx, " "); !errors.Is(err, memory.ErrInvalid) {
+		t.Fatalf("Get() empty ID error = %v, want ErrInvalid", err)
+	}
+	if _, err := store.Get(ctx, "missing"); !errors.Is(err, memory.ErrNotFound) {
+		t.Fatalf("Get() missing ID error = %v, want ErrNotFound", err)
+	}
+	if _, err := store.Update(ctx, memory.UpdateInput{ManualInput: memory.ManualInput{
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "value",
+	}}); !errors.Is(err, memory.ErrInvalid) {
+		t.Fatalf("Update() empty input error = %v, want ErrInvalid", err)
+	}
+	if _, err := store.Archive(ctx, "", 0); !errors.Is(err, memory.ErrInvalid) {
+		t.Fatalf("Archive() empty input error = %v, want ErrInvalid", err)
+	}
+	if err := store.Forget(ctx, "", 0); !errors.Is(err, memory.ErrInvalid) {
+		t.Fatalf("Forget() empty input error = %v, want ErrInvalid", err)
+	}
+	item, err := store.Remember(ctx, memory.ManualInput{
+		Key:      "stable-key",
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "value",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(ctx, memory.UpdateInput{
+		ItemID:           item.ID,
+		ExpectedRevision: item.Revision,
+		ManualInput: memory.ManualInput{
+			Key:      "changed-key",
+			Category: item.Category,
+			Scope:    item.Scope,
+			Content:  "new value",
+		},
+	}); !errors.Is(err, memory.ErrInvalid) {
+		t.Fatalf("Update() identity change error = %v, want ErrInvalid", err)
+	}
+	if _, err := store.Archive(ctx, item.ID, item.Revision+1); !errors.Is(err, memory.ErrConflict) {
+		t.Fatalf("Archive() stale revision error = %v, want ErrConflict", err)
+	}
+	if err := store.Forget(ctx, "missing", 1); !errors.Is(err, memory.ErrNotFound) {
+		t.Fatalf("Forget() missing item error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRememberRejectsDuplicateActiveCanonicalKey(t *testing.T) {
+	store := newTransactionTestStore(t)
+	input := memory.ManualInput{
+		Key:      "same-key",
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "first value",
+	}
+	if _, err := store.Remember(context.Background(), input); err != nil {
+		t.Fatalf("first Remember(): %v", err)
+	}
+	input.Content = "duplicate value"
+	if _, err := store.Remember(context.Background(), input); !errors.Is(err, memory.ErrConflict) {
+		t.Fatalf("duplicate Remember() error = %v, want ErrConflict", err)
+	}
+}
+
 func TestManualMutationRevisionCASAndArchive(t *testing.T) {
 	store := newTransactionTestStore(t)
 	ctx := context.Background()
@@ -247,7 +315,7 @@ func TestSQLiteSearchFiltersOwnerScopeCategoryExpiryHistoryAndLimit(t *testing.T
 	globalHistory, err := store.Search(ctx, memory.SearchQuery{
 		Scope:          memory.Scope{Kind: memory.ScopeGlobal},
 		IncludeHistory: true,
-		Limit:          100,
+		Limit:          1000,
 	})
 	if err != nil {
 		t.Fatalf("Search(history): %v", err)
