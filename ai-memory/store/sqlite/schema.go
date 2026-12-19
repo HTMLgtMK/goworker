@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 var schemaStatements = []string{
 	`CREATE TABLE memory_items (
@@ -114,6 +114,7 @@ var schemaStatements = []string{
 		PRIMARY KEY (owner_id, candidate_id),
 		FOREIGN KEY (owner_id, batch_id) REFERENCES memory_candidate_batches (owner_id, batch_id) ON DELETE CASCADE
 	)`,
+	`CREATE INDEX memory_candidates_owner_batch ON memory_candidates (owner_id, batch_id)`,
 	`CREATE TABLE memory_conflicts (
 		owner_id TEXT NOT NULL,
 		conflict_id TEXT NOT NULL,
@@ -129,6 +130,7 @@ var schemaStatements = []string{
 		PRIMARY KEY (owner_id, conflict_id),
 		FOREIGN KEY (owner_id, candidate_id) REFERENCES memory_candidates (owner_id, candidate_id) ON DELETE CASCADE
 	)`,
+	`CREATE INDEX memory_conflicts_owner_candidate ON memory_conflicts (owner_id, candidate_id)`,
 	`CREATE TABLE memory_forget_fences (
 		owner_id TEXT NOT NULL,
 		identity_key TEXT NOT NULL,
@@ -199,6 +201,11 @@ var schemaV2MigrationStatements = []string{
 	)`,
 }
 
+var schemaV3MigrationStatements = []string{
+	`CREATE INDEX memory_candidates_owner_batch ON memory_candidates (owner_id, batch_id)`,
+	`CREATE INDEX memory_conflicts_owner_candidate ON memory_conflicts (owner_id, candidate_id)`,
+}
+
 func initializeSchema(db *sql.DB) error {
 	tx, err := db.BeginTx(context.Background(), nil)
 	if err != nil {
@@ -216,13 +223,23 @@ func initializeSchema(db *sql.DB) error {
 			return fmt.Errorf("sqlite: finish schema verification: %w", err)
 		}
 		return nil
-	case 1:
-		for i, statement := range schemaV2MigrationStatements {
+	case 1, 2:
+		if currentVersion == 1 {
+			for i, statement := range schemaV2MigrationStatements {
+				if _, err := tx.Exec(statement); err != nil {
+					return fmt.Errorf("sqlite: migrate schema object %d: %w", i+1, err)
+				}
+			}
+			if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
+				return fmt.Errorf("sqlite: set schema version: %w", err)
+			}
+		}
+		for i, statement := range schemaV3MigrationStatements {
 			if _, err := tx.Exec(statement); err != nil {
 				return fmt.Errorf("sqlite: migrate schema object %d: %w", i+1, err)
 			}
 		}
-		if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
+		if _, err := tx.Exec(`PRAGMA user_version = 3`); err != nil {
 			return fmt.Errorf("sqlite: set schema version: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -246,7 +263,7 @@ func initializeSchema(db *sql.DB) error {
 			return fmt.Errorf("sqlite: create schema object %d: %w", i+1, err)
 		}
 	}
-	if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
+	if _, err := tx.Exec(`PRAGMA user_version = 3`); err != nil {
 		return fmt.Errorf("sqlite: set schema version: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
