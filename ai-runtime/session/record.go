@@ -163,6 +163,7 @@ type TitleUpdated struct {
 type Record struct {
 	Kind string `json:"kind"`
 
+	Evidence *EvidenceProvenance
 	Msg      *msgFields           // kind == kindMsg（含副本）
 	Comp     *compactFields       // kind == kindCompact
 	Head     *headFields          // kind == kindHead
@@ -280,6 +281,7 @@ func (r Record) MarshalJSON() ([]byte, error) {
 		CoveredFrom  string                     `json:"covered_from,omitempty"`
 		CoveredTo    string                     `json:"covered_to,omitempty"`
 		CloneOf      string                     `json:"clone_of,omitempty"`
+		Evidence     *EvidenceProvenance        `json:"evidence,omitempty"`
 		Tail         string                     `json:"tail,omitempty"`
 		At           string                     `json:"at,omitempty"`
 		Preview      string                     `json:"preview,omitempty"`
@@ -312,6 +314,9 @@ func (r Record) MarshalJSON() ([]byte, error) {
 			f.Role, f.Content = r.Msg.Role, r.Msg.Content
 			f.ToolCalls, f.ToolCallID, f.CloneOf = r.Msg.ToolCalls, r.Msg.ToolCallID, r.Msg.CloneOf
 			f.Thinking, f.Custom = r.Msg.Thinking, r.Msg.Custom
+			if r.Msg.CloneOf == "" {
+				f.Evidence = r.Evidence
+			}
 		}
 	case kindCompact:
 		if r.Comp != nil {
@@ -371,6 +376,7 @@ func (r Record) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON 先读 kind 再分发到对应字段组。json.Unmarshal 忽略多余 key，
 // 因此旧文件里带"其他类型字段"的行也能正确解析到本类型。
 func (r *Record) UnmarshalJSON(data []byte) error {
+	*r = Record{}
 	var probe struct {
 		Kind string `json:"kind"`
 	}
@@ -385,7 +391,18 @@ func (r *Record) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(data, &f); err != nil {
 			return err
 		}
+		var evidence struct {
+			Evidence *EvidenceProvenance `json:"evidence"`
+		}
+		if err := json.Unmarshal(data, &evidence); err != nil {
+			return err
+		}
 		r.Msg = &f
+		if f.CloneOf == "" {
+			r.Evidence = evidence.Evidence
+		} else {
+			r.Evidence = nil
+		}
 	case kindCompact:
 		var f compactFields
 		if err := json.Unmarshal(data, &f); err != nil {

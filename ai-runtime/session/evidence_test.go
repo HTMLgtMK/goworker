@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const evidenceTestOwner = "owner-evidence-test"
@@ -24,6 +25,7 @@ func TestEvidenceReaderUsesOnlyPublishedActiveOriginals(t *testing.T) {
 			t.Fatalf("snapshot includes unpublished message or compact: %q", evidenceContents(got))
 		}
 		assertEvidenceHeadOffset(t, got, "m_user_1", fixture.firstPublish["m_user_1"])
+		assertEvidencePublishedAt(t, got, "m_user_1", fixture.firstPublishAt["m_user_1"])
 	})
 
 	t.Run("repeated compact IDs and CloneOf ancestry", func(t *testing.T) {
@@ -42,8 +44,8 @@ func TestEvidenceReaderUsesOnlyPublishedActiveOriginals(t *testing.T) {
 		if countEvidenceID(got, "m_user_2") != 1 {
 			t.Fatalf("CloneOf or repeated compact duplicated original evidence: %+v", got.Originals)
 		}
-		if !containsString(evidenceLineage(got, "m_user_2"), "m_user_2_clone_2") {
-			t.Fatalf("original lineage does not identify CloneOf descendant: %+v", got.Originals)
+		if !containsString(evidenceLineage(got, "m_user_2"), "m_user_2_clone_2") || !containsString(evidenceLineage(got, "m_user_2"), "m_user_2_clone_3") {
+			t.Fatalf("original lineage does not identify the CloneOf chain: %+v", got.Originals)
 		}
 	})
 }
@@ -71,6 +73,18 @@ func TestEvidenceReaderUnavailableSourceIsAnError(t *testing.T) {
 	_, err := NewEvidenceReader(fixture.repo).Read(context.Background(), evidenceRequest(fixture.sessionID, "inc-unavailable", 0, fixture.latestHeadOffset))
 	if err == nil {
 		t.Fatal("Read returned an empty snapshot for an unavailable source")
+	}
+}
+
+func TestEvidenceReaderRequiresExistingStoreLock(t *testing.T) {
+	fixture := installEvidenceFixture(t, "delete-close.jsonl", "inc-lock", map[string]bool{"m_user_1": true})
+	if err := os.Remove(filepath.Join(filepath.Dir(fixture.dataPath), "lock")); err != nil {
+		t.Fatalf("remove store lock: %v", err)
+	}
+
+	_, err := NewEvidenceReader(fixture.repo).Read(context.Background(), evidenceRequest(fixture.sessionID, "inc-lock", 0, fixture.latestHeadOffset))
+	if !errors.Is(err, ErrStoreLocked) {
+		t.Fatalf("Read without store lock error = %v, want ErrStoreLocked", err)
 	}
 }
 
@@ -126,6 +140,7 @@ type evidenceTestFixture struct {
 	dataPath         string
 	headOffsets      map[string]int64
 	firstPublish     map[string]int64
+	firstPublishAt   map[string]time.Time
 	latestHeadOffset int64
 }
 
@@ -168,6 +183,9 @@ func installEvidenceFixture(t *testing.T, name, incarnation string, eligible map
 	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
 		t.Fatalf("create session fixture directory: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "lock"), nil, 0o600); err != nil {
+		t.Fatalf("create session fixture lock: %v", err)
+	}
 	dataPath := filepath.Join(sessionDir, newDataFileName(sessionDir))
 	file, err := os.OpenFile(dataPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -176,6 +194,7 @@ func installEvidenceFixture(t *testing.T, name, incarnation string, eligible map
 
 	headOffsets := make(map[string]int64)
 	firstPublish := make(map[string]int64)
+	firstPublishAt := make(map[string]time.Time)
 	var latestHeadOffset int64
 	var offset int64
 	for _, rec := range records {
@@ -194,6 +213,7 @@ func installEvidenceFixture(t *testing.T, name, incarnation string, eligible map
 			headOffsets[rec.Head.Tail] = offset
 			if rec.Head.Tail != "" && eligible[rec.Head.Tail] && firstPublish[rec.Head.Tail] == 0 {
 				firstPublish[rec.Head.Tail] = offset
+				firstPublishAt[rec.Head.Tail] = rec.Head.CreatedAt
 			}
 		}
 	}
@@ -208,7 +228,8 @@ func installEvidenceFixture(t *testing.T, name, incarnation string, eligible map
 	t.Cleanup(func() { _ = repo.Close() })
 	return evidenceTestFixture{
 		repo: repo, sessionID: sessionID, dataPath: dataPath,
-		headOffsets: headOffsets, firstPublish: firstPublish, latestHeadOffset: latestHeadOffset,
+		headOffsets: headOffsets, firstPublish: firstPublish, firstPublishAt: firstPublishAt,
+		latestHeadOffset: latestHeadOffset,
 	}
 }
 
@@ -248,6 +269,19 @@ func assertEvidenceHeadOffset(t *testing.T, got EvidenceSnapshot, messageID stri
 		if original.Ref.MessageID == messageID {
 			if original.Ref.HeadOffset != want {
 				t.Fatalf("%s first-publish head offset = %d, want %d", messageID, original.Ref.HeadOffset, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("original %s not found in snapshot: %v", messageID, evidenceIDs(got))
+}
+
+func assertEvidencePublishedAt(t *testing.T, got EvidenceSnapshot, messageID string, want time.Time) {
+	t.Helper()
+	for _, original := range got.Originals {
+		if original.Ref.MessageID == messageID {
+			if !original.Ref.PublishedAt.Equal(want) {
+				t.Fatalf("%s published at = %s, want %s", messageID, original.Ref.PublishedAt, want)
 			}
 			return
 		}
