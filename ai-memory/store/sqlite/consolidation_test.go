@@ -112,6 +112,13 @@ func TestApplyConsolidationStaleRevisionDoesNotPartiallyCommit(t *testing.T) {
 	assertConsolidationBatchStatus(t, store.db, batch.batchID, "pending")
 	assertJobStatus(t, store.db, batch.extractJobID, "succeeded")
 	assertJobStatus(t, store.db, batch.jobID, "running")
+	progress, err := store.ExtractionProgress(ctx, batch.sessionID, batch.incarnation)
+	if err != nil {
+		t.Fatalf("read progress after stale CAS: %v", err)
+	}
+	if len(progress.Acknowledged) != 0 || progress.ReservedBatchID != batch.batchID {
+		t.Fatalf("progress after stale CAS = %+v, want unacknowledged evidence reserved by the candidate batch", progress)
+	}
 }
 
 func TestApplyConsolidationRejectsCompletedExtractionJob(t *testing.T) {
