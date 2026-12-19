@@ -419,6 +419,21 @@ func (c MemoryConfig) Validate() error {
 	return nil
 }
 
+// ValidateWithLLM also checks automatic memory selections against the shared provider registry.
+func (c MemoryConfig) ValidateWithLLM(llm LLMConfig) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if !c.Service.Automatic {
+		return nil
+	}
+	llm.Current = CurrentConfig{Provider: c.Service.ProviderName, Model: c.Service.Model}
+	if _, _, err := llm.ResolveCurrent(); err != nil {
+		return fmt.Errorf("memory: %w", err)
+	}
+	return nil
+}
+
 // ValidateDefaultApprovalMode rejects unsupported defaults instead of silently changing policy.
 func (c SessionConfig) ValidateDefaultApprovalMode() error {
 	switch c.DefaultApprovalMode {

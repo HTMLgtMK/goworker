@@ -705,7 +705,7 @@ func Load(path string) *Config {
 		slog.Error("config: invalid dispatch configuration", "err", err)
 		return nil
 	}
-	if err := cfg.Memory.Validate(); err != nil {
+	if err := cfg.Memory.ValidateWithLLM(cfg.LLM); err != nil {
 		slog.Error("config: invalid memory configuration", "err", err)
 		return nil
 	}
@@ -724,7 +724,7 @@ func Save(cfg *Config, path string) error {
 	if err := cfg.Reviewer.ValidateWithLLM(cfg.LLM); err != nil {
 		return fmt.Errorf("config: invalid reviewer configuration: %w", err)
 	}
-	if err := cfg.Memory.Validate(); err != nil {
+	if err := cfg.Memory.ValidateWithLLM(cfg.LLM); err != nil {
 		return fmt.Errorf("config: invalid memory configuration: %w", err)
 	}
 	if err := validateMemoryHTTPTokenFile(cfg.Memory); err != nil {
