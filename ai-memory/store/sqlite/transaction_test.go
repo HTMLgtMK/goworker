@@ -42,6 +42,7 @@ func TestOpenCreatesMemoryServiceSchema(t *testing.T) {
 		"memory_metadata", "memory_items", "memory_revisions", "memory_dirty_sessions",
 		"memory_extraction_progress", "memory_jobs", "memory_candidate_batches",
 		"memory_candidates", "memory_conflicts", "memory_forget_fences", "memory_revoked_evidence", "memory_audit",
+		"memory_import_state", "memory_imported_items",
 	} {
 		if !found[name] {
 			t.Errorf("schema is missing table %q", name)
@@ -100,8 +101,43 @@ func TestOpenSetsSchemaVersion(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 1 {
-		t.Fatalf("schema version = %d, want 1", version)
+	if version != 2 {
+		t.Fatalf("schema version = %d, want 2", version)
+	}
+}
+
+func TestInitializeSchemaMigratesVersionOneImportColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.sqlite")
+	db, err := sql.Open("sqlite", databaseDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE memory_items (owner_id TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (owner_id, item_id))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSchema(db); err != nil {
+		t.Fatalf("migrate schema version 1: %v", err)
+	}
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 2 {
+		t.Fatalf("migrated schema version = %d, want 2", version)
+	}
+	for _, column := range []string{"legacy_id", "source_type"} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('memory_items') WHERE name = ?`, column).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Errorf("migrated memory_items is missing %q", column)
+		}
 	}
 }
 
@@ -129,7 +165,7 @@ func TestOpenRejectsUnsupportedSchemaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	if _, err := store.db.Exec(`PRAGMA user_version = 2`); err != nil {
+	if _, err := store.db.Exec(`PRAGMA user_version = 3`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
