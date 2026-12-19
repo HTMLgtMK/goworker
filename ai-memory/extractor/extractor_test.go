@@ -40,6 +40,7 @@ func TestExtractSerializesOnlyHostAllowlistedEvidence(t *testing.T) {
 	service := New(provider)
 
 	_, err := service.Extract(context.Background(), EvidenceBatch{
+		MaxOutputTokens: 37,
 		Statements: []UserStatement{
 			{
 				Alias: "evidence-english", Role: "user", Trusted: true,
@@ -113,6 +114,9 @@ func TestExtractSerializesOnlyHostAllowlistedEvidence(t *testing.T) {
 	if !bytes.Contains(provider.requestJSON, []byte(`"evidence-english"`)) {
 		t.Errorf("serialized provider request lacks its bounded host alias: %s", provider.requestJSON)
 	}
+	if !bytes.Contains(provider.requestJSON, []byte(`"max_output_tokens":37`)) {
+		t.Errorf("serialized provider request lacks its token allowance: %s", provider.requestJSON)
+	}
 	if bytes.Contains(provider.requestJSON, []byte("Please respond in English.")) {
 		t.Errorf("serialized provider request contains free-form statement text: %s", provider.requestJSON)
 	}
@@ -121,6 +125,7 @@ func TestExtractSerializesOnlyHostAllowlistedEvidence(t *testing.T) {
 func TestExtractProjectsOnlyTypedTaskState(t *testing.T) {
 	provider := &captureProvider{response: []byte(`{"assertions":[{"kind":"task","field":"task_state","value":"open","assertion_type":"statement","source_aliases":["task-open"]}]}`)}
 	_, err := New(provider).Extract(context.Background(), EvidenceBatch{
+		MaxOutputTokens: 20,
 		Tasks: []TaskEvent{
 			{Alias: "task-open", Kind: "task_state", State: "open", Trusted: true},
 			{Alias: "unsupported-kind", Kind: "task_title", State: "open", Trusted: true},
@@ -149,6 +154,22 @@ func TestExtractProjectsOnlyTypedTaskState(t *testing.T) {
 		if bytes.Contains(provider.requestJSON, []byte(excluded)) {
 			t.Errorf("serialized provider request contains excluded task data %q: %s", excluded, provider.requestJSON)
 		}
+	}
+}
+
+func TestExtractRejectsMissingOutputTokenAllowance(t *testing.T) {
+	provider := &captureProvider{response: []byte(`{"assertions":[]}`)}
+	_, err := New(provider).Extract(context.Background(), EvidenceBatch{
+		Statements: []UserStatement{{
+			Alias: "evidence-english", Role: "user", Trusted: true,
+			Text: "Please respond in English.",
+		}},
+	})
+	if err == nil {
+		t.Fatal("Extract() error = nil, want missing token allowance rejection")
+	}
+	if provider.calls != 0 {
+		t.Fatalf("provider calls = %d, want 0 without a token allowance", provider.calls)
 	}
 }
 
@@ -216,6 +237,7 @@ func TestExtractRejectsInvalidProviderAssertions(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			provider := &captureProvider{response: []byte(tt.response)}
 			_, err := New(provider).Extract(context.Background(), EvidenceBatch{
+				MaxOutputTokens: 20,
 				Statements: []UserStatement{{
 					Alias: "evidence-1", Role: "user", Trusted: true,
 					Text: "Please respond in English.",
