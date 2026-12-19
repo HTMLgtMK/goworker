@@ -22,6 +22,9 @@ func TestOwnerIDAndActorValidation(t *testing.T) {
 	if err := (Actor{Kind: ActorOperator}).Validate(); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("actor without identity error = %v, want ErrInvalid", err)
 	}
+	if err := (Actor{Kind: ActorKind("unknown"), ID: "host"}).Validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown actor kind error = %v, want ErrInvalid", err)
+	}
 }
 
 func TestScopeValidationReservesUnsupportedKinds(t *testing.T) {
@@ -65,11 +68,13 @@ func TestCapabilitiesAreNarrowAndHaveNoRawChangeApplication(t *testing.T) {
 	reader := reflect.TypeOf((*ReaderCapability)(nil)).Elem()
 	manager := reflect.TypeOf((*ManagementCapability)(nil)).Elem()
 	notifier := reflect.TypeOf((*EvidenceNotifier)(nil)).Elem()
-	if reader.NumMethod() != 1 || reader.Method(0).Name != "Search" {
-		t.Fatalf("reader methods = %v, want only Search", interfaceMethods(reader))
+	readerMethods := interfaceMethods(reader)
+	if len(readerMethods) != 1 || readerMethods[0] != "Search" {
+		t.Fatalf("reader methods = %v, want only Search", readerMethods)
 	}
-	if notifier.NumMethod() != 1 || notifier.Method(0).Name != "NotifyCommitted" {
-		t.Fatalf("notifier methods = %v, want only NotifyCommitted", interfaceMethods(notifier))
+	notifierMethods := interfaceMethods(notifier)
+	if len(notifierMethods) != 1 || notifierMethods[0] != "NotifyCommitted" {
+		t.Fatalf("notifier methods = %v, want only NotifyCommitted", notifierMethods)
 	}
 	for _, method := range []string{"Remember", "Update", "Archive", "Forget"} {
 		if _, ok := manager.MethodByName(method); !ok {
