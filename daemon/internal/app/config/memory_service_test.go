@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -46,6 +48,8 @@ func TestLoadRejectsUnsafeHTTPTokenFiles(t *testing.T) {
 		{name: "missing file", missing: true},
 		{name: "permissive file", contents: "0123456789abcdef0123456789abcdef", mode: 0o644},
 		{name: "weak token", contents: "short-token", mode: 0o600},
+		{name: "repeated pattern", contents: "0123456789abcdef0123456789abcdef", mode: 0o600},
+		{name: "low entropy", contents: "abcdefghabcdefghabcdefghabcdefgh", mode: 0o600},
 		{name: "symlink", contents: "0123456789abcdef0123456789abcdef", mode: 0o600, symlink: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,6 +81,31 @@ func TestLoadRejectsUnsafeHTTPTokenFiles(t *testing.T) {
 				t.Fatalf("unsafe HTTP token file accepted: %+v", cfg.Memory.Service.HTTP)
 			}
 		})
+	}
+}
+
+func TestLoadAcceptsPrivateMemoryHTTPTokenFile(t *testing.T) {
+	var tokenBytes [32]byte
+	if _, err := rand.Read(tokenBytes[:]); err != nil {
+		t.Fatal(err)
+	}
+	token := hex.EncodeToString(tokenBytes[:])
+	base := t.TempDir()
+	tokenPath := filepath.Join(base, "token")
+	if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tokenPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(base, "config.yaml")
+	data := fmt.Sprintf("memory:\n  backend: service\n  service:\n    http:\n      enabled: true\n      token_file: %q\n", tokenPath)
+	if err := os.WriteFile(configPath, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Load(configPath)
+	if cfg == nil || !cfg.Memory.Service.HTTP.Enabled {
+		t.Fatalf("private HTTP token file was not accepted: %+v", cfg)
 	}
 }
 
