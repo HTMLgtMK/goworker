@@ -18,6 +18,48 @@ func newTransactionTestStore(t *testing.T) *Store {
 	return store
 }
 
+func TestOpenCreatesMemoryServiceSchema(t *testing.T) {
+	store := newTransactionTestStore(t)
+	rows, err := store.db.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		t.Fatalf("list schema tables: %v", err)
+	}
+	defer rows.Close()
+	found := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan table name: %v", err)
+		}
+		found[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate schema tables: %v", err)
+	}
+	for _, name := range []string{
+		"memory_metadata", "memory_items", "memory_revisions", "memory_dirty_sessions",
+		"memory_extraction_progress", "memory_jobs", "memory_candidate_batches",
+		"memory_candidates", "memory_forget_fences", "memory_revoked_evidence", "memory_audit",
+	} {
+		if !found[name] {
+			t.Errorf("schema is missing table %q", name)
+		}
+	}
+}
+
+func TestWriteTransactionHonorsCancellation(t *testing.T) {
+	store := newTransactionTestStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := store.writeTx(ctx, func(*sql.Tx) error {
+		t.Fatal("write callback ran after context cancellation")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("writeTx error = %v, want context.Canceled", err)
+	}
+}
+
 func TestOpenSetsSchemaVersion(t *testing.T) {
 	store := newTransactionTestStore(t)
 	var version int
