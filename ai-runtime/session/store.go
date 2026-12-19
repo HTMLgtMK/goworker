@@ -315,6 +315,17 @@ func (s *Store) OriginalMessages() []core.Message {
 }
 
 func (s *Store) Commit(msgs []core.Message) ([]core.Message, error) {
+	return s.commit(msgs, nil)
+}
+
+func (s *Store) commitWithEvidence(msgs []core.Message, provenance EvidenceProvenance) ([]core.Message, error) {
+	if provenance.OwnerID == "" || provenance.IncarnationID == "" || provenance.Source == "" {
+		return nil, errors.New("session: invalid evidence provenance")
+	}
+	return s.commit(msgs, &provenance)
+}
+
+func (s *Store) commit(msgs []core.Message, provenance *EvidenceProvenance) ([]core.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -343,6 +354,10 @@ func (s *Store) Commit(msgs []core.Message) ([]core.Message, error) {
 		rec := messageToRecord(m)
 		rec.Msg.Parent = prev
 		rec.Msg.CreatedAt = now
+		if provenance != nil {
+			copy := *provenance
+			rec.Evidence = &copy
+		}
 
 		if err := s.appendRecord(rec); err != nil {
 			return committed, fmt.Errorf("session: commit msg %s: %w", m.MsgID, err)

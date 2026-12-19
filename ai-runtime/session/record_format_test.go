@@ -56,6 +56,52 @@ func TestRecord_MarshalFlatFormat(t *testing.T) {
 	}
 }
 
+func TestRecordEvidenceOnlyRoundTripsForOriginalMessages(t *testing.T) {
+	provenance := EvidenceProvenance{
+		OwnerID: "owner-1", IncarnationID: "inc-1", Source: "trusted", Eligible: true,
+	}
+	original := newMsgRecord("m_original", "", "user", "hello", nil, "", "", time.Now())
+	original.Evidence = &provenance
+	data, err := json.Marshal(original)
+	if err != nil {
+		t.Fatalf("marshal original evidence: %v", err)
+	}
+	var restored Record
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatalf("unmarshal original evidence: %v", err)
+	}
+	if restored.Evidence == nil || *restored.Evidence != provenance {
+		t.Fatalf("original evidence = %+v, want %+v", restored.Evidence, provenance)
+	}
+
+	clone := newMsgRecord("m_clone", "m_original", "user", "hello", nil, "", "m_original", time.Now())
+	clone.Evidence = &provenance
+	data, err = json.Marshal(clone)
+	if err != nil {
+		t.Fatalf("marshal clone evidence: %v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatalf("inspect clone record: %v", err)
+	}
+	if _, ok := fields["evidence"]; ok {
+		t.Fatalf("serialized clone contains evidence: %s", data)
+	}
+
+	injected, err := json.Marshal(map[string]any{
+		"kind": kindMsg, "id": "m_clone", "clone_of": "m_original", "evidence": provenance,
+	})
+	if err != nil {
+		t.Fatalf("marshal injected clone evidence: %v", err)
+	}
+	if err := json.Unmarshal(injected, &restored); err != nil {
+		t.Fatalf("unmarshal injected clone evidence: %v", err)
+	}
+	if restored.Evidence != nil {
+		t.Fatalf("clone evidence = %+v, want nil", restored.Evidence)
+	}
+}
+
 func TestRecord_UnmarshalOldFormat(t *testing.T) {
 	// 旧聚合格式的行（含本类型之外的 key）必须能解析，多余 key 忽略。
 	var r Record
