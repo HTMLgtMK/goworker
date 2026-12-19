@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,7 @@ const (
 	legacyImportMaxFileBytes = 64 << 20
 	legacyImportMaxLineBytes = 1 << 20
 	legacyImportMaxIDBytes   = 512
+	legacyImportMaxRecords   = 100_000
 )
 
 type ImportResult struct {
@@ -127,11 +129,17 @@ func (s *Store) ImportLegacy(ctx context.Context, sourceDir string) (ImportResul
 }
 
 func readLegacySnapshot(sourceDir string) (legacySnapshot, error) {
-	factsData, err := readLegacyFile(filepath.Join(sourceDir, "ltm", "facts.jsonl"))
+	root, err := os.OpenRoot(sourceDir)
+	if err != nil {
+		return legacySnapshot{}, fmt.Errorf("sqlite: open legacy source directory: %w", err)
+	}
+	defer root.Close()
+
+	factsData, err := readLegacyRootFile(root, filepath.Join("ltm", "facts.jsonl"))
 	if err != nil {
 		return legacySnapshot{}, fmt.Errorf("sqlite: read legacy facts: %w", err)
 	}
-	tasksData, err := readLegacyFile(filepath.Join(sourceDir, "mtm", "tasks.jsonl"))
+	tasksData, err := readLegacyRootFile(root, filepath.Join("mtm", "tasks.jsonl"))
 	if err != nil {
 		return legacySnapshot{}, fmt.Errorf("sqlite: read legacy tasks: %w", err)
 	}
@@ -150,31 +158,57 @@ func readLegacySnapshot(sourceDir string) (legacySnapshot, error) {
 }
 
 func readLegacyFile(path string) ([]byte, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
+		return nil, err
+	}
+	defer root.Close()
+	return readLegacyRootFile(root, filepath.Base(path))
+}
+
+func readLegacyRootFile(root *os.Root, name string) ([]byte, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	file := os.NewFile(uintptr(fd), path)
-	defer file.Close()
-	info, err := file.Stat()
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s is a symlink", name)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", name)
+	}
+	if info.Size() > legacyImportMaxFileBytes {
+		return nil, fmt.Errorf("%s exceeds %d bytes", name, legacyImportMaxFileBytes)
+	}
+
+	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
+	defer file.Close()
+	openedInfo, err := file.Stat()
+	if err != nil {
+		return nil, err
 	}
-	if info.Size() > legacyImportMaxFileBytes {
-		return nil, fmt.Errorf("%s exceeds %d bytes", path, legacyImportMaxFileBytes)
+	pathInfo, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(info, openedInfo) || pathInfo.Mode()&os.ModeSymlink != 0 || !pathInfo.Mode().IsRegular() || !os.SameFile(openedInfo, pathInfo) {
+		return nil, fmt.Errorf("%s changed while opening", name)
+	}
+	if openedInfo.Size() > legacyImportMaxFileBytes {
+		return nil, fmt.Errorf("%s exceeds %d bytes", name, legacyImportMaxFileBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, legacyImportMaxFileBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(data) > legacyImportMaxFileBytes {
-		return nil, fmt.Errorf("%s exceeds %d bytes", path, legacyImportMaxFileBytes)
+		return nil, fmt.Errorf("%s exceeds %d bytes", name, legacyImportMaxFileBytes)
 	}
 	return data, nil
 }
@@ -228,11 +262,16 @@ func scanLegacyJSONL(data []byte, visit func([]byte, int) error) error {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 64*1024), legacyImportMaxLineBytes)
 	lineNumber := 0
+	recordCount := 0
 	for scanner.Scan() {
 		lineNumber++
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
+		}
+		recordCount++
+		if recordCount > legacyImportMaxRecords {
+			return fmt.Errorf("line %d: exceeds %d records per file", lineNumber, legacyImportMaxRecords)
 		}
 		if err := visit(bytes.Clone(line), lineNumber); err != nil {
 			return err
