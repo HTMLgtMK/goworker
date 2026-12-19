@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	memory "github.com/tinguo/goworker/ai-memory"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/session"
@@ -121,8 +122,9 @@ type ToolCollectionOptions = runtimeagent.ToolCollectionOptions
 // RunToolOptions carries request-scoped tool policy into a background run.
 // A nil ToolSource means this connection contributes no additional tools.
 type RunToolOptions struct {
-	ToolOptions ToolCollectionOptions
-	ToolSource  func(context.Context) []core.Tool
+	ToolOptions    ToolCollectionOptions
+	ToolSource     func(context.Context) []core.Tool
+	TransportGrant memory.ACPTransportGrant
 }
 
 // RunControlSource exposes asynchronous session operations and connection cleanup.

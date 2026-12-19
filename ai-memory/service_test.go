@@ -112,14 +112,31 @@ func TestServiceScopedManualCRUDAndCanonicalKeyUniqueness(t *testing.T) {
 }
 
 func TestServiceRejectsCallerSuppliedOperatorActorWithoutHostGrant(t *testing.T) {
-	_, service, _ := newManualService(t)
-	_, err := service.Remember(context.Background(), memory.Actor{Kind: memory.ActorOperator, ID: "caller-controlled"}, memory.ManualInput{
+	store, _, _ := newManualService(t)
+	owner := memory.OwnerID("owner-service-test")
+	service, err := memory.NewService(owner, store, memory.ServiceOptions{Searcher: retriever.New(owner, store)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.Remember(context.Background(), memory.Actor{Kind: memory.ActorOperator, ID: "caller-controlled"}, memory.ManualInput{
 		Category: memory.CategoryPreference,
 		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
 		Content:  "UTC",
 	})
 	if !errors.Is(err, memory.ErrUnauthorized) {
 		t.Fatalf("caller-supplied operator actor error = %v, want ErrUnauthorized", err)
+	}
+}
+
+func TestServiceManagementGrantOverridesActorKind(t *testing.T) {
+	_, service, _ := newManualService(t)
+	_, err := service.Remember(context.Background(), memory.Actor{Kind: memory.ActorRun, ID: "audit-run"}, memory.ManualInput{
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "UTC",
+	})
+	if err != nil {
+		t.Fatalf("typed host management grant was ignored for audit actor: %v", err)
 	}
 }
 
@@ -157,7 +174,13 @@ func TestServiceUsesRetrieverForActiveAndExplicitHistorySearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend := retriever.New(owner, store)
-	service, err := memory.NewService(owner, store, memory.ServiceOptions{Searcher: backend})
+	authority, err := memory.NewAuthority(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := memory.NewService(owner, store, memory.ServiceOptions{
+		Searcher: backend, Authority: authority, ManagementGrant: authority.IssueManagementGrant(),
+	})
 	if err != nil {
 		t.Fatalf("NewService(): %v", err)
 	}
@@ -179,6 +202,27 @@ func TestServiceUsesRetrieverForActiveAndExplicitHistorySearch(t *testing.T) {
 	}
 	if len(history) != 1 || history[0].ID != task.ID || history[0].Status != memory.ItemArchived {
 		t.Fatalf("history retrieval results = %+v", history)
+	}
+}
+
+func TestServiceRunSearchRequiresScopedHostGrant(t *testing.T) {
+	store, _, _ := newManualService(t)
+	owner := memory.OwnerID("owner-service-test")
+	authority, err := memory.NewAuthority(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := memory.NewService(owner, store, memory.ServiceOptions{Searcher: retriever.New(owner, store), Authority: authority})
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := memory.Actor{Kind: memory.ActorModel, ID: "audit-model"}
+	grant := authority.IssueRunGrant("session-bound", "inc-bound", memory.EvidenceSourceACP, true)
+	if _, err := service.SearchRun(context.Background(), actor, grant, memory.SearchQuery{Text: "value", Scope: memory.Scope{Kind: memory.ScopeGlobal}}); err != nil {
+		t.Fatalf("global run search: %v", err)
+	}
+	if _, err := service.SearchRun(context.Background(), actor, grant, memory.SearchQuery{Text: "value", Scope: memory.Scope{Kind: memory.ScopeSession, ID: "other-session"}}); !errors.Is(err, memory.ErrUnauthorized) {
+		t.Fatalf("cross-session run search error = %v, want ErrUnauthorized", err)
 	}
 }
 
@@ -240,7 +284,7 @@ func TestServiceRejectsInvalidCategoryBeforeStoreWrite(t *testing.T) {
 }
 
 func TestServicePreservesManualLockAndAuthorizesBeforeScopeValidation(t *testing.T) {
-	_, service, path := newManualService(t)
+	store, service, path := newManualService(t)
 	ctx := context.Background()
 	operator := memory.Actor{Kind: memory.ActorOperator, ID: "operator"}
 	item, err := service.Remember(ctx, operator, memory.ManualInput{
@@ -278,13 +322,18 @@ func TestServicePreservesManualLockAndAuthorizesBeforeScopeValidation(t *testing
 		t.Fatal("manual update cleared the protection flag")
 	}
 
-	unauthorized := memory.Actor{Kind: memory.ActorRun, ID: "session-a"}
-	_, err = service.Remember(ctx, unauthorized, memory.ManualInput{
+	deniedService, err := memory.NewService(memory.OwnerID("owner-service-test"), store, memory.ServiceOptions{
+		Searcher: retriever.New(memory.OwnerID("owner-service-test"), store),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = deniedService.Remember(ctx, memory.Actor{Kind: memory.ActorOperator, ID: "caller-controlled"}, memory.ManualInput{
 		Category: memory.Category("invalid"),
 		Scope:    memory.Scope{Kind: memory.ScopeProject, ID: "/repo"},
 	})
 	if !errors.Is(err, memory.ErrUnauthorized) {
-		t.Fatalf("unauthorized actor/scope error = %v, want ErrUnauthorized before validation", err)
+		t.Fatalf("caller-controlled actor error = %v, want ErrUnauthorized before validation", err)
 	}
 	_, err = service.Remember(ctx, operator, memory.ManualInput{
 		Category: memory.CategoryPreference,
@@ -307,7 +356,15 @@ func newManualService(t *testing.T) (*sqlite.Store, memory.Service, string) {
 			t.Errorf("close sqlite store: %v", err)
 		}
 	})
-	service, err := memory.NewService(memory.OwnerID("owner-service-test"), store, memory.ServiceOptions{Searcher: retriever.New(memory.OwnerID("owner-service-test"), store)})
+	owner := memory.OwnerID("owner-service-test")
+	authority, err := memory.NewAuthority(owner)
+	if err != nil {
+		t.Fatalf("create memory authority: %v", err)
+	}
+	service, err := memory.NewService(owner, store, memory.ServiceOptions{
+		Searcher: retriever.New(owner, store), Authority: authority,
+		ManagementGrant: authority.IssueManagementGrant(),
+	})
 	if err != nil {
 		t.Fatalf("create memory service: %v", err)
 	}

@@ -72,14 +72,17 @@ type AgentPlugin struct {
 	reviewerLimiter         *runtimereviewer.Limiter
 	// repo caches one store instance per session across boundaries. It is initialized during
 	// Init before concurrent readers exist; nil means persistence is disabled.
-	repo        *session.Repository
-	aiSessions  *aisession.SessionManager
-	aiSessionMu sync.Mutex
-	runRecovery interruptedRunMarker
-	skills      []skills.Skill        // Init 时加载的 skill 清单，注册为 skill_* 工具
-	mcpClients  map[string]mcp.Client // server name → 连接，Stop 时统一关闭
-	mcpTools    []core.Tool           // 从已连接 server 拉取的工具（静态，collectTools 复用）
-	memory      *memory.Client        // 记忆组件（MTM+LTM），Init 打开 / Stop 关闭；nil = 禁用
+	repo                   *session.Repository
+	aiSessions             *aisession.SessionManager
+	aiSessionMu            sync.Mutex
+	runRecovery            interruptedRunMarker
+	skills                 []skills.Skill        // Init 时加载的 skill 清单，注册为 skill_* 工具
+	mcpClients             map[string]mcp.Client // server name → 连接，Stop 时统一关闭
+	mcpTools               []core.Tool           // 从已连接 server 拉取的工具（静态，collectTools 复用）
+	memory                 *memory.Client        // 记忆组件（MTM+LTM），Init 打开 / Stop 关闭；nil = 禁用
+	memoryAuthority        memory.Authority
+	memoryAutomaticEnabled func() bool
+	memoryEvidenceSignals  chan<- memory.EvidenceSignal
 
 	// mu 只保护 activeTransportSession:ACP 提交方经 session/new|load 声明的会话
 	// cwd 已随状态绑定收口下沉到当前 runtime(SessionRuntime.cwd/cwdErr,

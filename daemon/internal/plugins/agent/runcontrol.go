@@ -9,6 +9,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	"github.com/tinguo/goworker/ai-core/core"
+	memory "github.com/tinguo/goworker/ai-memory"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/session"
@@ -180,6 +181,7 @@ func (p *AgentPlugin) StartRun(sessionID, connectionID, input, requestID string,
 		Input:       input,
 		ToolOptions: options.ToolOptions,
 		ToolSource:  options.ToolSource,
+		MemoryGrant: p.admitMemoryRunGrant(sessionID, options.TransportGrant),
 	}
 	runID, state, err := p.control.StartRun(sessionID, connectionID, requestID, req, runtimeagent.RunCallbacks{})
 	if errors.Is(err, runtimeagent.ErrSessionArchived) {
@@ -202,6 +204,43 @@ func (p *AgentPlugin) StartRunSync(sessionID string, req runtimeagent.RunRequest
 // CancelRunSync 是同步入口的 Run 取消委托(Legacy 取消语义):StartRun 的
 // runCtx 来自宿主,请求 ctx 取消不传播——handleAgent 的等待面显式转本方法
 // 落地「调用方 ctx 取消 → 终止 Agent」。
+func (p *AgentPlugin) BindMemoryAuthority(authority memory.Authority, automaticEnabled func() bool, signals chan<- memory.EvidenceSignal) error {
+	if authority.OwnerID() == "" || automaticEnabled == nil {
+		return fmt.Errorf("agent: memory authority and mode source are required")
+	}
+	if p.memoryAuthority.OwnerID() != "" {
+		return fmt.Errorf("agent: memory authority is already bound")
+	}
+	p.memoryAuthority = authority
+	p.memoryAutomaticEnabled = automaticEnabled
+	p.memoryEvidenceSignals = signals
+	return nil
+}
+
+func (p *AgentPlugin) admitMemoryRunGrant(sessionID string, transport memory.ACPTransportGrant) memory.RunGrant {
+	if p.memoryAuthority.OwnerID() == "" || p.memoryAutomaticEnabled == nil ||
+		!transport.AllowsMemoryRead() || !transport.AllowsEvidence() || !p.memoryAutomaticEnabled() {
+		return memory.RunGrant{}
+	}
+	rt := p.RouteSession(sessionID)
+	if rt == nil || rt.ID != sessionID {
+		return memory.RunGrant{}
+	}
+	st := p.storeFor(rt)
+	if st == nil {
+		return memory.RunGrant{}
+	}
+	incarnation, err := st.EvidenceIncarnation()
+	if err != nil {
+		slog.Warn("agent: memory evidence admission unavailable", "session", sessionID, "err", err)
+		return memory.RunGrant{}
+	}
+	if transport.Source() != memory.ACPTransportUnix && transport.Source() != memory.ACPTransportPipe {
+		return memory.RunGrant{}
+	}
+	return p.memoryAuthority.IssueRunGrant(sessionID, incarnation, memory.EvidenceSourceACP, true)
+}
+
 func (p *AgentPlugin) CancelRunSync(sessionID, runID string) error {
 	return p.control.CancelRunSync(sessionID, runID)
 }

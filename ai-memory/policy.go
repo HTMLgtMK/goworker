@@ -18,22 +18,6 @@ const (
 	maxSearchLimit        = 100
 )
 
-func authorizeRead(actor Actor) error {
-	switch actor.Kind {
-	case ActorOperator, ActorRun:
-		return nil
-	default:
-		return fmt.Errorf("memory: actor cannot read memory: %w", ErrUnauthorized)
-	}
-}
-
-func authorizeManagement(actor Actor) error {
-	if actor.Kind != ActorOperator {
-		return fmt.Errorf("memory: actor cannot manage memory: %w", ErrUnauthorized)
-	}
-	return nil
-}
-
 func normalizeManualInput(input ManualInput) (ManualInput, error) {
 	if err := input.Scope.Validate(); err != nil {
 		return ManualInput{}, err

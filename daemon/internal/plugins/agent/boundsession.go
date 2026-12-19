@@ -610,6 +610,14 @@ func (p *AgentPlugin) buildRuntimeWithResources(st *session.Store, resources *se
 		}
 	}
 	deps.Store = st
+	if p.memoryAuthority.OwnerID() != "" {
+		committer, err := session.NewEvidenceCommitter(st, p.memoryAuthority)
+		if err != nil {
+			return nil, fmt.Errorf("agent: bind memory evidence committer: %w", err)
+		}
+		deps.EvidenceCommitter = committer
+		deps.EvidenceSignals = p.memoryEvidenceSignals
+	}
 	deps.SecurityStore = st
 	deps.TitleStore = &generatedTitleStore{plugin: p, sessionID: st.SessionID()}
 	deps.TitleOnce = p.titleOnceFor(st.SessionID())

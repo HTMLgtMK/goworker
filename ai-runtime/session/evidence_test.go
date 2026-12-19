@@ -113,6 +113,67 @@ func TestEvidenceReaderClosePreservesEvidenceButDeleteRemovesIt(t *testing.T) {
 	}
 }
 
+func TestEvidenceReaderRejectsStaleRequestIncarnationAfterRecreation(t *testing.T) {
+	fixture := installEvidenceFixture(t, "old-incarnation.jsonl", "incarnation-1", map[string]bool{"m_user_1": true})
+	sidecar := filepath.Join(filepath.Dir(fixture.dataPath), evidenceIncarnationFile)
+	if err := os.WriteFile(sidecar, []byte("incarnation-2\n"), 0o600); err != nil {
+		t.Fatalf("replace recreated session incarnation: %v", err)
+	}
+
+	_, err := NewEvidenceReader(fixture.repo).Read(context.Background(), evidenceRequest(fixture.sessionID, "incarnation-1", 0, fixture.latestHeadOffset))
+	if err == nil {
+		t.Fatal("Read accepted a stale request incarnation after session recreation")
+	}
+}
+
+func TestEvidenceReaderRejectsInvalidIncarnationSidecar(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, string)
+	}{
+		{
+			name: "oversized",
+			setup: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte(strings.Repeat("x", 130)+"\n"), 0o600); err != nil {
+					t.Fatalf("write oversized incarnation: %v", err)
+				}
+			},
+		},
+		{
+			name: "not private",
+			setup: func(t *testing.T, path string) {
+				if err := os.Chmod(path, 0o644); err != nil {
+					t.Fatalf("make incarnation non-private: %v", err)
+				}
+			},
+		},
+		{
+			name: "symlink",
+			setup: func(t *testing.T, path string) {
+				target := filepath.Join(t.TempDir(), "incarnation")
+				if err := os.WriteFile(target, []byte("incarnation-1\n"), 0o600); err != nil {
+					t.Fatalf("write symlink target: %v", err)
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatalf("remove incarnation: %v", err)
+				}
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatalf("replace incarnation with symlink: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := installEvidenceFixture(t, "old-incarnation.jsonl", "incarnation-1", map[string]bool{"m_user_1": true})
+			tc.setup(t, filepath.Join(filepath.Dir(fixture.dataPath), evidenceIncarnationFile))
+			_, err := NewEvidenceReader(fixture.repo).Read(context.Background(), evidenceRequest(fixture.sessionID, "incarnation-1", 0, fixture.latestHeadOffset))
+			if err == nil {
+				t.Fatal("Read accepted an invalid incarnation sidecar")
+			}
+		})
+	}
+}
+
 func TestEvidenceReaderDoesNotReuseEvidenceAcrossIncarnations(t *testing.T) {
 	oldFixture := installEvidenceFixture(t, "old-incarnation.jsonl", "incarnation-1", map[string]bool{"m_user_1": true})
 	newFixture := installEvidenceFixture(t, "new-incarnation.jsonl", "incarnation-2", map[string]bool{"m_user_1": true})
@@ -185,6 +246,9 @@ func installEvidenceFixture(t *testing.T, name, incarnation string, eligible map
 	}
 	if err := os.WriteFile(filepath.Join(sessionDir, "lock"), nil, 0o600); err != nil {
 		t.Fatalf("create session fixture lock: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, evidenceIncarnationFile), []byte(incarnation+"\n"), 0o600); err != nil {
+		t.Fatalf("create session fixture incarnation: %v", err)
 	}
 	dataPath := filepath.Join(sessionDir, newDataFileName(sessionDir))
 	file, err := os.OpenFile(dataPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

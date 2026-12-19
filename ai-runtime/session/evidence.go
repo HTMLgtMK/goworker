@@ -139,6 +139,19 @@ func (r *EvidenceReader) Read(ctx context.Context, req EvidenceRequest) (Evidenc
 		}
 		return empty, err
 	}
+	incarnation, err := readEvidenceIncarnation(dir)
+	if err != nil {
+		if storeLocked {
+			store.mu.Unlock()
+		}
+		return empty, err
+	}
+	if incarnation != req.IncarnationID {
+		if storeLocked {
+			store.mu.Unlock()
+		}
+		return empty, errors.New("session: evidence request incarnation does not match source")
+	}
 
 	path := filepath.Join(dir, newDataFileName(dir))
 	if cached && store.path != path {

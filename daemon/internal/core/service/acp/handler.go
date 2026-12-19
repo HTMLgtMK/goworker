@@ -12,6 +12,7 @@ import (
 	aiacp "github.com/tinguo/goworker/ai-acp"
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	"github.com/tinguo/goworker/ai-core/core"
+	memory "github.com/tinguo/goworker/ai-memory"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	aisession "github.com/tinguo/goworker/ai-session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
@@ -77,6 +78,7 @@ type FrontendHandler struct {
 	// including provider management and the default approval mode. It never follows
 	// from session access or revision.
 	providerWriteAllowed bool
+	memoryTransportGrant memory.ACPTransportGrant
 	// runs 是 x-goworker 扩展协议的消费面(model.RunControlSource,工厂内
 	// 对 sessions type-assert 获得)。nil = 后端无 run control 能力(纯
 	// SessionSource 插件/测试桩):全部 x-goworker 方法诚实报错,与 loader/lister
@@ -217,6 +219,26 @@ func NewFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Comma
 			if generator, ok := sessions.(model.SessionTitleGeneratorSource); ok {
 				handler.titleGenerator = generator
 			}
+		}
+		return handler
+	}
+}
+
+type MemoryTransportGrantIssuer func(connectionID string) memory.ACPTransportGrant
+
+func NewFrontendHandlerFactoryWithMemoryGrantIssuer(
+	evaluate Evaluator,
+	commands func() []model.Command,
+	sessions model.SessionSource,
+	gate *SessionGate,
+	providerAuthorizer ProviderWriteAuthorizer,
+	memoryGrantIssuer MemoryTransportGrantIssuer,
+) HandlerFactory {
+	factory := NewFrontendHandlerFactory(evaluate, commands, sessions, gate, providerAuthorizer)
+	return func() aiacp.SessionHandler {
+		handler := factory().(*FrontendHandler)
+		if memoryGrantIssuer != nil {
+			handler.memoryTransportGrant = memoryGrantIssuer(handler.connectionID)
 		}
 		return handler
 	}
@@ -723,10 +745,11 @@ func (h *FrontendHandler) Prompt(ctx context.Context, sessionID string, prompt [
 	// connection/session unbind after checking the route token under h.mu.
 	requestClientID := h.connectionID + "\x00acp-session\x00" + sessionID
 	commandContext := &model.Context{
-		Ctx: agentcontrol.WithProviderWriteAuthorization(
+		Ctx: agentcontrol.WithACPMemoryTransportGrant(agentcontrol.WithProviderWriteAuthorization(
 			agentcontrol.WithSecurityClientID(agentcontrol.WithClientID(agentcontrol.WithBinding(ctx, requestBinding), requestClientID), h.connectionID),
 			h.providerWriteAllowed,
 		),
+			h.memoryTransportGrant),
 		FrontendContext: model.FrontendContext{
 			Writer: output.Write,
 			EmitToken: func(token core.Token) {

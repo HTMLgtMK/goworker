@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	memory "github.com/tinguo/goworker/ai-memory"
 )
 
 // Checkpoint 对外暴露的检查点摘要。
@@ -70,11 +71,12 @@ type Store struct {
 	appendBlocked  bool
 	syncAppend     func() error // nil uses file.Sync; injectable for storage-failure tests
 
-	recs         []Record // 全部记录（仅加载时填充，后续追加写文件不维护内存全量——但为了回溯便捷保留）
-	metadata     Metadata
-	titleVersion uint64
-	head         string // 当前 head 节点 id
-	cursor       string // 固化游标指向的消息 id
+	recs                []Record // 全部记录（仅加载时填充，后续追加写文件不维护内存全量——但为了回溯便捷保留）
+	metadata            Metadata
+	evidenceIncarnation string
+	titleVersion        uint64
+	head                string // 当前 head 节点 id
+	cursor              string // 固化游标指向的消息 id
 }
 
 // Open opens or creates dir with 0700 permissions, then acquires its nonblocking
@@ -305,20 +307,60 @@ func (s *Store) OriginalMessages() []core.Message {
 }
 
 func (s *Store) Commit(msgs []core.Message) ([]core.Message, error) {
-	return s.commit(msgs, nil)
-}
-
-func (s *Store) commitWithEvidence(msgs []core.Message, provenance EvidenceProvenance) ([]core.Message, error) {
-	if provenance.OwnerID == "" || provenance.IncarnationID == "" || provenance.Source == "" {
-		return nil, errors.New("session: invalid evidence provenance")
-	}
-	return s.commit(msgs, &provenance)
-}
-
-func (s *Store) commit(msgs []core.Message, provenance *EvidenceProvenance) ([]core.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.commitLocked(msgs, nil, "")
+}
 
+func (s *Store) commitWithEvidence(msgs []core.Message, provenance EvidenceProvenance, inputMsgID string) ([]core.Message, error) {
+	if provenance.OwnerID == "" || provenance.IncarnationID == "" || provenance.Source == "" || inputMsgID == "" {
+		return nil, errors.New("session: invalid evidence provenance")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commitEvidenceLocked(msgs, provenance, inputMsgID)
+}
+
+func (s *Store) commitEvidenceLocked(msgs []core.Message, provenance EvidenceProvenance, inputMsgID string) ([]core.Message, error) {
+	if provenance.OwnerID == "" || provenance.IncarnationID == "" || provenance.Source == "" || inputMsgID == "" {
+		return nil, errors.New("session: invalid evidence provenance")
+	}
+	return s.commitLocked(msgs, &provenance, inputMsgID)
+}
+
+// CommitAdmittedInput commits a run's messages while attaching evidence only to
+// the exact newly committed user input authorized by its opaque run grant.
+func (s *Store) CommitAdmittedInput(msgs []core.Message, inputMsgID string, authority memory.Authority, grant memory.RunGrant) ([]core.Message, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if inputMsgID == "" {
+		committed, err := s.commitLocked(msgs, nil, "")
+		return committed, false, err
+	}
+	if !authority.AllowsEvidence(grant, s.metadata.SessionID) {
+		committed, err := s.commitLocked(msgs, nil, "")
+		return committed, false, err
+	}
+	incarnation, err := s.ensureEvidenceIncarnationLocked()
+	if err != nil {
+		return nil, false, err
+	}
+	owner, source, ok := authority.ValidateEvidenceGrant(grant, s.metadata.SessionID, incarnation)
+	if !ok {
+		committed, err := s.commitLocked(msgs, nil, "")
+		return committed, false, err
+	}
+	provenance := EvidenceProvenance{OwnerID: string(owner), IncarnationID: incarnation, Source: string(source), Eligible: true}
+	committed, err := s.commitEvidenceLocked(msgs, provenance, inputMsgID)
+	for _, msg := range committed {
+		if msg.MsgID == inputMsgID && msg.Role == "user" {
+			return committed, true, err
+		}
+	}
+	return committed, false, err
+}
+
+func (s *Store) commitLocked(msgs []core.Message, provenance *EvidenceProvenance, evidenceMsgID string) ([]core.Message, error) {
 	var committed []core.Message
 	prev := s.head
 	for i := range msgs {
@@ -344,7 +386,7 @@ func (s *Store) commit(msgs []core.Message, provenance *EvidenceProvenance) ([]c
 		rec := messageToRecord(m)
 		rec.Msg.Parent = prev
 		rec.Msg.CreatedAt = now
-		if provenance != nil {
+		if provenance != nil && m.MsgID == evidenceMsgID && m.Role == "user" {
 			copy := *provenance
 			rec.Evidence = &copy
 		}

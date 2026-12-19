@@ -194,6 +194,8 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	errCap := &runErrorCapture{}
 	policy, reviewer, policyEnabled := s.autoApprovalDependencies(ctx, securitySnapshot, sandboxCfg, cfg)
 	mws := s.buildMiddlewareChain(cb, provider, sandboxCfg, cfg, decisions, errCap, policy, reviewer, policyEnabled, securitySnapshot.ApprovalMode == session.ApprovalModeAuto || securitySnapshot.ApprovalMode == session.ApprovalModeAcceptEdits, toolSet)
+	inputIDCapture := &inputMessageIDCapture{}
+	mws = append(mws, inputIDCapture)
 	systemPrompt := s.buildSystemPrompt(cfg, tools)
 
 	opts := []coreagent.Option{
@@ -249,13 +251,13 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 					return RunResult{State: RunFailed, Err: fmt.Errorf("session: compact conversation: %w", err), Persisted: false}, nil
 				}
 				if len(conv2) > 1 {
-					if _, err := s.deps.Store.Commit(conv2[1:]); err != nil {
+					if err := s.commitRunMessages(ctx, conv2[1:], inputIDCapture.id, req.MemoryGrant); err != nil {
 						slog.Warn("session: commit after compact failed", "err", err)
 						return RunResult{State: RunFailed, Err: fmt.Errorf("session: commit conversation: %w", err), Persisted: false}, nil
 					}
 				}
 			} else {
-				if _, err := s.deps.Store.Commit(conv2); err != nil {
+				if err := s.commitRunMessages(ctx, conv2, inputIDCapture.id, req.MemoryGrant); err != nil {
 					slog.Warn("session: commit failed", "err", err)
 					return RunResult{State: RunFailed, Err: fmt.Errorf("session: commit conversation: %w", err), Persisted: false}, nil
 				}

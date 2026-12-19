@@ -29,6 +29,10 @@ type ReaderCapability interface {
 	Search(context.Context, Actor, SearchQuery) ([]Item, error)
 }
 
+type RunReaderCapability interface {
+	SearchRun(context.Context, Actor, RunGrant, SearchQuery) ([]Item, error)
+}
+
 type ManagementCapability interface {
 	Remember(context.Context, Actor, ManualInput) (Item, error)
 	Update(context.Context, Actor, UpdateInput) (Item, error)

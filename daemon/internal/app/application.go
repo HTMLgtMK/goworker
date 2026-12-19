@@ -35,9 +35,10 @@ type Application struct {
 var ErrCapabilityUnavailable = errors.New("capability unavailable")
 
 type applicationOptions struct {
-	acpConnection           io.ReadWriteCloser
-	providerWriteAuthorizer acpservice.ProviderWriteAuthorizer
-	mode                    string
+	acpConnection              io.ReadWriteCloser
+	providerWriteAuthorizer    acpservice.ProviderWriteAuthorizer
+	memoryTransportGrantIssuer acpservice.MemoryTransportGrantIssuer
+	mode                       string
 }
 
 // Option customizes Application assembly without exposing ACP transport
@@ -64,6 +65,12 @@ func WithACPConnection(conn io.ReadWriteCloser) Option {
 func WithACPProviderWriteAuthorizer(authorizer acpservice.ProviderWriteAuthorizer) Option {
 	return func(options *applicationOptions) {
 		options.providerWriteAuthorizer = authorizer
+	}
+}
+
+func WithACPMemoryTransportGrantIssuer(issuer acpservice.MemoryTransportGrantIssuer) Option {
+	return func(options *applicationOptions) {
+		options.memoryTransportGrantIssuer = issuer
 	}
 }
 

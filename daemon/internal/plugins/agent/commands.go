@@ -155,6 +155,7 @@ func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
 		Input:       strings.Join(ctx.Args, " "),
 		ToolSource:  ctx.ToolSource,
 		ToolOptions: ctx.ToolOptions,
+		MemoryGrant: p.admitMemoryRunGrant(rt.ID, agentcontrol.ACPMemoryTransportGrantFromCtx(reqCtx)),
 	}, callbacksFromPlugin(ctx))
 	if err != nil {
 		return err
