@@ -40,7 +40,7 @@ func TestOpenCreatesMemoryServiceSchema(t *testing.T) {
 	}
 	for _, name := range []string{
 		"memory_metadata", "memory_items", "memory_revisions", "memory_dirty_sessions",
-		"memory_extraction_progress", "memory_jobs", "memory_candidate_batches",
+		"memory_extraction_progress", "memory_jobs", "memory_job_attempts", "memory_candidate_batches",
 		"memory_candidates", "memory_conflicts", "memory_forget_fences", "memory_revoked_evidence", "memory_audit",
 		"memory_import_state", "memory_imported_items",
 	} {
@@ -209,8 +209,8 @@ func TestOpenSetsSchemaVersion(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("schema version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("schema version = %d, want 4", version)
 	}
 }
 
@@ -231,6 +231,9 @@ func TestInitializeSchemaMigratesVersionOneImportColumns(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE memory_conflicts (owner_id TEXT NOT NULL, candidate_id TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`CREATE TABLE memory_jobs (owner_id TEXT NOT NULL, job_id TEXT NOT NULL, PRIMARY KEY (owner_id, job_id))`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
 		t.Fatal(err)
 	}
@@ -241,8 +244,8 @@ func TestInitializeSchemaMigratesVersionOneImportColumns(t *testing.T) {
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Fatalf("migrated schema version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("migrated schema version = %d, want 4", version)
 	}
 	assertIndexWithLeadingColumns(t, db, "memory_candidates", []string{"owner_id", "batch_id"})
 	assertIndexWithLeadingColumns(t, db, "memory_conflicts", []string{"owner_id", "candidate_id"})
@@ -264,6 +267,9 @@ func TestInitializeSchemaMigratesVersionTwoIndexes(t *testing.T) {
 			t.Fatalf("drop index %s: %v", index, err)
 		}
 	}
+	if _, err := store.db.Exec(`DROP TABLE memory_job_attempts`); err != nil {
+		t.Fatalf("drop v4 attempt ledger: %v", err)
+	}
 	if _, err := store.db.Exec(`PRAGMA user_version = 2`); err != nil {
 		t.Fatal(err)
 	}
@@ -274,11 +280,32 @@ func TestInitializeSchemaMigratesVersionTwoIndexes(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Fatalf("migrated schema version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("migrated schema version = %d, want 4", version)
 	}
 	assertIndexWithLeadingColumns(t, store.db, "memory_candidates", []string{"owner_id", "batch_id"})
 	assertIndexWithLeadingColumns(t, store.db, "memory_conflicts", []string{"owner_id", "candidate_id"})
+}
+
+func TestInitializeSchemaMigratesVersionThreeAttemptLedger(t *testing.T) {
+	store := newTransactionTestStore(t)
+	if _, err := store.db.Exec(`DROP TABLE memory_job_attempts`); err != nil {
+		t.Fatalf("drop v4 attempt ledger: %v", err)
+	}
+	if _, err := store.db.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSchema(store.db); err != nil {
+		t.Fatalf("migrate schema version 3: %v", err)
+	}
+	var version int
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 4 {
+		t.Fatalf("migrated schema version = %d, want 4", version)
+	}
+	assertIndexWithLeadingColumns(t, store.db, "memory_job_attempts", []string{"owner_id", "budget_day"})
 }
 
 func TestOpenValidatesDurableConnectionSettings(t *testing.T) {
@@ -305,7 +332,7 @@ func TestOpenRejectsUnsupportedSchemaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	if _, err := store.db.Exec(`PRAGMA user_version = 4`); err != nil {
+	if _, err := store.db.Exec(`PRAGMA user_version = 5`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
