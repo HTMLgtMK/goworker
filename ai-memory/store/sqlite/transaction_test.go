@@ -130,15 +130,15 @@ func TestCandidateForeignKeyIndexesHaveLeadingColumns(t *testing.T) {
 		{table: "memory_conflicts", columns: []string{"owner_id", "candidate_id"}},
 	} {
 		t.Run(tt.table, func(t *testing.T) {
-			assertIndexWithLeadingColumns(t, store, tt.table, tt.columns)
+			assertIndexWithLeadingColumns(t, store.db, tt.table, tt.columns)
 		})
 	}
 }
 
-func assertIndexWithLeadingColumns(t *testing.T, store *Store, table string, want []string) {
+func assertIndexWithLeadingColumns(t *testing.T, db *sql.DB, table string, want []string) {
 	t.Helper()
 
-	rows, err := store.db.Query(`PRAGMA index_list(` + table + `)`)
+	rows, err := db.Query(`PRAGMA index_list(` + table + `)`)
 	if err != nil {
 		t.Fatalf("list indexes for %s: %v", table, err)
 	}
@@ -162,7 +162,7 @@ func assertIndexWithLeadingColumns(t *testing.T, store *Store, table string, wan
 
 	for _, name := range indexNames {
 		quotedName := `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
-		columns, err := store.db.Query(`PRAGMA index_info(` + quotedName + `)`)
+		columns, err := db.Query(`PRAGMA index_info(` + quotedName + `)`)
 		if err != nil {
 			t.Fatalf("read columns for index %q: %v", name, err)
 		}
@@ -209,8 +209,8 @@ func TestOpenSetsSchemaVersion(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("schema version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("schema version = %d, want 3", version)
 	}
 }
 
@@ -225,6 +225,12 @@ func TestInitializeSchemaMigratesVersionOneImportColumns(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE memory_items (owner_id TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (owner_id, item_id))`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`CREATE TABLE memory_candidates (owner_id TEXT NOT NULL, batch_id TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE memory_conflicts (owner_id TEXT NOT NULL, candidate_id TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
 		t.Fatal(err)
 	}
@@ -235,9 +241,11 @@ func TestInitializeSchemaMigratesVersionOneImportColumns(t *testing.T) {
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("migrated schema version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("migrated schema version = %d, want 3", version)
 	}
+	assertIndexWithLeadingColumns(t, db, "memory_candidates", []string{"owner_id", "batch_id"})
+	assertIndexWithLeadingColumns(t, db, "memory_conflicts", []string{"owner_id", "candidate_id"})
 	for _, column := range []string{"legacy_id", "source_type"} {
 		var count int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('memory_items') WHERE name = ?`, column).Scan(&count); err != nil {
@@ -247,6 +255,30 @@ func TestInitializeSchemaMigratesVersionOneImportColumns(t *testing.T) {
 			t.Errorf("migrated memory_items is missing %q", column)
 		}
 	}
+}
+
+func TestInitializeSchemaMigratesVersionTwoIndexes(t *testing.T) {
+	store := newTransactionTestStore(t)
+	for _, index := range []string{"memory_candidates_owner_batch", "memory_conflicts_owner_candidate"} {
+		if _, err := store.db.Exec(`DROP INDEX ` + index); err != nil {
+			t.Fatalf("drop index %s: %v", index, err)
+		}
+	}
+	if _, err := store.db.Exec(`PRAGMA user_version = 2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSchema(store.db); err != nil {
+		t.Fatalf("migrate schema version 2: %v", err)
+	}
+	var version int
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 3 {
+		t.Fatalf("migrated schema version = %d, want 3", version)
+	}
+	assertIndexWithLeadingColumns(t, store.db, "memory_candidates", []string{"owner_id", "batch_id"})
+	assertIndexWithLeadingColumns(t, store.db, "memory_conflicts", []string{"owner_id", "candidate_id"})
 }
 
 func TestOpenValidatesDurableConnectionSettings(t *testing.T) {
@@ -273,7 +305,7 @@ func TestOpenRejectsUnsupportedSchemaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	if _, err := store.db.Exec(`PRAGMA user_version = 3`); err != nil {
+	if _, err := store.db.Exec(`PRAGMA user_version = 4`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
