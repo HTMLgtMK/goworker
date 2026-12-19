@@ -26,12 +26,14 @@ type Provider interface {
 }
 
 type ProviderRequest struct {
-	Evidence []projection.Fact `json:"evidence"`
+	Evidence        []projection.Fact `json:"evidence"`
+	MaxOutputTokens int               `json:"max_output_tokens"`
 }
 
 type EvidenceBatch struct {
-	Statements []UserStatement `json:"statements"`
-	Tasks      []TaskEvent     `json:"tasks"`
+	MaxOutputTokens int             `json:"max_output_tokens"`
+	Statements      []UserStatement `json:"statements"`
+	Tasks           []TaskEvent     `json:"tasks"`
 }
 
 type UserStatement struct {
@@ -127,8 +129,11 @@ func (s *Service) Extract(ctx context.Context, batch EvidenceBatch) (Result, err
 	if len(facts) == 0 {
 		return Result{Assertions: []Assertion{}}, nil
 	}
+	if batch.MaxOutputTokens < 1 {
+		return Result{}, errors.New("extractor: max output tokens must be positive")
+	}
 
-	request := ProviderRequest{Evidence: facts}
+	request := ProviderRequest{Evidence: facts, MaxOutputTokens: batch.MaxOutputTokens}
 	encoded, err := json.Marshal(request)
 	if err != nil {
 		return Result{}, fmt.Errorf("extractor: encode provider request: %w", err)
