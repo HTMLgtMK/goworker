@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -48,6 +49,61 @@ func TestLegacyImportValidationRejectsUnsafeOrAmbiguousSources(t *testing.T) {
 	}
 	if err := scanLegacyJSONL(bytes.Repeat([]byte("x"), legacyImportMaxLineBytes+1), func([]byte, int) error { return nil }); err == nil {
 		t.Fatal("oversized JSONL line was accepted")
+	}
+}
+
+func TestParseLegacyFactsRejectsTooManyRecords(t *testing.T) {
+	const recordCount = 100_001
+	data := make([]byte, 0, recordCount*40)
+	for i := 0; i < recordCount; i++ {
+		data = append(data, `{"id":"fact-`...)
+		data = strconv.AppendInt(data, int64(i), 10)
+		data = append(data, `","content":"x"}`...)
+		data = append(data, '\n')
+	}
+	if len(data) > legacyImportMaxFileBytes {
+		t.Fatalf("test fixture is %d bytes, exceeds per-file cap of %d", len(data), legacyImportMaxFileBytes)
+	}
+
+	if _, err := parseLegacyFacts(data); err == nil {
+		t.Fatalf("parseLegacyFacts() accepted %d records under the %d-byte file cap", recordCount, legacyImportMaxFileBytes)
+	}
+}
+
+func TestImportLegacyRejectsParentDirectorySymlinks(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		directory    string
+		filename     string
+		outsideEntry string
+	}{
+		{name: "ltm", directory: "ltm", filename: "facts.jsonl", outsideEntry: `{"id":"escaped-fact","content":"outside"}`},
+		{name: "mtm", directory: "mtm", filename: "tasks.jsonl", outsideEntry: `{"id":"escaped-task","title":"outside","status":"open"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			sourceRoot := filepath.Join(base, "selected-source")
+			outsideRoot := filepath.Join(base, "outside-source")
+			outsideDirectory := filepath.Join(outsideRoot, tc.directory)
+			if err := os.MkdirAll(sourceRoot, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(outsideDirectory, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			outsideFile := filepath.Join(outsideDirectory, tc.filename)
+			if err := os.WriteFile(outsideFile, []byte(tc.outsideEntry+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideDirectory, filepath.Join(sourceRoot, tc.directory)); err != nil {
+				t.Fatal(err)
+			}
+
+			store := newImportTestStore(t, "owner-import-symlink-"+tc.name)
+			if _, err := store.ImportLegacy(context.Background(), sourceRoot); err == nil {
+				t.Fatalf("ImportLegacy() accepted %s parent symlink and read outside source file %s; imported items: %+v", tc.directory, outsideFile, importedMemoryItems(t, store))
+			}
+		})
 	}
 }
 
