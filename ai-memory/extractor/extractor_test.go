@@ -118,6 +118,57 @@ func TestExtractSerializesOnlyHostAllowlistedEvidence(t *testing.T) {
 	}
 }
 
+func TestExtractProjectsOnlyTypedTaskState(t *testing.T) {
+	provider := &captureProvider{response: []byte(`{"assertions":[{"kind":"task","field":"task_state","value":"open","assertion_type":"statement","source_aliases":["task-open"]}]}`)}
+	_, err := New(provider).Extract(context.Background(), EvidenceBatch{
+		Tasks: []TaskEvent{
+			{Alias: "task-open", Kind: "task_state", State: "open", Trusted: true},
+			{Alias: "unsupported-kind", Kind: "task_title", State: "open", Trusted: true},
+			{Alias: "unsupported-state", Kind: "task_state", State: "private-state-secret", Trusted: true},
+			{Alias: "untrusted-task", Kind: "task_state", State: "closed"},
+			{Alias: "sensitive-task", Kind: "task_state", State: "closed", Trusted: true, Sensitive: true},
+			{Alias: "private-task", Kind: "task_state", State: "closed", Trusted: true, Title: "PRIVATE_TITLE_SECRET", Body: "PRIVATE_BODY_SECRET", PrivateFields: map[string]string{"secret": "PRIVATE_FIELD_SECRET"}},
+			{Alias: "bad alias", Kind: "task_state", State: "closed", Trusted: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	if provider.calls != 1 {
+		t.Fatalf("provider calls = %d; want 1", provider.calls)
+	}
+	for _, required := range []string{`"kind":"task"`, `"field":"task_state"`, `"value":"open"`, `"task-open"`} {
+		if !bytes.Contains(provider.requestJSON, []byte(required)) {
+			t.Errorf("serialized provider request lacks typed task projection %q: %s", required, provider.requestJSON)
+		}
+	}
+	for _, excluded := range []string{
+		"unsupported-kind", "unsupported-state", "private-state-secret", "untrusted-task", "sensitive-task",
+		"PRIVATE_TITLE_SECRET", "PRIVATE_BODY_SECRET", "PRIVATE_FIELD_SECRET", "bad alias",
+	} {
+		if bytes.Contains(provider.requestJSON, []byte(excluded)) {
+			t.Errorf("serialized provider request contains excluded task data %q: %s", excluded, provider.requestJSON)
+		}
+	}
+}
+
+func TestExtractSkipsProviderWhenNoTaskStateCanBeProjected(t *testing.T) {
+	provider := &captureProvider{}
+	_, err := New(provider).Extract(context.Background(), EvidenceBatch{
+		Tasks: []TaskEvent{
+			{Alias: "task-kind", Kind: "arbitrary", State: "open", Trusted: true},
+			{Alias: "task-state", Kind: "task_state", State: "arbitrary", Trusted: true},
+			{Alias: "task-private", Kind: "task_state", State: "open", Trusted: true, PrivateFields: map[string]string{"title": "private"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	if provider.calls != 0 {
+		t.Fatalf("provider calls = %d; want 0 when task events cannot be projected", provider.calls)
+	}
+}
+
 func TestExtractRejectsInvalidProviderAssertions(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -146,6 +197,14 @@ func TestExtractRejectsInvalidProviderAssertions(t *testing.T) {
 		{
 			name:     "unknown assertion type",
 			response: `{"assertions":[{"kind":"preference","field":"response_language","value":"en","assertion_type":"inferred","source_aliases":["evidence-1"]}]}`,
+		},
+		{
+			name:     "unknown task state",
+			response: `{"assertions":[{"kind":"task","field":"task_state","value":"secret-state","assertion_type":"statement","source_aliases":["evidence-1"]}]}`,
+		},
+		{
+			name:     "task state wrong field",
+			response: `{"assertions":[{"kind":"task","field":"task_title","value":"open","assertion_type":"statement","source_aliases":["evidence-1"]}]}`,
 		},
 		{
 			name:     "unknown output property",
