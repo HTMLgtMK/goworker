@@ -6,12 +6,14 @@ import (
 	"fmt"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 var schemaStatements = []string{
 	`CREATE TABLE memory_items (
 		owner_id TEXT NOT NULL,
 		item_id TEXT NOT NULL,
+		legacy_id TEXT NOT NULL DEFAULT '',
+		source_type TEXT NOT NULL DEFAULT 'manual',
 		canonical_key TEXT NOT NULL DEFAULT '',
 		category TEXT NOT NULL DEFAULT 'legacy' CHECK (category IN ('profile', 'preference', 'knowledge', 'experience', 'task', 'legacy')),
 		scope_kind TEXT NOT NULL DEFAULT 'global' CHECK (scope_kind IN ('global', 'session')),
@@ -158,6 +160,43 @@ var schemaStatements = []string{
 		created_at INTEGER NOT NULL,
 		PRIMARY KEY (owner_id, audit_id)
 	)`,
+	`CREATE TABLE memory_import_state (
+		owner_id TEXT PRIMARY KEY,
+		source_hash TEXT NOT NULL,
+		fact_count INTEGER NOT NULL CHECK (fact_count >= 0),
+		task_count INTEGER NOT NULL CHECK (task_count >= 0),
+		imported_at INTEGER NOT NULL
+	)`,
+	`CREATE TABLE memory_imported_items (
+		owner_id TEXT NOT NULL,
+		source_kind TEXT NOT NULL CHECK (source_kind IN ('fact', 'task')),
+		legacy_id TEXT NOT NULL,
+		item_id TEXT NOT NULL,
+		PRIMARY KEY (owner_id, source_kind, legacy_id),
+		UNIQUE (owner_id, item_id),
+		FOREIGN KEY (owner_id, item_id) REFERENCES memory_items (owner_id, item_id) ON DELETE CASCADE
+	)`,
+}
+
+var schemaV2MigrationStatements = []string{
+	`ALTER TABLE memory_items ADD COLUMN legacy_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE memory_items ADD COLUMN source_type TEXT NOT NULL DEFAULT 'manual'`,
+	`CREATE TABLE memory_import_state (
+		owner_id TEXT PRIMARY KEY,
+		source_hash TEXT NOT NULL,
+		fact_count INTEGER NOT NULL CHECK (fact_count >= 0),
+		task_count INTEGER NOT NULL CHECK (task_count >= 0),
+		imported_at INTEGER NOT NULL
+	)`,
+	`CREATE TABLE memory_imported_items (
+		owner_id TEXT NOT NULL,
+		source_kind TEXT NOT NULL CHECK (source_kind IN ('fact', 'task')),
+		legacy_id TEXT NOT NULL,
+		item_id TEXT NOT NULL,
+		PRIMARY KEY (owner_id, source_kind, legacy_id),
+		UNIQUE (owner_id, item_id),
+		FOREIGN KEY (owner_id, item_id) REFERENCES memory_items (owner_id, item_id) ON DELETE CASCADE
+	)`,
 }
 
 func initializeSchema(db *sql.DB) error {
@@ -177,6 +216,19 @@ func initializeSchema(db *sql.DB) error {
 			return fmt.Errorf("sqlite: finish schema verification: %w", err)
 		}
 		return nil
+	case 1:
+		for i, statement := range schemaV2MigrationStatements {
+			if _, err := tx.Exec(statement); err != nil {
+				return fmt.Errorf("sqlite: migrate schema object %d: %w", i+1, err)
+			}
+		}
+		if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
+			return fmt.Errorf("sqlite: set schema version: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("sqlite: commit schema migration: %w", err)
+		}
+		return nil
 	case 0:
 	default:
 		return fmt.Errorf("sqlite: unsupported schema version %d", currentVersion)
@@ -194,7 +246,7 @@ func initializeSchema(db *sql.DB) error {
 			return fmt.Errorf("sqlite: create schema object %d: %w", i+1, err)
 		}
 	}
-	if _, err := tx.Exec(`PRAGMA user_version = 1`); err != nil {
+	if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
 		return fmt.Errorf("sqlite: set schema version: %w", err)
 	}
 	if err := tx.Commit(); err != nil {

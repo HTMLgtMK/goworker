@@ -48,10 +48,10 @@ func TestImportLegacyProjectsRealFormatFixture(t *testing.T) {
 		}
 	}
 	unknownFact := byLegacyID["fact-unknown"]
-	if !strings.Contains(string(unknownFact.provenance), `"source":"unknown-plugin:abc"`) {
-		t.Errorf("unknown fact source metadata was not retained: %s", unknownFact.provenance)
+	if !strings.Contains(string(unknownFact.value), `"source":"unknown-plugin:abc"`) {
+		t.Errorf("unknown fact source metadata was not retained: %s", unknownFact.value)
 	}
-	if strings.Contains(strings.ToLower(string(unknownFact.provenance)), "evidence") {
+	if string(unknownFact.provenance) != "[]" {
 		t.Errorf("legacy fact was assigned invented evidence: %s", unknownFact.provenance)
 	}
 
@@ -110,7 +110,7 @@ func TestImportLegacyCanceledSnapshotCanBeRetried(t *testing.T) {
 func TestImportLegacyRejectsMalformedSnapshotWithoutPartialWrites(t *testing.T) {
 	store := newImportTestStore(t, "owner-import-malformed")
 	source := writeLegacySource(t,
-		`{"id":"fact-ok","content":"valid fact"}\n`,
+		"{\"id\":\"fact-ok\",\"content\":\"valid fact\"}\n",
 		`{"id":"task-bad","status":`,
 	)
 	if _, err := store.ImportLegacy(context.Background(), source); err == nil {
@@ -132,18 +132,45 @@ func TestImportLegacyRejectsMalformedSnapshotWithoutPartialWrites(t *testing.T) 
 	}
 }
 
+func TestImportLegacyRollsBackInterruptedWriteAndCanRetry(t *testing.T) {
+	store := newImportTestStore(t, "owner-import-interruption")
+	source := writeLegacySource(t,
+		"{\"id\":\"fact-before\",\"content\":\"first row\"}\n",
+		"{\"id\":\"task-fail\",\"title\":\"second row\",\"status\":\"open\"}\n",
+	)
+	if _, err := store.db.Exec(`CREATE TRIGGER interrupt_legacy_import BEFORE INSERT ON memory_items WHEN NEW.legacy_id = 'task-fail' BEGIN SELECT RAISE(ABORT, 'injected interruption'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ImportLegacy(context.Background(), source); err == nil {
+		t.Fatal("ImportLegacy() succeeded despite an interrupted write")
+	}
+	if got := len(importedMemoryItems(t, store)); got != 0 {
+		t.Fatalf("interrupted import left %d partial items", got)
+	}
+	if _, err := store.db.Exec(`DROP TRIGGER interrupt_legacy_import`); err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.ImportLegacy(context.Background(), source)
+	if err != nil {
+		t.Fatalf("retry after interrupted write: %v", err)
+	}
+	if result.Facts != 1 || result.Tasks != 1 || result.AlreadyImported {
+		t.Fatalf("retry result = %+v", result)
+	}
+}
+
 func TestImportLegacyReplacesStaleStagingSnapshot(t *testing.T) {
 	store := newImportTestStore(t, "owner-import-stale")
 	source := writeLegacySource(t,
-		`{"id":"fact-stale","content":"old value"}\n`,
-		`{"id":"task-stable","title":"old title","status":"open"}\n`,
+		"{\"id\":\"fact-stale\",\"content\":\"old value\"}\n",
+		"{\"id\":\"task-stable\",\"title\":\"old title\",\"status\":\"open\"}\n",
 	)
 	if _, err := store.ImportLegacy(context.Background(), source); err != nil {
 		t.Fatalf("initial import: %v", err)
 	}
 	source = writeLegacySource(t,
-		`{"id":"fact-fresh","content":"new value"}\n`,
-		`{"id":"task-stable","title":"new title","status":"closed"}\n`,
+		"{\"id\":\"fact-fresh\",\"content\":\"new value\"}\n",
+		"{\"id\":\"task-stable\",\"title\":\"new title\",\"status\":\"closed\"}\n",
 	)
 	result, err := store.ImportLegacy(context.Background(), source)
 	if err != nil {
