@@ -111,6 +111,18 @@ func TestServiceScopedManualCRUDAndCanonicalKeyUniqueness(t *testing.T) {
 	}
 }
 
+func TestServiceRejectsCallerSuppliedOperatorActorWithoutHostGrant(t *testing.T) {
+	_, service, _ := newManualService(t)
+	_, err := service.Remember(context.Background(), memory.Actor{Kind: memory.ActorOperator, ID: "caller-controlled"}, memory.ManualInput{
+		Category: memory.CategoryPreference,
+		Scope:    memory.Scope{Kind: memory.ScopeGlobal},
+		Content:  "UTC",
+	})
+	if !errors.Is(err, memory.ErrUnauthorized) {
+		t.Fatalf("caller-supplied operator actor error = %v, want ErrUnauthorized", err)
+	}
+}
+
 func TestServiceUsesRetrieverForActiveAndExplicitHistorySearch(t *testing.T) {
 	store, _, _ := newManualService(t)
 	ctx := context.Background()
