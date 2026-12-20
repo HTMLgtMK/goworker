@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	memory "github.com/tinguo/goworker/ai-memory"
 	"github.com/tinguo/goworker/ai-memory/store/sqlite"
 )
 
@@ -322,6 +323,126 @@ func TestSchedulerCancellationStopsProviderWork(t *testing.T) {
 	}
 }
 
+func TestSchedulerDispatchesAfterRefreshingForgetGenerationWithinAttempt(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir()+"/memory.sqlite", "owner-scheduler-test")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	reader := &fakeEvidenceReader{snapshots: []Snapshot{{
+		SessionID: "session-stale-plan", Incarnation: "incarnation-stale-plan", Generation: 1,
+		Refs: []EvidenceRef{{MessageID: "message-stale-plan", HeadOffset: 12}},
+	}}}
+	extractor := &fakeExtractor{result: Result{Candidates: []Candidate{{ID: "candidate-stale-plan"}}}}
+	consolidator := &fakeConsolidator{}
+	worker := New(store, reader, extractor, Config{
+		MaxAttempts: 1, MaxJobsPerRun: 1, DailyTokenQuota: 300, MaxTokensPerJob: 100,
+	}, consolidator)
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("create candidate batch: %v", err)
+	}
+	item, err := store.Remember(context.Background(), memory.ManualInput{
+		Key: "unrelated", Category: memory.CategoryPreference,
+		Scope: memory.Scope{Kind: memory.ScopeGlobal}, Value: []byte(`"en"`),
+	})
+	if err != nil {
+		t.Fatalf("Remember(): %v", err)
+	}
+	if err := store.Forget(context.Background(), item.ID, item.Revision); err != nil {
+		t.Fatalf("Forget(): %v", err)
+	}
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("run with stale forget generation: %v", err)
+	}
+	if len(consolidator.jobs) != 1 {
+		t.Fatalf("consolidation calls on refreshed generation = %d; want 1 in the same attempt", len(consolidator.jobs))
+	}
+	if consolidator.jobs[0].Attempts != 1 {
+		t.Fatalf("attempt after refreshed generation = %d; want no retry charge", consolidator.jobs[0].Attempts)
+	}
+}
+
+func TestSchedulerRecoversAndRunsConsolidationJob(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir()+"/memory.sqlite", "owner-scheduler-test")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	reader := &fakeEvidenceReader{snapshots: []Snapshot{{
+		SessionID: "session-consolidation", Incarnation: "incarnation-consolidation", Generation: 1,
+		Refs: []EvidenceRef{{MessageID: "message-consolidation", HeadOffset: 12}},
+	}}}
+	extractor := &fakeExtractor{result: Result{Candidates: []Candidate{{ID: "candidate-consolidation"}}}}
+	consolidator := &fakeConsolidator{}
+	worker := New(store, reader, extractor, Config{MaxAttempts: 2, MaxJobsPerRun: 1, DailyTokenQuota: 100}, consolidator)
+
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("extract candidate: %v", err)
+	}
+	if len(consolidator.jobs) != 0 {
+		t.Fatalf("consolidation jobs before next reconciliation = %+v, want none", consolidator.jobs)
+	}
+	expected, err := store.RecoverableConsolidations(context.Background(), time.Now())
+	if err != nil {
+		t.Fatalf("read T1-created consolidation job: %v", err)
+	}
+	if len(expected) != 1 || expected[0].BatchID != extractionJobID("session-consolidation", "incarnation-consolidation", 1)+"-batch" {
+		t.Fatalf("recoverable consolidation jobs = %+v, want one T1-created batch job", expected)
+	}
+	if expected[0].JobID == expected[0].BatchID {
+		t.Fatalf("consolidation job ID %q must differ from batch ID", expected[0].JobID)
+	}
+
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("run recovered consolidation: %v", err)
+	}
+	if len(consolidator.jobs) != 1 {
+		t.Fatalf("consolidation calls = %d, want 1", len(consolidator.jobs))
+	}
+	job := consolidator.jobs[0]
+	if job.JobID != expected[0].JobID || job.BatchID != expected[0].BatchID {
+		t.Fatalf("consolidation job = %+v, want recovered T1 job %+v", job, expected[0])
+	}
+	if job.Attempts != 1 || job.BudgetTokens != 50 || extractor.calls != 1 {
+		t.Fatalf("consolidation job = %+v, extraction calls = %d; want attempt 1, budget 50, no re-extraction", job, extractor.calls)
+	}
+}
+
+func TestSchedulerRetainsBatchAfterConsolidationAttemptsExhaust(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir()+"/memory.sqlite", "owner-scheduler-test")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	reader := &fakeEvidenceReader{snapshots: []Snapshot{{
+		SessionID: "session-replan", Incarnation: "incarnation-replan", Generation: 1,
+		Refs: []EvidenceRef{{MessageID: "message-replan", HeadOffset: 12}},
+	}}}
+	extractor := &fakeExtractor{result: Result{Candidates: []Candidate{{ID: "candidate-replan"}}}}
+	consolidator := &fakeConsolidator{err: errors.New("provider failed")}
+	worker := New(store, reader, extractor, Config{MaxAttempts: 1, MaxJobsPerRun: 1, DailyTokenQuota: 300, MaxTokensPerJob: 100}, consolidator)
+
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("create T1 candidate: %v", err)
+	}
+	if err := worker.RunOnce(context.Background()); err == nil {
+		t.Fatalf("consolidation failure was not returned; calls = %+v, extraction calls = %d", consolidator.jobs, extractor.calls)
+	}
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("run with terminal T2 failure: %v", err)
+	}
+	if extractor.calls != 1 || len(consolidator.jobs) != 1 {
+		t.Fatalf("extraction/consolidation calls = %d/%d; want no automatic re-extraction", extractor.calls, len(consolidator.jobs))
+	}
+	progress, err := store.ExtractionProgress(context.Background(), "session-replan", "incarnation-replan")
+	if err != nil {
+		t.Fatalf("read pinned progress: %v", err)
+	}
+	if progress.ReservedBatchID != extractionJobID("session-replan", "incarnation-replan", 1)+"-batch" {
+		t.Fatalf("reservation after terminal T2 failure = %q; want original batch pinned", progress.ReservedBatchID)
+	}
+}
+
 func TestSchedulerDoesNotRepeatProviderCallAfterCandidateCommit(t *testing.T) {
 	reader := &fakeEvidenceReader{snapshots: []Snapshot{{
 		SessionID: "session-a", Incarnation: "incarnation-a", Generation: 1,
@@ -400,4 +521,14 @@ func (p *fakeExtractor) Extract(ctx context.Context, batch Batch) (Result, error
 		return Result{}, ctx.Err()
 	}
 	return p.result, p.err
+}
+
+type fakeConsolidator struct {
+	jobs []sqlite.ConsolidationJob
+	err  error
+}
+
+func (p *fakeConsolidator) RunConsolidation(_ context.Context, job sqlite.ConsolidationJob) error {
+	p.jobs = append(p.jobs, job)
+	return p.err
 }

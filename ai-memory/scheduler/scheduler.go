@@ -48,6 +48,10 @@ type Extractor interface {
 	Extract(context.Context, Batch) (Result, error)
 }
 
+type ConsolidationRunner interface {
+	RunConsolidation(context.Context, sqlite.ConsolidationJob) error
+}
+
 type Config struct {
 	IdleAfter         time.Duration
 	MinEvidence       int
@@ -66,20 +70,26 @@ type extractionStore interface {
 	ReserveExtraction(context.Context, sqlite.ExtractionReservation, time.Time) error
 	CompleteExtraction(context.Context, sqlite.ExtractionCompletion) error
 	ExtractionProgress(context.Context, string, string) (sqlite.ExtractionProgress, error)
+	FilterRevokedEvidence(context.Context, string, string, []sqlite.EvidenceRef) ([]sqlite.EvidenceRef, error)
 	FailExtraction(context.Context, string, string, int, time.Time, time.Time) error
 	RecoverableExtractions(context.Context, time.Time) ([]sqlite.ExtractionJob, error)
+	RecoverableConsolidations(context.Context, time.Time) ([]sqlite.ConsolidationJob, error)
+	StartConsolidation(context.Context, string, int, int, int, time.Time) (int, error)
+	PrepareConsolidation(context.Context, string, int, time.Time) (bool, error)
+	FailConsolidation(context.Context, string, string, int, time.Time, time.Time) error
 }
 
 type Scheduler struct {
-	store     extractionStore
-	reader    EvidenceReader
-	extractor Extractor
-	config    Config
-	runMu     chan struct{}
-	hints     chan struct{}
+	store        extractionStore
+	reader       EvidenceReader
+	extractor    Extractor
+	consolidator ConsolidationRunner
+	config       Config
+	runMu        chan struct{}
+	hints        chan struct{}
 }
 
-func New(store *sqlite.Store, reader EvidenceReader, extractor Extractor, config Config) *Scheduler {
+func New(store *sqlite.Store, reader EvidenceReader, extractor Extractor, config Config, consolidators ...ConsolidationRunner) *Scheduler {
 	if config.MinEvidence < 1 {
 		config.MinEvidence = 1
 	}
@@ -109,8 +119,16 @@ func New(store *sqlite.Store, reader EvidenceReader, extractor Extractor, config
 	}
 	return &Scheduler{
 		store: store, reader: reader, extractor: extractor, config: config,
-		runMu: make(chan struct{}, 1), hints: make(chan struct{}, 1),
+		consolidator: firstConsolidator(consolidators),
+		runMu:        make(chan struct{}, 1), hints: make(chan struct{}, 1),
 	}
+}
+
+func firstConsolidator(consolidators []ConsolidationRunner) ConsolidationRunner {
+	if len(consolidators) == 0 {
+		return nil
+	}
+	return consolidators[0]
 }
 
 func (s *Scheduler) Notify() {
@@ -150,6 +168,52 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 		return err
 	}
 	now := s.config.Now().UTC()
+	consolidationJobs, err := s.store.RecoverableConsolidations(ctx, now)
+	if err != nil {
+		return fmt.Errorf("scheduler: recover consolidation jobs: %w", err)
+	}
+	admitted := 0
+	if s.consolidator != nil && s.config.DailyTokenQuota > 0 && s.config.MaxTokensPerJob >= s.config.MaxAttempts {
+		attemptBudget := s.config.MaxTokensPerJob / s.config.MaxAttempts
+		quotaBudget := s.config.DailyTokenQuota / s.config.MaxAttempts
+		if attemptBudget > quotaBudget {
+			attemptBudget = quotaBudget
+		}
+		if attemptBudget < 1 {
+			attemptBudget = 1
+		}
+		for _, job := range consolidationJobs {
+			if admitted >= s.config.MaxJobsPerRun {
+				break
+			}
+			attempt, err := s.store.StartConsolidation(ctx, job.JobID, s.config.MaxAttempts, s.config.DailyTokenQuota, attemptBudget, now)
+			if errors.Is(err, sqlite.ErrDailyQuotaExceeded) || errors.Is(err, sqlite.ErrRetryNotDue) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("scheduler: start consolidation: %w", err)
+			}
+			job.Attempts = attempt
+			job.BudgetTokens = attemptBudget
+			ready, err := s.store.PrepareConsolidation(ctx, job.JobID, attempt, now)
+			if err != nil {
+				return fmt.Errorf("scheduler: prepare consolidation: %w", err)
+			}
+			if !ready {
+				admitted++
+				continue
+			}
+			if err := s.consolidator.RunConsolidation(ctx, job); err != nil {
+				persistCtx := context.WithoutCancel(ctx)
+				failErr := s.store.FailConsolidation(persistCtx, job.JobID, "provider_error", s.config.MaxAttempts, now, now.Add(s.retryDelay(attempt)))
+				if failErr != nil {
+					return errors.Join(fmt.Errorf("scheduler: consolidate candidates: %w", err), fmt.Errorf("scheduler: record consolidation failure: %w", failErr))
+				}
+				return fmt.Errorf("scheduler: consolidate candidates: %w", err)
+			}
+			admitted++
+		}
+	}
 	snapshots, err := s.reader.ListEligible(ctx)
 	if err != nil {
 		return fmt.Errorf("scheduler: list eligible evidence: %w", err)
@@ -163,7 +227,6 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 		recoverable[job.JobID] = job
 	}
 
-	admitted := 0
 	for _, snapshot := range snapshots {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -179,7 +242,14 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("scheduler: read extraction progress: %w", err)
 		}
+		if progress.ReservedBatchID != "" {
+			continue
+		}
 		remaining := unacknowledged(snapshot.Refs, progress.Acknowledged)
+		remaining, err = s.store.FilterRevokedEvidence(ctx, snapshot.SessionID, snapshot.Incarnation, remaining)
+		if err != nil {
+			return fmt.Errorf("scheduler: filter revoked evidence: %w", err)
+		}
 		if len(remaining) == 0 {
 			continue
 		}
@@ -216,7 +286,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 			DailyQuota: s.config.DailyTokenQuota, BudgetTokens: budgetTokens,
 		}
 		if err := s.store.ReserveExtraction(ctx, reservation, now); err != nil {
-			if errors.Is(err, sqlite.ErrDailyQuotaExceeded) || errors.Is(err, sqlite.ErrRetryNotDue) {
+			if errors.Is(err, sqlite.ErrDailyQuotaExceeded) || errors.Is(err, sqlite.ErrRetryNotDue) || errors.Is(err, sqlite.ErrEvidenceRevoked) {
 				continue
 			}
 			return fmt.Errorf("scheduler: reserve extraction: %w", err)

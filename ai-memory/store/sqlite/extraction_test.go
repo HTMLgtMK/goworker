@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
+
+	memory "github.com/tinguo/goworker/ai-memory"
 )
 
 func TestCompleteExtractionRejectsInvalidRequest(t *testing.T) {
@@ -56,6 +60,125 @@ func TestCompleteExtractionAcknowledgesSuccessfulEmptyResult(t *testing.T) {
 		t.Fatalf("acknowledged refs = %+v, want successful empty result's evidence", progress.Acknowledged)
 	}
 	assertJobStatus(t, store.db, "job-empty", "succeeded")
+}
+
+func TestCompleteExtractionHandsReservationToRecoverableConsolidation(t *testing.T) {
+	store := newTransactionTestStore(t)
+	ctx := context.Background()
+	generation, err := store.MarkDirty(ctx, "session-handoff", "incarnation-handoff", "branch-a", 12, "committed")
+	if err != nil {
+		t.Fatalf("mark dirty: %v", err)
+	}
+	reservation := ExtractionReservation{
+		JobID: "extract-handoff", SessionID: "session-handoff", Incarnation: "incarnation-handoff",
+		Generation: generation, Evidence: []EvidenceRef{{MessageID: "original-1", HeadOffset: 12}},
+		MaxAttempts: 2, DailyQuota: 100, BudgetTokens: 10,
+	}
+	if err := store.ReserveExtraction(ctx, reservation, time.Now()); err != nil {
+		t.Fatalf("reserve extraction: %v", err)
+	}
+	if err := store.CompleteExtraction(ctx, ExtractionCompletion{
+		JobID: reservation.JobID, BatchID: "candidate-handoff", ResultValid: true,
+		Candidates: []Candidate{{ID: "candidate-handoff-1", Payload: []byte(`{"field":"response_language"}`)}},
+	}); err != nil {
+		t.Fatalf("complete extraction: %v", err)
+	}
+
+	progress, err := store.ExtractionProgress(ctx, reservation.SessionID, reservation.Incarnation)
+	if err != nil {
+		t.Fatalf("read progress: %v", err)
+	}
+	if len(progress.Acknowledged) != 0 || progress.ReservedBatchID != "candidate-handoff" {
+		t.Fatalf("progress = %+v, want unacknowledged evidence reserved by candidate batch", progress)
+	}
+	assertJobStatus(t, store.db, reservation.JobID, "succeeded")
+	var jobID, kind, status, snapshot string
+	if err := store.db.QueryRow(`SELECT job_id, kind, status, evidence_snapshot_json FROM memory_jobs WHERE owner_id = ? AND kind = 'consolidate'`, string(store.ownerID)).Scan(&jobID, &kind, &status, &snapshot); err != nil {
+		t.Fatalf("read consolidation job: %v", err)
+	}
+	var jobCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_jobs WHERE owner_id = ? AND kind = 'consolidate' AND json_extract(evidence_snapshot_json, '$.batch_id') = ?`, string(store.ownerID), "candidate-handoff").Scan(&jobCount); err != nil {
+		t.Fatalf("count consolidation jobs for batch: %v", err)
+	}
+	if jobCount != 1 {
+		t.Fatalf("consolidation jobs for candidate batch = %d, want exactly 1", jobCount)
+	}
+	if jobID == reservation.JobID || jobID == "candidate-handoff" || kind != "consolidate" || status != "queued" || !bytes.Contains([]byte(snapshot), []byte("candidate-handoff")) {
+		t.Fatalf("consolidation job = (%q, %q, %q, %s), want distinct queued batch-bound job", jobID, kind, status, snapshot)
+	}
+	recoverable, err := store.RecoverableConsolidations(ctx, time.Now())
+	if err != nil {
+		t.Fatalf("recover consolidation jobs: %v", err)
+	}
+	if len(recoverable) != 1 || recoverable[0].JobID != jobID || recoverable[0].BatchID != "candidate-handoff" {
+		t.Fatalf("recoverable consolidation jobs = %+v, want the queued batch-bound job", recoverable)
+	}
+	attempt, err := store.StartConsolidation(ctx, jobID, 2, 100, 10, time.Now())
+	if err != nil {
+		t.Fatalf("start consolidation attempt: %v", err)
+	}
+	if attempt != 1 {
+		t.Fatalf("consolidation attempt = %d, want 1", attempt)
+	}
+	lineage := []ConsolidationSourceRef{{SessionID: reservation.SessionID, Incarnation: reservation.Incarnation, MessageID: "original-1", HeadOffset: 12}}
+	if err := store.RecordConsolidationInputLineage(ctx, jobID, lineage); err != nil {
+		t.Fatalf("record consolidation provider lineage: %v", err)
+	}
+	var stored []ConsolidationSourceRef
+	if err := store.db.QueryRow(`SELECT provider_input_lineage_json FROM memory_candidate_batches WHERE owner_id = ? AND batch_id = ?`, string(store.ownerID), "candidate-handoff").Scan(&snapshot); err != nil {
+		t.Fatalf("read persisted provider lineage: %v", err)
+	}
+	if err := json.Unmarshal([]byte(snapshot), &stored); err != nil || !reflect.DeepEqual(stored, lineage) {
+		t.Fatalf("persisted provider lineage = %+v, error %v; want %+v", stored, err, lineage)
+	}
+}
+
+func TestCompleteExtractionRejectsInvalidProviderInputLineage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input []EvidenceRef
+	}{
+		{name: "outside pinned originals", input: []EvidenceRef{{MessageID: "outside", HeadOffset: 36}}},
+		{name: "duplicate original", input: []EvidenceRef{{MessageID: "original-a", HeadOffset: 12}, {MessageID: "original-a", HeadOffset: 12}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTransactionTestStore(t)
+			ctx := context.Background()
+			generation, err := store.MarkDirty(ctx, "session-lineage", "incarnation-lineage", "branch-a", 24, "committed")
+			if err != nil {
+				t.Fatalf("MarkDirty(): %v", err)
+			}
+			reservation := ExtractionReservation{
+				JobID: "extract-lineage", SessionID: "session-lineage", Incarnation: "incarnation-lineage",
+				Generation: generation, MaxAttempts: 2, DailyQuota: 100, BudgetTokens: 10,
+				Evidence: []EvidenceRef{{MessageID: "original-a", HeadOffset: 12}, {MessageID: "original-b", HeadOffset: 24}},
+			}
+			if err := store.ReserveExtraction(ctx, reservation, time.Now()); err != nil {
+				t.Fatalf("ReserveExtraction(): %v", err)
+			}
+			err = store.CompleteExtraction(ctx, ExtractionCompletion{
+				JobID: reservation.JobID, BatchID: "batch-lineage", ResultValid: true,
+				Candidates: []Candidate{{ID: "candidate-lineage"}}, ProviderInput: tc.input,
+			})
+			if !errors.Is(err, memory.ErrInvalid) {
+				t.Fatalf("CompleteExtraction() error = %v; want memory.ErrInvalid", err)
+			}
+			progress, err := store.ExtractionProgress(ctx, reservation.SessionID, reservation.Incarnation)
+			if err != nil {
+				t.Fatalf("ExtractionProgress(): %v", err)
+			}
+			if progress.ReservedBatchID != reservation.JobID || len(progress.Acknowledged) != 0 {
+				t.Fatalf("progress after invalid lineage = %+v; want extraction reservation retained without acknowledgement", progress)
+			}
+			var batches int
+			if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_candidate_batches WHERE owner_id = ? AND batch_id = ?`, string(store.ownerID), "batch-lineage").Scan(&batches); err != nil {
+				t.Fatalf("count candidate batches: %v", err)
+			}
+			if batches != 0 {
+				t.Fatalf("candidate batches = %d; want no persisted batch", batches)
+			}
+		})
+	}
 }
 
 func TestCompleteExtractionRollsBackAfterPartialDatabaseCompletion(t *testing.T) {
@@ -417,6 +540,45 @@ func TestRecoveryChargesInterruptedAttemptOnItsUTCDate(t *testing.T) {
 	}
 	if priorDayCharge != 6 || currentDayCharge != 6 {
 		t.Fatalf("prior/current day charges = %d/%d, want 6/6", priorDayCharge, currentDayCharge)
+	}
+}
+
+func TestExtractionOperationsRejectConsolidationJobIDCollision(t *testing.T) {
+	store := newTransactionTestStore(t)
+	batch := seedT1CandidateBatch(t, store, 1)
+	ctx := context.Background()
+	if _, err := store.StartConsolidation(ctx, newConsolidationJobID(batch.batchID), 2, 100, 10, time.Now()); err != nil {
+		t.Fatalf("start T2 job: %v", err)
+	}
+	jobID := newConsolidationJobID(batch.batchID)
+
+	generation, err := store.MarkDirty(ctx, "other-session", "other-incarnation", "branch", 12, "committed")
+	if err != nil {
+		t.Fatalf("mark extraction session dirty: %v", err)
+	}
+	if err := store.ReserveExtraction(ctx, ExtractionReservation{
+		JobID: jobID, SessionID: "other-session", Incarnation: "other-incarnation", Generation: generation,
+		Evidence:    []EvidenceRef{{MessageID: "other-message", HeadOffset: 12}},
+		MaxAttempts: 2, DailyQuota: 100, BudgetTokens: 10,
+	}, time.Now()); err == nil {
+		t.Fatal("ReserveExtraction() accepted a consolidation job ID")
+	}
+	if err := store.CompleteExtraction(ctx, ExtractionCompletion{
+		JobID: jobID, BatchID: "other-batch", ResultValid: true, Candidates: []Candidate{{ID: "other-candidate"}},
+	}); err == nil {
+		t.Fatal("CompleteExtraction() accepted a consolidation job ID")
+	}
+	if err := store.FailExtraction(ctx, jobID, "provider_error", 2, time.Now(), time.Now()); err == nil {
+		t.Fatal("FailExtraction() accepted a consolidation job ID")
+	}
+	assertJobStatus(t, store.db, jobID, "running")
+	assertConsolidationBatchStatus(t, store.db, batch.batchID, "pending")
+	progress, err := store.ExtractionProgress(ctx, "other-session", "other-incarnation")
+	if err != nil {
+		t.Fatalf("read collision session progress: %v", err)
+	}
+	if progress.ReservedBatchID != "" {
+		t.Fatalf("collision session reservation = %q; want empty", progress.ReservedBatchID)
 	}
 }
 
