@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-const schemaVersion = 4
+const schemaVersion = 5
 
 var schemaStatements = []string{
 	`CREATE TABLE memory_items (
@@ -222,6 +222,19 @@ var schemaV4MigrationStatements = []string{
 	`CREATE INDEX memory_job_attempts_owner_day ON memory_job_attempts (owner_id, budget_day)`,
 }
 
+var schemaV5MigrationStatements = []string{
+	`CREATE TABLE IF NOT EXISTS memory_consolidation_receipts (
+		owner_id TEXT NOT NULL,
+		job_id TEXT NOT NULL,
+		attempt_no INTEGER NOT NULL CHECK (attempt_no > 0),
+		request_hash TEXT NOT NULL,
+		result_json BLOB NOT NULL,
+		created_at INTEGER NOT NULL,
+		PRIMARY KEY (owner_id, job_id, attempt_no),
+		FOREIGN KEY (owner_id, job_id) REFERENCES memory_jobs (owner_id, job_id) ON DELETE CASCADE
+	)`,
+}
+
 func initializeSchema(db *sql.DB) error {
 	tx, err := db.BeginTx(context.Background(), nil)
 	if err != nil {
@@ -239,7 +252,7 @@ func initializeSchema(db *sql.DB) error {
 			return fmt.Errorf("sqlite: finish schema verification: %w", err)
 		}
 		return nil
-	case 1, 2, 3:
+	case 1, 2, 3, 4:
 		if currentVersion == 1 {
 			for i, statement := range schemaV2MigrationStatements {
 				if _, err := tx.Exec(statement); err != nil {
@@ -260,12 +273,19 @@ func initializeSchema(db *sql.DB) error {
 				return fmt.Errorf("sqlite: set schema version: %w", err)
 			}
 		}
-		for i, statement := range schemaV4MigrationStatements {
+		if currentVersion <= 3 {
+			for i, statement := range schemaV4MigrationStatements {
+				if _, err := tx.Exec(statement); err != nil {
+					return fmt.Errorf("sqlite: migrate schema object %d: %w", i+1, err)
+				}
+			}
+		}
+		for i, statement := range schemaV5MigrationStatements {
 			if _, err := tx.Exec(statement); err != nil {
 				return fmt.Errorf("sqlite: migrate schema object %d: %w", i+1, err)
 			}
 		}
-		if _, err := tx.Exec(`PRAGMA user_version = 4`); err != nil {
+		if _, err := tx.Exec(`PRAGMA user_version = 5`); err != nil {
 			return fmt.Errorf("sqlite: set schema version: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -294,7 +314,12 @@ func initializeSchema(db *sql.DB) error {
 			return fmt.Errorf("sqlite: create schema object %d: %w", len(schemaStatements)+i+1, err)
 		}
 	}
-	if _, err := tx.Exec(`PRAGMA user_version = 4`); err != nil {
+	for i, statement := range schemaV5MigrationStatements {
+		if _, err := tx.Exec(statement); err != nil {
+			return fmt.Errorf("sqlite: create schema object %d: %w", len(schemaStatements)+len(schemaV4MigrationStatements)+i+1, err)
+		}
+	}
+	if _, err := tx.Exec(`PRAGMA user_version = 5`); err != nil {
 		return fmt.Errorf("sqlite: set schema version: %w", err)
 	}
 	if err := tx.Commit(); err != nil {

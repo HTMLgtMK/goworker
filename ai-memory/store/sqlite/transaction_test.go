@@ -209,8 +209,8 @@ func TestOpenSetsSchemaVersion(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("schema version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("schema version = %d, want 5", version)
 	}
 }
 
@@ -244,8 +244,8 @@ func TestInitializeSchemaMigratesVersionOneImportColumns(t *testing.T) {
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 4 {
-		t.Fatalf("migrated schema version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("migrated schema version = %d, want 5", version)
 	}
 	assertIndexWithLeadingColumns(t, db, "memory_candidates", []string{"owner_id", "batch_id"})
 	assertIndexWithLeadingColumns(t, db, "memory_conflicts", []string{"owner_id", "candidate_id"})
@@ -280,8 +280,8 @@ func TestInitializeSchemaMigratesVersionTwoIndexes(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 4 {
-		t.Fatalf("migrated schema version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("migrated schema version = %d, want 5", version)
 	}
 	assertIndexWithLeadingColumns(t, store.db, "memory_candidates", []string{"owner_id", "batch_id"})
 	assertIndexWithLeadingColumns(t, store.db, "memory_conflicts", []string{"owner_id", "candidate_id"})
@@ -302,8 +302,8 @@ func TestInitializeSchemaMigratesVersionThreeAttemptLedger(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 4 {
-		t.Fatalf("migrated schema version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("migrated schema version = %d, want 5", version)
 	}
 	assertIndexWithLeadingColumns(t, store.db, "memory_job_attempts", []string{"owner_id", "budget_day"})
 }
@@ -332,7 +332,7 @@ func TestOpenRejectsUnsupportedSchemaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	if _, err := store.db.Exec(`PRAGMA user_version = 5`); err != nil {
+	if _, err := store.db.Exec(`PRAGMA user_version = 6`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {

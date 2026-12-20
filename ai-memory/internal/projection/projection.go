@@ -51,6 +51,17 @@ func ProjectTask(alias, kind, state string, trusted, sensitive, hasPrivateFields
 	}
 }
 
+func ValidTypedValue(kind, field, value string) bool {
+	switch {
+	case kind == KindPreference && field == FieldResponseLanguage:
+		return value == "en" || value == "zh"
+	case kind == KindTask && field == FieldTaskState:
+		return value == "open" || value == "closed"
+	default:
+		return false
+	}
+}
+
 func ValidAssertion(kind, field, assertionType string, value json.RawMessage) (string, bool) {
 	if assertionType != AssertionStatement {
 		return "", false
@@ -59,24 +70,10 @@ func ValidAssertion(kind, field, assertionType string, value json.RawMessage) (s
 	if err := json.Unmarshal(value, &decoded); err != nil {
 		return "", false
 	}
-	switch {
-	case kind == KindPreference && field == FieldResponseLanguage:
-		switch decoded {
-		case "en", "zh":
-			return decoded, true
-		default:
-			return "", false
-		}
-	case kind == KindTask && field == FieldTaskState:
-		switch decoded {
-		case "open", "closed":
-			return decoded, true
-		default:
-			return "", false
-		}
-	default:
+	if !ValidTypedValue(kind, field, decoded) {
 		return "", false
 	}
+	return decoded, true
 }
 
 func exactResponseLanguage(text string) (string, bool) {

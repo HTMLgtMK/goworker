@@ -173,3 +173,61 @@ type UpdateInput struct {
 type EvidenceSignal struct {
 	SessionID string `json:"session_id"`
 }
+
+type ConsolidationAuthority string
+
+const (
+	ConsolidationStatement  ConsolidationAuthority = "statement"
+	ConsolidationCorrection ConsolidationAuthority = "correction"
+	ConsolidationTaskEvent  ConsolidationAuthority = "task_event"
+	ConsolidationUnverified ConsolidationAuthority = "unverified"
+)
+
+type ConsolidationCandidate struct {
+	ID        string                 `json:"id"`
+	Kind      string                 `json:"kind"`
+	Field     string                 `json:"field"`
+	Value     string                 `json:"value"`
+	Authority ConsolidationAuthority `json:"authority"`
+	TaskID    ItemID                 `json:"task_id,omitempty"`
+}
+
+type ConsolidationBatch struct {
+	Scope           Scope                    `json:"scope"`
+	MaxOutputTokens int                      `json:"max_output_tokens"`
+	Candidates      []ConsolidationCandidate `json:"candidates"`
+}
+
+type ConsolidationOperation string
+
+const (
+	ConsolidationCreate        ConsolidationOperation = "CREATE"
+	ConsolidationNoop          ConsolidationOperation = "NOOP"
+	ConsolidationMerge         ConsolidationOperation = "MERGE"
+	ConsolidationUpdate        ConsolidationOperation = "UPDATE"
+	ConsolidationSupersede     ConsolidationOperation = "SUPERSEDE"
+	ConsolidationDeferConflict ConsolidationOperation = "DEFER_CONFLICT"
+	ConsolidationInvalid       ConsolidationOperation = "INVALID"
+)
+
+type ConsolidationProposal struct {
+	CandidateID      ItemID
+	Kind             ConsolidationOperation
+	TargetID         ItemID
+	ExpectedRevision Revision
+	Category         Category
+	Key              string
+	Scope            Scope
+	Value            json.RawMessage
+	ReasonCode       string
+}
+
+type ConsolidationTarget struct {
+	ItemID   ItemID
+	Revision Revision
+}
+
+type ConsolidationResult struct {
+	Operations []ConsolidationProposal
+	Context    []ConsolidationTarget
+}

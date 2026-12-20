@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	memory "github.com/tinguo/goworker/ai-memory"
 )
 
 var (
 	ErrDailyQuotaExceeded = errors.New("sqlite: daily extraction quota exceeded")
 	ErrRetryNotDue        = errors.New("sqlite: extraction retry is not due")
+	ErrEvidenceRevoked    = errors.New("sqlite: extraction evidence was revoked")
 )
 
 type EvidenceRef struct {
@@ -36,10 +39,11 @@ type ExtractionReservation struct {
 }
 
 type ExtractionCompletion struct {
-	JobID       string
-	BatchID     string
-	ResultValid bool
-	Candidates  []Candidate
+	JobID         string
+	BatchID       string
+	ResultValid   bool
+	Candidates    []Candidate
+	ProviderInput []EvidenceRef
 }
 
 type ExtractionProgress struct {
@@ -95,6 +99,21 @@ func (s *Store) MarkDirty(ctx context.Context, sessionID, incarnation, branchID 
 	return generation, nil
 }
 
+func (s *Store) FilterRevokedEvidence(ctx context.Context, sessionID, incarnation string, refs []EvidenceRef) ([]EvidenceRef, error) {
+	remaining := make([]EvidenceRef, 0, len(refs))
+	for _, ref := range refs {
+		var revoked int
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_revoked_evidence WHERE owner_id = ? AND session_id = ? AND incarnation = ? AND message_id = ? AND head_offset = ?)`,
+			string(s.ownerID), sessionID, incarnation, ref.MessageID, ref.HeadOffset).Scan(&revoked); err != nil {
+			return nil, fmt.Errorf("sqlite: filter revoked evidence: %w", err)
+		}
+		if revoked == 0 {
+			remaining = append(remaining, ref)
+		}
+	}
+	return remaining, nil
+}
+
 func (s *Store) ReserveExtraction(ctx context.Context, reservation ExtractionReservation, now time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -124,6 +143,16 @@ func (s *Store) ReserveExtraction(ctx context.Context, reservation ExtractionRes
 		if generation != reservation.Generation {
 			return fmt.Errorf("sqlite: extraction generation changed")
 		}
+		for _, ref := range reservation.Evidence {
+			var revoked int
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_revoked_evidence WHERE owner_id = ? AND session_id = ? AND incarnation = ? AND message_id = ? AND head_offset = ?)`,
+				string(s.ownerID), reservation.SessionID, reservation.Incarnation, ref.MessageID, ref.HeadOffset).Scan(&revoked); err != nil {
+				return err
+			}
+			if revoked != 0 {
+				return ErrEvidenceRevoked
+			}
+		}
 		var reserved string
 		err := tx.QueryRow(`SELECT reserved_batch_id FROM memory_extraction_progress WHERE owner_id = ? AND session_id = ? AND incarnation = ?`,
 			string(s.ownerID), reservation.SessionID, reservation.Incarnation).Scan(&reserved)
@@ -140,15 +169,18 @@ func (s *Store) ReserveExtraction(ctx context.Context, reservation ExtractionRes
 		}
 
 		var attempts int
-		var status string
+		var kind, status string
 		var retryAt int64
 		var priorSnapshotJSON []byte
-		err = tx.QueryRow(`SELECT status, attempts, retry_at, evidence_snapshot_json FROM memory_jobs WHERE owner_id = ? AND job_id = ?`,
-			string(s.ownerID), reservation.JobID).Scan(&status, &attempts, &retryAt, &priorSnapshotJSON)
+		err = tx.QueryRow(`SELECT kind, status, attempts, retry_at, evidence_snapshot_json FROM memory_jobs WHERE owner_id = ? AND job_id = ?`,
+			string(s.ownerID), reservation.JobID).Scan(&kind, &status, &attempts, &retryAt, &priorSnapshotJSON)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("sqlite: inspect extraction job: %w", err)
 		}
 		if err == nil {
+			if kind != "extract" {
+				return fmt.Errorf("sqlite: job ID belongs to %q job, not extraction", kind)
+			}
 			if status != "retry_wait" {
 				return fmt.Errorf("sqlite: extraction job is not retryable")
 			}
@@ -183,15 +215,21 @@ func (s *Store) ReserveExtraction(ctx context.Context, reservation ExtractionRes
 		}
 		attemptNo := attempts + 1
 		// No authoritative usage is returned, so each attempt is charged its full allowance.
-		if _, err := tx.Exec(`INSERT INTO memory_jobs
+		result, err := tx.Exec(`INSERT INTO memory_jobs
 			(owner_id, job_id, kind, status, attempts, evidence_snapshot_json, budget_reserved, retry_at, created_at, updated_at)
 			VALUES (?, ?, 'extract', 'running', 1, ?, ?, 0, ?, ?)
 			ON CONFLICT(owner_id, job_id) DO UPDATE SET status = 'running', attempts = memory_jobs.attempts + 1,
 			evidence_snapshot_json = excluded.evidence_snapshot_json, budget_reserved = excluded.budget_reserved,
 			retry_at = 0, updated_at = excluded.updated_at
-			WHERE memory_jobs.status = 'retry_wait' AND memory_jobs.attempts < ?`,
-			string(s.ownerID), reservation.JobID, snapshotJSON, reservation.BudgetTokens, attemptTime.Unix(), attemptTime.Unix(), reservation.MaxAttempts); err != nil {
+			WHERE memory_jobs.kind = 'extract' AND memory_jobs.status = 'retry_wait' AND memory_jobs.attempts < ?`,
+			string(s.ownerID), reservation.JobID, snapshotJSON, reservation.BudgetTokens, attemptTime.Unix(), attemptTime.Unix(), reservation.MaxAttempts)
+		if err != nil {
 			return fmt.Errorf("sqlite: reserve extraction job: %w", err)
+		}
+		if rows, err := result.RowsAffected(); err != nil {
+			return err
+		} else if rows != 1 {
+			return fmt.Errorf("sqlite: extraction job identity changed")
 		}
 		if _, err := tx.Exec(`INSERT INTO memory_job_attempts
 			(owner_id, job_id, attempt_no, budget_day, reserved_tokens, status, created_at, updated_at)
@@ -219,7 +257,7 @@ func (s *Store) CompleteExtraction(ctx context.Context, completion ExtractionCom
 		var snapshot extractionSnapshot
 		var snapshotJSON []byte
 		var attempts int
-		if err := tx.QueryRow(`SELECT evidence_snapshot_json, attempts FROM memory_jobs WHERE owner_id = ? AND job_id = ? AND status = 'running'`,
+		if err := tx.QueryRow(`SELECT evidence_snapshot_json, attempts FROM memory_jobs WHERE owner_id = ? AND job_id = ? AND kind = 'extract' AND status = 'running'`,
 			string(s.ownerID), completion.JobID).Scan(&snapshotJSON, &attempts); err != nil {
 			return fmt.Errorf("sqlite: load running extraction: %w", err)
 		}
@@ -242,49 +280,154 @@ func (s *Store) CompleteExtraction(ctx context.Context, completion ExtractionCom
 		if dirtyGeneration != progressGeneration || reserved != completion.JobID {
 			return fmt.Errorf("sqlite: extraction generation or reservation changed")
 		}
-		refsJSON, err := json.Marshal(evidence)
+		originalLineage := make([]ConsolidationSourceRef, 0, len(evidence))
+		for _, ref := range evidence {
+			originalLineage = append(originalLineage, ConsolidationSourceRef{SessionID: sessionID, Incarnation: incarnation, MessageID: ref.MessageID, HeadOffset: ref.HeadOffset})
+		}
+		refsJSON, err := json.Marshal(originalLineage)
 		if err != nil {
 			return fmt.Errorf("sqlite: encode candidate evidence: %w", err)
 		}
-		now := time.Now().Unix()
-		if _, err := tx.Exec(`INSERT INTO memory_candidate_batches
-			(owner_id, batch_id, session_id, incarnation, generation, original_refs_json, status, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`, string(s.ownerID), completion.BatchID, sessionID, incarnation,
-			progressGeneration, refsJSON, now, now); err != nil {
-			return fmt.Errorf("sqlite: insert candidate batch: %w", err)
+		providerRefs := completion.ProviderInput
+		if providerRefs == nil {
+			providerRefs = evidence
 		}
-		for _, candidate := range completion.Candidates {
-			payload, err := json.Marshal(candidate)
-			if err != nil {
-				return fmt.Errorf("sqlite: encode candidate: %w", err)
-			}
-			if _, err := tx.Exec(`INSERT INTO memory_candidates (owner_id, candidate_id, batch_id, payload_json, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?)`, string(s.ownerID), candidate.ID, completion.BatchID, payload, now, now); err != nil {
-				return fmt.Errorf("sqlite: insert candidate: %w", err)
-			}
+		if err := validateProviderInputLineage(providerRefs, evidence); err != nil {
+			return err
 		}
-		acknowledged, err := appendEvidenceRefs(tx, string(s.ownerID), sessionID, incarnation, evidence)
+		revoked, err := hasRevokedEvidence(ctx, tx, s.ownerID, sessionID, incarnation, evidence)
 		if err != nil {
 			return err
 		}
-		acknowledgedJSON, err := json.Marshal(acknowledged)
-		if err != nil {
-			return fmt.Errorf("sqlite: encode acknowledged evidence: %w", err)
+		if revoked {
+			return cancelExtractionForRevokedEvidence(ctx, tx, s.ownerID, completion.JobID, snapshot, attempts, dirtyGeneration, progressGeneration, time.Now().UTC().Unix())
 		}
-		if _, err := tx.Exec(`UPDATE memory_extraction_progress SET acknowledged_refs_json = ?, reserved_batch_id = '', updated_at = ?
-			WHERE owner_id = ? AND session_id = ? AND incarnation = ? AND generation = ? AND reserved_batch_id = ?`,
-			acknowledgedJSON, now, string(s.ownerID), sessionID, incarnation, progressGeneration, completion.JobID); err != nil {
-			return fmt.Errorf("sqlite: acknowledge extraction evidence: %w", err)
+		now := time.Now().UTC().Unix()
+		if len(completion.Candidates) > 0 {
+			if completion.JobID == completion.BatchID {
+				return fmt.Errorf("sqlite: extraction job and candidate batch IDs must differ")
+			}
+			lineage := make([]ConsolidationSourceRef, 0, len(providerRefs))
+			for _, ref := range providerRefs {
+				lineage = append(lineage, ConsolidationSourceRef{SessionID: sessionID, Incarnation: incarnation, MessageID: ref.MessageID, HeadOffset: ref.HeadOffset})
+			}
+			providerJSON, err := json.Marshal(lineage)
+			if err != nil {
+				return fmt.Errorf("sqlite: encode provider input lineage: %w", err)
+			}
+			if _, err := tx.Exec(`INSERT INTO memory_candidate_batches
+				(owner_id, batch_id, session_id, incarnation, generation, original_refs_json, provider_input_lineage_json, status, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`, string(s.ownerID), completion.BatchID, sessionID, incarnation, progressGeneration, refsJSON, providerJSON, now, now); err != nil {
+				return fmt.Errorf("sqlite: insert candidate batch: %w", err)
+			}
+			for _, candidate := range completion.Candidates {
+				if candidate.ID == "" {
+					return fmt.Errorf("sqlite: candidate ID is required")
+				}
+				payload, err := json.Marshal(candidate)
+				if err != nil {
+					return fmt.Errorf("sqlite: encode candidate: %w", err)
+				}
+				if _, err := tx.Exec(`INSERT INTO memory_candidates (owner_id, candidate_id, batch_id, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, string(s.ownerID), candidate.ID, completion.BatchID, payload, now, now); err != nil {
+					return fmt.Errorf("sqlite: insert candidate: %w", err)
+				}
+			}
+			var forgetGeneration int64
+			if err := tx.QueryRow(`SELECT COALESCE(MAX(generation), 0) FROM memory_forget_fences WHERE owner_id = ?`, string(s.ownerID)).Scan(&forgetGeneration); err != nil {
+				return fmt.Errorf("sqlite: read consolidation forget generation: %w", err)
+			}
+			jobID := newConsolidationJobID(completion.BatchID)
+			snapshot, err := json.Marshal(consolidationJobSnapshot{BatchID: completion.BatchID, ForgetGeneration: forgetGeneration, MaxAttempts: snapshot.MaxAttempts})
+			if err != nil {
+				return fmt.Errorf("sqlite: encode consolidation job: %w", err)
+			}
+			if _, err := tx.Exec(`INSERT INTO memory_jobs (owner_id, job_id, kind, status, evidence_snapshot_json, created_at, updated_at) VALUES (?, ?, 'consolidate', 'queued', ?, ?, ?)`, string(s.ownerID), jobID, snapshot, now, now); err != nil {
+				return fmt.Errorf("sqlite: create consolidation job: %w", err)
+			}
+			if _, err := tx.Exec(`UPDATE memory_extraction_progress SET reserved_batch_id = ?, updated_at = ? WHERE owner_id = ? AND session_id = ? AND incarnation = ? AND generation = ? AND reserved_batch_id = ?`, completion.BatchID, now, string(s.ownerID), sessionID, incarnation, progressGeneration, completion.JobID); err != nil {
+				return fmt.Errorf("sqlite: hand off candidate reservation: %w", err)
+			}
+		} else {
+			acknowledged, err := appendEvidenceRefs(tx, string(s.ownerID), sessionID, incarnation, evidence)
+			if err != nil {
+				return err
+			}
+			acknowledgedJSON, err := json.Marshal(acknowledged)
+			if err != nil {
+				return fmt.Errorf("sqlite: encode acknowledged evidence: %w", err)
+			}
+			if _, err := tx.Exec(`UPDATE memory_extraction_progress SET acknowledged_refs_json = ?, reserved_batch_id = '', updated_at = ? WHERE owner_id = ? AND session_id = ? AND incarnation = ? AND generation = ? AND reserved_batch_id = ?`, acknowledgedJSON, now, string(s.ownerID), sessionID, incarnation, progressGeneration, completion.JobID); err != nil {
+				return fmt.Errorf("sqlite: acknowledge extraction evidence: %w", err)
+			}
 		}
 		if err := chargeAttempt(ctx, tx, string(s.ownerID), completion.JobID, attempts, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE memory_jobs SET status = 'succeeded', updated_at = ? WHERE owner_id = ? AND job_id = ? AND status = 'running'`,
+		if _, err := tx.Exec(`UPDATE memory_jobs SET status = 'succeeded', updated_at = ? WHERE owner_id = ? AND job_id = ? AND kind = 'extract' AND status = 'running'`,
 			now, string(s.ownerID), completion.JobID); err != nil {
 			return fmt.Errorf("sqlite: complete extraction job: %w", err)
 		}
 		return nil
 	})
+}
+
+func validateProviderInputLineage(providerInput, originals []EvidenceRef) error {
+	allowed := make(map[EvidenceRef]struct{}, len(originals))
+	for _, ref := range originals {
+		allowed[ref] = struct{}{}
+	}
+	seen := make(map[EvidenceRef]struct{}, len(providerInput))
+	for _, ref := range providerInput {
+		if _, ok := allowed[ref]; !ok {
+			return fmt.Errorf("sqlite: provider input is outside pinned originals: %w", memory.ErrInvalid)
+		}
+		if _, ok := seen[ref]; ok {
+			return fmt.Errorf("sqlite: provider input contains duplicate evidence: %w", memory.ErrInvalid)
+		}
+		seen[ref] = struct{}{}
+	}
+	return nil
+}
+
+func hasRevokedEvidence(ctx context.Context, queryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, owner memory.OwnerID, sessionID, incarnation string, refs []EvidenceRef) (bool, error) {
+	for _, ref := range refs {
+		var revoked int
+		if err := queryer.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_revoked_evidence WHERE owner_id = ? AND session_id = ? AND incarnation = ? AND message_id = ? AND head_offset = ?)`,
+			string(owner), sessionID, incarnation, ref.MessageID, ref.HeadOffset).Scan(&revoked); err != nil {
+			return false, err
+		}
+		if revoked != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func cancelExtractionForRevokedEvidence(ctx context.Context, tx *sql.Tx, owner memory.OwnerID, jobID string, snapshot extractionSnapshot, attempts int, dirtyGeneration, progressGeneration int64, now int64) error {
+	if err := chargeAttempt(ctx, tx, string(owner), jobID, attempts, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE memory_jobs SET status = 'cancelled', reason_code = 'evidence_revoked', updated_at = ? WHERE owner_id = ? AND job_id = ? AND kind = 'extract' AND status = 'running'`, now, string(owner), jobID); err != nil {
+		return err
+	}
+	nextGeneration := max(snapshot.Generation, dirtyGeneration, progressGeneration) + 1
+	if _, err := tx.ExecContext(ctx, `UPDATE memory_dirty_sessions SET generation = ? WHERE owner_id = ? AND session_id = ? AND incarnation = ?`, nextGeneration, string(owner), snapshot.SessionID, snapshot.Incarnation); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE memory_extraction_progress SET generation = ?, reserved_batch_id = '', updated_at = ? WHERE owner_id = ? AND session_id = ? AND incarnation = ? AND reserved_batch_id = ?`, nextGeneration, now, string(owner), snapshot.SessionID, snapshot.Incarnation, jobID)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return fmt.Errorf("sqlite: revoked extraction reservation changed: %w", memory.ErrConflict)
+	}
+	return nil
 }
 
 func (s *Store) ExtractionBudget(ctx context.Context, jobID string) (reservedTokens, chargedTokens int, err error) {
@@ -318,7 +461,7 @@ func (s *Store) FailExtraction(ctx context.Context, jobID, reason string, maxAtt
 	return s.writeTx(ctx, func(tx *sql.Tx) error {
 		var attempts int
 		var snapshotJSON []byte
-		if err := tx.QueryRow(`SELECT attempts, evidence_snapshot_json FROM memory_jobs WHERE owner_id = ? AND job_id = ? AND status = 'running'`,
+		if err := tx.QueryRow(`SELECT attempts, evidence_snapshot_json FROM memory_jobs WHERE owner_id = ? AND job_id = ? AND kind = 'extract' AND status = 'running'`,
 			string(s.ownerID), jobID).Scan(&attempts, &snapshotJSON); err != nil {
 			return fmt.Errorf("sqlite: load failed extraction: %w", err)
 		}
@@ -341,7 +484,7 @@ func (s *Store) FailExtraction(ctx context.Context, jobID, reason string, maxAtt
 				retryDeadline++
 			}
 		}
-		if _, err := tx.Exec(`UPDATE memory_jobs SET status = ?, reason_code = ?, retry_at = ?, updated_at = ? WHERE owner_id = ? AND job_id = ?`,
+		if _, err := tx.Exec(`UPDATE memory_jobs SET status = ?, reason_code = ?, retry_at = ?, updated_at = ? WHERE owner_id = ? AND job_id = ? AND kind = 'extract' AND status = 'running'`,
 			status, reason, retryDeadline, now.Unix(), string(s.ownerID), jobID); err != nil {
 			return fmt.Errorf("sqlite: record extraction failure: %w", err)
 		}
