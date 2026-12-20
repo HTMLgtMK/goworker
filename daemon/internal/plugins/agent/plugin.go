@@ -21,6 +21,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	memory "github.com/tinguo/goworker/ai-memory"
+	memorysqlite "github.com/tinguo/goworker/ai-memory/store/sqlite"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/mcp"
@@ -35,6 +36,7 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	"github.com/tinguo/goworker/daemon/internal/greeting"
+	"github.com/tinguo/goworker/daemon/internal/pluginregistry"
 	"github.com/tinguo/goworker/daemon/internal/providercontrol"
 	"github.com/tinguo/goworker/daemon/internal/scheduler"
 )
@@ -84,6 +86,9 @@ type AgentPlugin struct {
 	mcpClients             map[string]mcp.Client // server name → 连接，Stop 时统一关闭
 	mcpTools               []core.Tool           // 从已连接 server 拉取的工具（静态，collectTools 复用）
 	memory                 *memory.Client        // 记忆组件（MTM+LTM），Init 打开 / Stop 关闭；nil = 禁用
+	memoryProfile          pluginregistry.MemoryProfile
+	memoryStore            *memorysqlite.Store
+	memoryService          memory.Service
 	memoryAuthority        memory.Authority
 	memoryAutomaticEnabled func() bool
 	memoryEvidenceSignals  chan<- memory.EvidenceSignal
@@ -160,6 +165,12 @@ func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths, observers .
 	// frontend explicitly creates or selects its first session.
 	p.control = agentcontrol.NewService(p.manager, p, p)
 	return p
+}
+
+func NewPluginWithMemoryProfile(cfg *runtimeconfig.Config, paths runtimeconfig.Paths, profile pluginregistry.MemoryProfile, observers ...observe.Observer) *AgentPlugin {
+	plugin := NewPlugin(cfg, paths, observers...)
+	plugin.memoryProfile = profile
+	return plugin
 }
 
 // currentSession returns the compatibility current runtime when one was explicitly selected.
@@ -367,8 +378,12 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	defer func() {
 		if !ok {
 			p.closeMCP()
+			if p.memoryStore != nil {
+				_ = p.memoryStore.Close()
+			}
 			if h.UnregisterCapability != nil {
 				h.UnregisterCapability(model.SessionSourceCapability)
+				h.UnregisterCapability(model.MemoryServiceCapability)
 			}
 		}
 	}()
@@ -486,14 +501,8 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	// /rewind 回溯到历史检查点（会话持久化 store 启用时可用）。定义在 rewind.go。
 	p.registerRewindCommand(h)
 
-	// 打开记忆存储。坏目录只降级为无记忆，不阻塞插件启动。
-	if p.cfg.Memory.Enabled {
-		ms, err := memory.NewClient(p.cfg.Memory.Dir, p.cfg.Memory.TaskKeep)
-		if err != nil {
-			slog.Warn("memory store init failed, memory disabled", "err", err)
-		} else {
-			p.memory = ms
-		}
+	if err := p.initMemoryBackend(); err != nil {
+		return err
 	}
 
 	// 开始 session-independent initialization: load skills, connect MCP servers, fetch tools,
@@ -506,6 +515,9 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 		if err := h.RegisterCapability(model.SessionSourceCapability, p); err != nil {
 			return fmt.Errorf("agent: register session capability: %w", err)
 		}
+	}
+	if err := p.registerMemoryServiceCapability(h); err != nil {
+		return fmt.Errorf("agent: register memory service capability: %w", err)
 	}
 
 	ok = true
@@ -545,6 +557,7 @@ func (p *AgentPlugin) Stop() error {
 	p.lifecycleMu.Unlock()
 	if p.hub != nil && p.hub.UnregisterCapability != nil {
 		p.hub.UnregisterCapability(model.SessionSourceCapability)
+		p.hub.UnregisterCapability(model.MemoryServiceCapability)
 	}
 	// Snapshot routes before Close empties the registry. These are read-only after manager
 	// shutdown and keep terminal journal queries available to observers.
@@ -568,21 +581,28 @@ func (p *AgentPlugin) Stop() error {
 	// store/MCP，放在 closeMCP 之后仅是次序习惯（MCP 先收、固化后等，互不依赖）。
 	p.bgFinalizers.Wait()
 	if p.memory != nil {
-		// 进程退出 = 会话结束，把当前 conversation 固化进任务档案，供下次会话恢复。
-		// 同步等一次 LLM（带超时），否则后台 goroutine 会被进程退出杀掉，固化直接丢。
-		// LLM 网关慢时 20s 容易超时丢历史，放宽到 120s 给足时间。
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-		// Client.Checkpoint 内部已打 applied 日志，这里不重复。nil 判空：Init 失败
-		// 回滚路径下可能尚无会话（Engine.Register 在 Init 报错后不调用 Stop，但
-		// 进程收尾等路径仍可能走到这里），直接解引用会 panic。
-		if s := p.boundSession(); s != nil {
-			if _, err := s.Consolidate(ctx); err != nil {
-				slog.Warn("memory: stop checkpoint failed", "err", err)
+		cfg := p.cfg
+		if p.hub != nil && p.hub.ConfigSnapshot != nil {
+			if current := p.hub.ConfigSnapshot(); current != nil {
+				cfg = current
 			}
 		}
-		cancel()
+		if cfg.Memory.Backend != runtimeconfig.MemoryBackendService {
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			if s := p.boundSession(); s != nil {
+				if _, err := s.Consolidate(ctx); err != nil {
+					slog.Warn("memory: stop checkpoint failed", "err", err)
+				}
+			}
+			cancel()
+		}
 		if err := p.memory.Close(); err != nil {
 			slog.Warn("memory close error", "err", err)
+		}
+	}
+	if p.memoryStore != nil {
+		if err := p.memoryStore.Close(); err != nil {
+			slog.Warn("memory service store close failed", "err", err)
 		}
 	}
 	// Closing admission prevents title adapters from reopening stores after Stop begins.
@@ -762,10 +782,12 @@ func (p *AgentPlugin) startSession() {
 			}
 			return p.cfg
 		},
-		ValidateCWD: p.validateSessionCWDWithConfig,
-		AuditDir:    p.paths.AuditDir,
-		Memory:      p.memory,
-		Instruction: resources.instruction,
+		ValidateCWD:  p.validateSessionCWDWithConfig,
+		AuditDir:     p.paths.AuditDir,
+		Memory:       p.memory,
+		MemoryReader: p.memoryService,
+		MemoryScope:  memory.Scope{Kind: memory.ScopeGlobal},
+		Instruction:  resources.instruction,
 		CollectTools: func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
 			return p.collectToolsWithResources(cfg, resources, options)
 		},

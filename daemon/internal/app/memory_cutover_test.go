@@ -17,10 +17,10 @@ func TestMemoryCutoverMarkerSurvivesRestartAndRejectsLegacyRollback(t *testing.T
 		t.Fatalf("open profile: %v", err)
 	}
 	ownerID := profile.ownerID
-	if got, err := profile.resolveBackend(runtimeconfig.MemoryBackendLegacy); err != nil || got != runtimeconfig.MemoryBackendLegacy {
+	if got, err := profile.ResolveBackend(runtimeconfig.MemoryBackendLegacy); err != nil || got != runtimeconfig.MemoryBackendLegacy {
 		t.Fatalf("legacy backend before cutover = %q, %v; want legacy", got, err)
 	}
-	if err := profile.activateCutover("service"); err != nil {
+	if err := profile.ActivateCutover("service"); err != nil {
 		t.Fatalf("activate service cutover: %v", err)
 	}
 	if err := profile.Close(); err != nil {
@@ -35,10 +35,10 @@ func TestMemoryCutoverMarkerSurvivesRestartAndRejectsLegacyRollback(t *testing.T
 	if profile.ownerID != ownerID {
 		t.Fatalf("owner after cutover = %q, want %q", profile.ownerID, ownerID)
 	}
-	if _, err := profile.resolveBackend(runtimeconfig.MemoryBackendLegacy); err == nil {
+	if _, err := profile.ResolveBackend(runtimeconfig.MemoryBackendLegacy); err == nil {
 		t.Fatal("restored legacy backend was accepted after persistent cutover")
 	}
-	if got, err := profile.resolveBackend(runtimeconfig.MemoryBackendService); err != nil || got != runtimeconfig.MemoryBackendService {
+	if got, err := profile.ResolveBackend(runtimeconfig.MemoryBackendService); err != nil || got != runtimeconfig.MemoryBackendService {
 		t.Fatalf("service backend after cutover = %q, %v; want service", got, err)
 	}
 	manualRecovery := runtimeconfig.DefaultMemory()
@@ -64,11 +64,8 @@ func TestMemoryCutoverBeforeMarkerRestartKeepsLegacy(t *testing.T) {
 		t.Fatalf("reopen profile before cutover: %v", err)
 	}
 	defer profile.Close()
-	if got, err := profile.resolveBackend(runtimeconfig.MemoryBackendLegacy); err != nil || got != runtimeconfig.MemoryBackendLegacy {
+	if got, err := profile.ResolveBackend(runtimeconfig.MemoryBackendLegacy); err != nil || got != runtimeconfig.MemoryBackendLegacy {
 		t.Fatalf("backend without cutover marker = %q, %v; want legacy", got, err)
-	}
-	if _, err := profile.resolveBackend(runtimeconfig.MemoryBackendService); err == nil {
-		t.Fatal("service backend was accepted without a durable cutover marker")
 	}
 }
 

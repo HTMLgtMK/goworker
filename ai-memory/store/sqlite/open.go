@@ -23,6 +23,31 @@ type Store struct {
 }
 
 func Open(path string, ownerID memory.OwnerID) (*Store, error) {
+	return open(path, ownerID, false)
+}
+
+func OpenExisting(path string, ownerID memory.OwnerID) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("sqlite: database path is required")
+	}
+	absolutePath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: resolve database path: %w", err)
+	}
+	info, err := os.Lstat(absolutePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("sqlite: existing database is missing: %w", memory.ErrOwnerMismatch)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: inspect existing database: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("sqlite: database path is not a regular file: %w", memory.ErrOwnerMismatch)
+	}
+	return open(path, ownerID, true)
+}
+
+func open(path string, ownerID memory.OwnerID, requireBoundDatabase bool) (*Store, error) {
 	if err := ownerID.Validate(); err != nil {
 		return nil, fmt.Errorf("sqlite: invalid owner: %w", err)
 	}
@@ -43,7 +68,7 @@ func Open(path string, ownerID memory.OwnerID) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := bindDatabaseOwner(db, ownerID); err != nil {
+	if err := bindDatabaseOwner(db, ownerID, !requireBoundDatabase); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -108,7 +133,7 @@ func prepareDatabasePath(path string) (string, error) {
 	return absolute, nil
 }
 
-func bindDatabaseOwner(db *sql.DB, ownerID memory.OwnerID) error {
+func bindDatabaseOwner(db *sql.DB, ownerID memory.OwnerID, allowInitialize bool) error {
 	tx, err := db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: begin owner binding: %w", err)
@@ -120,6 +145,9 @@ func bindDatabaseOwner(db *sql.DB, ownerID memory.OwnerID) error {
 		return fmt.Errorf("sqlite: inspect database schema: %w", err)
 	}
 	if tableCount == 0 {
+		if !allowInitialize {
+			return fmt.Errorf("sqlite: existing database has no owner binding: %w", memory.ErrOwnerMismatch)
+		}
 		if _, err := tx.Exec(`CREATE TABLE memory_metadata (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), owner_id TEXT NOT NULL)`); err != nil {
 			return fmt.Errorf("sqlite: create owner metadata: %w", err)
 		}
