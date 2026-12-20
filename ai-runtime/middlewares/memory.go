@@ -17,6 +17,7 @@ type MemoryTask struct {
 	Title     string
 	Summary   string
 	NextSteps []string
+	Status    string
 }
 
 type MemoryFact struct {

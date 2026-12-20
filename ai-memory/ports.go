@@ -30,7 +30,7 @@ type ReaderCapability interface {
 }
 
 type RunReaderCapability interface {
-	SearchRun(context.Context, Actor, RunGrant, SearchQuery) ([]Item, error)
+	SearchRun(context.Context, Actor, RunGrant, SearchQuery) ([]RunSearchResult, error)
 }
 
 type ManagementCapability interface {

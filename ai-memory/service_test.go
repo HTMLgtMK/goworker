@@ -216,10 +216,19 @@ func TestServiceRunSearchRequiresScopedHostGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.Remember(context.Background(), memory.ManualInput{
+		Category: memory.CategoryKnowledge, Scope: memory.Scope{Kind: memory.ScopeGlobal}, Content: "value",
+	}); err != nil {
+		t.Fatalf("seed run-search result: %v", err)
+	}
 	actor := memory.Actor{Kind: memory.ActorModel, ID: "audit-model"}
 	grant := authority.IssueRunGrant("session-bound", "inc-bound", memory.EvidenceSourceACP, true)
-	if _, err := service.SearchRun(context.Background(), actor, grant, memory.SearchQuery{Text: "value", Scope: memory.Scope{Kind: memory.ScopeGlobal}}); err != nil {
+	results, err := service.SearchRun(context.Background(), actor, grant, memory.SearchQuery{Text: "value", Scope: memory.Scope{Kind: memory.ScopeGlobal}})
+	if err != nil {
 		t.Fatalf("global run search: %v", err)
+	}
+	if len(results) != 1 || results[0].Score <= 0 || results[0].Item.Content != "value" {
+		t.Fatalf("global run search results = %+v, want one scored item", results)
 	}
 	if _, err := service.SearchRun(context.Background(), actor, grant, memory.SearchQuery{Text: "value", Scope: memory.Scope{Kind: memory.ScopeSession, ID: "other-session"}}); !errors.Is(err, memory.ErrUnauthorized) {
 		t.Fatalf("cross-session run search error = %v, want ErrUnauthorized", err)

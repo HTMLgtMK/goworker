@@ -1,6 +1,9 @@
 package memory
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 type EvidenceSource string
 
@@ -98,6 +101,21 @@ func (a Authority) AllowsRecallScope(grant RunGrant, scope Scope) bool {
 	default:
 		return false
 	}
+}
+
+func (g RunGrant) ValidateRecallAccess(actor Actor, sessionID string, scope Scope) error {
+	if actor.Validate() != nil || actor.Kind != ActorRun || strings.TrimSpace(sessionID) == "" ||
+		sessionID != strings.TrimSpace(sessionID) || g.state == nil || !g.enabled ||
+		g.sessionID != sessionID || g.incarnation == "" || !validEvidenceSource(g.source) {
+		return fmt.Errorf("memory: run grant is not bound to this run: %w", ErrUnauthorized)
+	}
+	if err := scope.Validate(); err != nil {
+		return fmt.Errorf("memory: invalid run recall scope: %w", ErrUnauthorized)
+	}
+	if scope.Kind == ScopeSession && scope.ID != sessionID {
+		return fmt.Errorf("memory: run grant does not allow this session scope: %w", ErrUnauthorized)
+	}
+	return nil
 }
 
 func (a Authority) AllowsEvidence(grant RunGrant, sessionID string) bool {
