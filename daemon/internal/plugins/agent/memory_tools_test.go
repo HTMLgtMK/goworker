@@ -105,11 +105,11 @@ type serviceMemorySearchCall struct {
 
 type serviceMemoryReaderSpy struct {
 	calls []serviceMemorySearchCall
-	tasks []memory.Item
-	facts []memory.Item
+	tasks []memory.RunSearchResult
+	facts []memory.RunSearchResult
 }
 
-func (r *serviceMemoryReaderSpy) SearchRun(_ context.Context, actor memory.Actor, grant memory.RunGrant, query memory.SearchQuery) ([]memory.Item, error) {
+func (r *serviceMemoryReaderSpy) SearchRun(_ context.Context, actor memory.Actor, grant memory.RunGrant, query memory.SearchQuery) ([]memory.RunSearchResult, error) {
 	r.calls = append(r.calls, serviceMemorySearchCall{actor: actor, grant: grant, query: query})
 	for _, category := range query.Categories {
 		if category == memory.CategoryTask {
@@ -132,14 +132,14 @@ func TestMemorySearchToolUsesHistoryIntentAndServiceProjection(t *testing.T) {
 	legacyTaskValue := json.RawMessage(`{"id":"forged-task-id","title":"ignored task title","status":"open","summary":"Preserve historical task details","next_steps":["Keep imported next steps"],"cwd":"private-path","commands":["private-command"],"extra":"private-json"}`)
 	legacyFactValue := json.RawMessage(`{"id":"forged-fact-id","topic":"language","content":"ignored fact content","extra":"private-json"}`)
 	reader := &serviceMemoryReaderSpy{
-		tasks: []memory.Item{{
+		tasks: []memory.RunSearchResult{{Item: memory.Item{
 			Owner: owner, ID: "legacy:task:task-21", Category: memory.CategoryTask, Scope: scope,
 			Content: "Review adapter source", Value: legacyTaskValue, Status: memory.ItemArchived,
-		}},
-		facts: []memory.Item{{
+		}}},
+		facts: []memory.RunSearchResult{{Item: memory.Item{
 			Owner: owner, ID: "legacy:fact:fact-12", Category: memory.CategoryLegacy, Scope: scope,
 			Content: "User prefers Go", Value: legacyFactValue, Status: memory.ItemActive,
-		}},
+		}}},
 	}
 	tool := newMemorySearchTool(reader, access)
 	properties, ok := tool.Parameters["properties"].(map[string]any)

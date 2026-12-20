@@ -48,10 +48,22 @@ type RunRequest struct {
 
 // ToolCollectionOptions controls which built-in tools are collected for a run.
 // The zero value preserves the normal tool set; request-scoped tools are independent.
+type RunMemoryAccess struct {
+	Actor     memory.Actor
+	Grant     memory.RunGrant
+	Scope     memory.Scope
+	SessionID string
+}
+
+func (a RunMemoryAccess) Validate() error {
+	return a.Grant.ValidateRecallAccess(a.Actor, a.SessionID, a.Scope)
+}
+
 type ToolCollectionOptions struct {
 	DisableDefaultTools bool
 	// HostTools collects host-owned tools separately from request tool sources.
-	HostTools *core.HostToolCollector
+	HostTools    *core.HostToolCollector
+	MemoryAccess RunMemoryAccess
 }
 
 type RenderKind string
@@ -140,6 +152,8 @@ type SessionDeps struct {
 	AuditDir                 string                                            // sandbox 审计落盘目录
 	CWD                      string                                            // 会话工作目录（client 经 wire 声明、宿主校验后注入）；空 = 未声明，工具回退 cfg.AllowedWorkDir
 	Memory                   *memory.Client                                    // nil = 禁用
+	MemoryReader             memory.RunReaderCapability
+	MemoryScope              memory.Scope
 	// CollectTools assembles built-in, plugin, and session resources for each run.
 	CollectTools         func(cfg *sandbox.Config, options ToolCollectionOptions) []core.Tool
 	NewProvider          func(cfg *runtimeconfig.Config) (core.Provider, error)            // 按当前 default_provider 构造协议适配器

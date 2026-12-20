@@ -85,7 +85,9 @@ func (p *AgentPlugin) collectToolsWithResources(cfg *sandbox.Config, resources *
 	// memory_search：agent 主动回顾历史的结构化入口。不依赖 agent 猜档案路径 ——
 	// 检索含 closed 的历史档案 + LTM 事实（SearchAll 全量，区别于注入只取 open，
 	// agent 主动查档时过期快照不构成误导）。
-	if p.memory != nil {
+	if p.deps.MemoryReader != nil {
+		tools = append(tools, newMemorySearchTool(p.deps.MemoryReader, options.MemoryAccess))
+	} else if p.memory != nil {
 		tools = append(tools, core.Tool{
 			Name:        "memory_search",
 			Description: "Search historical memory: task archive (including completed tasks) and long-term facts. Use when the user asks about past sessions, previous work, or things you did before. Returns ranked task summaries and facts.",
@@ -151,6 +153,60 @@ func (p *AgentPlugin) collectToolsWithResources(cfg *sandbox.Config, resources *
 		tools = append(tools, resources.mcpTools...)
 	}
 	return tools
+}
+
+func newMemorySearchTool(reader memory.RunReaderCapability, access runtimeagent.RunMemoryAccess) core.Tool {
+	return core.Tool{
+		Name:        "memory_search",
+		Description: "Search historical memory: task archive (including completed tasks) and long-term facts. Use when the user asks about past sessions, previous work, or things you did before. Returns ranked task summaries and facts.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{"type": "string", "description": "search keywords"},
+				"top_k": map[string]any{"type": "number", "description": "max results to return"},
+			},
+			"required": []string{"query"},
+		},
+		Execute: func(ctx context.Context, args map[string]any) (string, error) {
+			query, _ := args["query"].(string)
+			if strings.TrimSpace(query) == "" {
+				return "", fmt.Errorf("memory_search: empty query")
+			}
+			topK := 5
+			if n, ok := args["top_k"].(float64); ok && int(n) > 0 {
+				topK = int(n)
+			}
+			if topK > 20 {
+				topK = 20
+			}
+			results, err := runtimeagent.SearchRunMemory(ctx, reader, access, query, topK, topK, true)
+			if err != nil {
+				return "", fmt.Errorf("memory_search: %w", err)
+			}
+			if len(results) == 0 {
+				return "(no matching memory)", nil
+			}
+			var b strings.Builder
+			for _, result := range results {
+				switch {
+				case result.Task != nil:
+					task := result.Task
+					fmt.Fprintf(&b, "- task [%s] %s\n", task.Status, runtimeagent.OneLine(task.Title))
+					if task.Summary != "" {
+						b.WriteString("  " + runtimeagent.OneLine(task.Summary) + "\n")
+					}
+				case result.Fact != nil:
+					fact := result.Fact
+					if fact.Topic != "" {
+						fmt.Fprintf(&b, "- fact [%s] %s\n", runtimeagent.OneLine(fact.Topic), runtimeagent.OneLine(fact.Content))
+					} else {
+						fmt.Fprintf(&b, "- fact %s\n", runtimeagent.OneLine(fact.Content))
+					}
+				}
+			}
+			return b.String(), nil
+		},
+	}
 }
 
 func cloneToolMetadata(metadata map[string]string) map[string]string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 type Service interface {
@@ -72,14 +73,23 @@ func (s *memoryService) Search(ctx context.Context, actor Actor, query SearchQue
 	return s.search(ctx, query)
 }
 
-func (s *memoryService) SearchRun(ctx context.Context, actor Actor, grant RunGrant, query SearchQuery) ([]Item, error) {
+func (s *memoryService) SearchRun(ctx context.Context, actor Actor, grant RunGrant, query SearchQuery) ([]RunSearchResult, error) {
 	if err := actor.Validate(); err != nil {
 		return nil, err
 	}
 	if !s.authority.AllowsRecallScope(grant, query.Scope) {
 		return nil, fmt.Errorf("memory: run grant does not allow this scope: %w", ErrUnauthorized)
 	}
-	return s.search(ctx, query)
+	items, err := s.search(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	results := make([]RunSearchResult, 0, len(items))
+	for _, item := range items {
+		results = append(results, RunSearchResult{Item: item, Score: RankItem(item, query.Text, now)})
+	}
+	return results, nil
 }
 
 func (s *memoryService) search(ctx context.Context, query SearchQuery) ([]Item, error) {

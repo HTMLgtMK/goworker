@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/tinguo/goworker/ai-core/core"
@@ -124,13 +125,13 @@ type runMemorySearchCall struct {
 
 type runMemoryReaderSpy struct {
 	calls       []runMemorySearchCall
-	tasks       []memory.Item
-	facts       []memory.Item
+	tasks       []memory.RunSearchResult
+	facts       []memory.RunSearchResult
 	failOnCall  int
 	searchError error
 }
 
-func (r *runMemoryReaderSpy) SearchRun(_ context.Context, actor memory.Actor, grant memory.RunGrant, query memory.SearchQuery) ([]memory.Item, error) {
+func (r *runMemoryReaderSpy) SearchRun(_ context.Context, actor memory.Actor, grant memory.RunGrant, query memory.SearchQuery) ([]memory.RunSearchResult, error) {
 	r.calls = append(r.calls, runMemorySearchCall{actor: actor, grant: grant, query: query})
 	if r.failOnCall == len(r.calls) {
 		return nil, r.searchError
@@ -156,14 +157,14 @@ func TestMemoryServiceAdapterUsesActiveIntentAndPreservesProjection(t *testing.T
 	legacyTaskValue := json.RawMessage(`{"id":"forged-task-id","title":"ignored task title","status":"closed","summary":"Preserve the imported task projection","next_steps":["Keep the ID","Keep next steps"],"cwd":"private-path","commands":["private-command"],"extra":"private-json"}`)
 	legacyFactValue := json.RawMessage(`{"id":"forged-fact-id","topic":"language","content":"ignored fact content","extra":"private-json"}`)
 	reader := &runMemoryReaderSpy{
-		tasks: []memory.Item{{
+		tasks: []memory.RunSearchResult{{Item: memory.Item{
 			Owner: owner, ID: "legacy:task:task-17", Category: memory.CategoryTask, Scope: scope,
 			Content: "Review adapter source", Value: legacyTaskValue, Status: memory.ItemActive,
-		}},
-		facts: []memory.Item{{
+		}}},
+		facts: []memory.RunSearchResult{{Item: memory.Item{
 			Owner: owner, ID: "legacy:fact:fact-9", Category: memory.CategoryLegacy, Scope: scope,
 			Content: "User prefers Go", Value: legacyFactValue, Status: memory.ItemActive,
-		}},
+		}}},
 	}
 	adapter := newMemoryServiceAdapter(reader, access)
 	middleware := middlewares.NewMemoryMiddleware(adapter, config.MemoryConfig{
@@ -204,6 +205,43 @@ func TestMemoryServiceAdapterUsesActiveIntentAndPreservesProjection(t *testing.T
 		if call.query.Text != "adapter source" || call.query.IncludeHistory {
 			t.Errorf("active SearchRun call %d query = %+v, want active query for adapter source", i, call.query)
 		}
+	}
+}
+
+func TestMemoryServiceAdapterKeepsHighestScoreWithinInjectionBudget(t *testing.T) {
+	owner := memory.OwnerID("owner-budget")
+	authority, err := memory.NewAuthority(owner)
+	if err != nil {
+		t.Fatalf("NewAuthority: %v", err)
+	}
+	scope := memory.Scope{Kind: memory.ScopeGlobal}
+	access := RunMemoryAccess{
+		Actor: memory.Actor{Kind: memory.ActorRun, ID: "run-budget"},
+		Grant: authority.IssueRunGrant("session-budget", "incarnation-budget", memory.EvidenceSourceACP, true),
+		Scope: scope, SessionID: "session-budget",
+	}
+	weakTask := strings.TrimSpace(strings.Repeat("weak task ", 60))
+	strongFact := strings.TrimSpace(strings.Repeat("strong fact ", 4))
+	reader := &runMemoryReaderSpy{
+		tasks: []memory.RunSearchResult{{Item: memory.Item{
+			Owner: owner, ID: "task-weak", Category: memory.CategoryTask, Scope: scope,
+			Content: weakTask, Value: json.RawMessage(`{"summary":""}`), Status: memory.ItemActive,
+		}, Score: 0.1}},
+		facts: []memory.RunSearchResult{{Item: memory.Item{
+			Owner: owner, ID: "fact-strong", Category: memory.CategoryPreference, Key: "strong", Scope: scope,
+			Content: strongFact, Status: memory.ItemActive,
+		}, Score: 0.9}},
+	}
+	middleware := middlewares.NewMemoryMiddleware(newMemoryServiceAdapter(reader, access), config.MemoryConfig{
+		Enabled: true, TaskInjectN: 1, LtmInjectTopK: 1, InjectBudgetRatio: 0.2,
+	}, 600)
+
+	got := middleware.SearchOnce(context.Background(), "budget query")
+	if !strings.Contains(got, strongFact) {
+		t.Fatalf("injected block dropped the strongest fact: %q", got)
+	}
+	if strings.Contains(got, weakTask) {
+		t.Fatalf("injected block kept the lower-scored task after budget trimming: %q", got)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 
 	coreagent "github.com/tinguo/goworker/ai-core/agent"
 	"github.com/tinguo/goworker/ai-core/core"
+	memory "github.com/tinguo/goworker/ai-memory"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/middlewares"
@@ -181,6 +182,21 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (res
 		sandboxCfg.AllowedWorkDir = cwd
 	}
 	hostTools := &core.HostToolCollector{}
+	memoryAccess := RunMemoryAccess{}
+	if identity, ok := RunIdentityFromContext(ctx); ok {
+		scope := s.deps.MemoryScope
+		if scope == (memory.Scope{}) {
+			scope = memory.Scope{Kind: memory.ScopeGlobal}
+		}
+		candidate := RunMemoryAccess{
+			Actor: memory.Actor{Kind: memory.ActorRun, ID: identity.RunID},
+			Grant: req.MemoryGrant, Scope: scope, SessionID: identity.SessionID,
+		}
+		if candidate.Validate() == nil {
+			memoryAccess = candidate
+		}
+	}
+	req.ToolOptions.MemoryAccess = memoryAccess
 	req.ToolOptions.HostTools = hostTools
 	tools := s.deps.CollectTools(sandboxCfg, req.ToolOptions)
 	// 连接级工具源惰性合并：probe 只在本轮确实收集工具时发生一次，probe 失败
@@ -227,7 +243,7 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (res
 
 	opts := []coreagent.Option{
 		coreagent.WithMaxIterations(cfg.LLM.MaxIterations),
-		coreagent.WithModelInputPreparer(s.newModelInputPreparer(provider, cfg)),
+		coreagent.WithModelInputPreparer(s.newModelInputPreparer(provider, cfg, memoryAccess)),
 	}
 	agent := coreagent.NewAgent(provider, systemPrompt, toolSet, mws, opts...)
 
@@ -506,11 +522,13 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 	return append(mws, errCap, hitlMw)
 }
 
-func (s *Session) newModelInputPreparer(provider core.Provider, cfg *runtimeconfig.Config) *middlewares.ModelInputPreparer {
+func (s *Session) newModelInputPreparer(provider core.Provider, cfg *runtimeconfig.Config, access RunMemoryAccess) *middlewares.ModelInputPreparer {
 	window := contextWindow(cfg)
 	var memoryMw *middlewares.MemoryMiddleware
-	if s.deps.Memory != nil {
-		memoryMw = middlewares.NewMemoryMiddleware(&memoryClientAdapter{s.deps.Memory}, cfg.Memory, window)
+	if s.deps.MemoryReader != nil {
+		memoryMw = middlewares.NewMemoryMiddleware(newMemoryServiceAdapter(s.deps.MemoryReader, access), cfg.Memory, window)
+	} else if s.deps.Memory != nil {
+		memoryMw = middlewares.NewMemoryMiddleware(&memoryClientAdapter{client: s.deps.Memory}, cfg.Memory, window)
 	}
 	compressionMw := middlewares.NewCompressionMiddleware(s.newCompressor(provider, cfg, true), window, cfg.LLM.CompressAt)
 	return middlewares.NewModelInputPreparer(memoryMw, compressionMw)

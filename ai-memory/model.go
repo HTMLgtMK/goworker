@@ -155,6 +155,11 @@ type SearchQuery struct {
 	IncludeHistory bool       `json:"include_history,omitempty"`
 }
 
+type RunSearchResult struct {
+	Item  Item
+	Score float64
+}
+
 type ManualInput struct {
 	Key      string          `json:"key,omitempty"`
 	Category Category        `json:"category"`
