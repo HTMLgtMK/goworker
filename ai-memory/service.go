@@ -111,6 +111,52 @@ func (s *memoryService) search(ctx context.Context, query SearchQuery) ([]Item, 
 	return items, nil
 }
 
+func (s *memoryService) Get(ctx context.Context, actor Actor, id ItemID) (Item, error) {
+	if err := s.authorizeManagement(actor); err != nil {
+		return Item{}, err
+	}
+	if err := actor.Validate(); err != nil {
+		return Item{}, err
+	}
+	if strings.TrimSpace(string(id)) == "" {
+		return Item{}, fmt.Errorf("memory: item ID is required: %w", ErrInvalid)
+	}
+	item, err := s.store.Get(ctx, id)
+	if err != nil {
+		return Item{}, err
+	}
+	if item.Owner != s.owner {
+		return Item{}, fmt.Errorf("memory: store returned item for another owner: %w", ErrOwnerMismatch)
+	}
+	return item, nil
+}
+
+func (s *memoryService) List(ctx context.Context, actor Actor, query SearchQuery) ([]Item, error) {
+	if err := s.authorizeManagement(actor); err != nil {
+		return nil, err
+	}
+	if err := actor.Validate(); err != nil {
+		return nil, err
+	}
+	if err := query.Scope.Validate(); err != nil {
+		return nil, err
+	}
+	if err := validateSearchQuery(query); err != nil {
+		return nil, err
+	}
+	query.Text = ""
+	items, err := s.store.Search(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		if item.Owner != s.owner {
+			return nil, fmt.Errorf("memory: store returned item for another owner: %w", ErrOwnerMismatch)
+		}
+	}
+	return items, nil
+}
+
 func (s *memoryService) Remember(ctx context.Context, actor Actor, input ManualInput) (Item, error) {
 	if err := s.authorizeManagement(actor); err != nil {
 		return Item{}, err

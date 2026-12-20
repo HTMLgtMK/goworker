@@ -126,6 +126,14 @@ func ACPMemoryTransportGrantFromCtx(ctx context.Context) memory.ACPTransportGran
 	return grant
 }
 
+func HasACPMemoryTransportGrant(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	_, ok := ctx.Value(acpMemoryTransportGrantKey{}).(memory.ACPTransportGrant)
+	return ok
+}
+
 type providerWriteAuthorizationKey struct{}
 
 // WithProviderWriteAuthorization carries the ACP connection's provider-config

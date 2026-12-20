@@ -430,12 +430,14 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	h.RegisterCommand(model.Command{
 		Name:        "/memory",
 		Description: "管理长期记忆（LTM）与任务档案（MTM），用法见 /memory help",
+		Authorize:   authorizeMemoryCommand,
 		Handler:     p.handleMemory,
 	})
 
 	h.RegisterCommand(model.Command{
 		Name:        "/task",
 		Description: "管理任务档案：固化/查看/开合 task，用法见 /task help",
+		Authorize:   authorizeMemoryCommand,
 		Handler:     p.handleTask,
 	})
 
