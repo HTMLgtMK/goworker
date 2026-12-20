@@ -18,9 +18,18 @@ func RegisterPlugins(a *Application) error {
 		return fmt.Errorf("snapshot plugin registry: %w", err)
 	}
 
+	paths := defaultPaths()
+	if a.Runtime.Memory.Enabled && a.memoryProfile == nil {
+		profile, err := openMemoryProfile(paths.ConfigDir, a.Runtime.Memory.Dir)
+		if err != nil {
+			return fmt.Errorf("open memory profile: %w", err)
+		}
+		a.memoryProfile = profile
+	}
 	deps := pluginregistry.Dependencies{
-		Runtime: a.Runtime,
-		Paths:   defaultPaths(),
+		Runtime:       a.Runtime,
+		Paths:         paths,
+		MemoryProfile: a.memoryProfile,
 	}
 	for _, descriptor := range descriptors {
 		plugin, err := descriptor.New(context.Background(), deps)

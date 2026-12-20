@@ -471,9 +471,13 @@ func (p *Provider) buildMessageRequest(req *core.ChatRequest) (anthropicMessageR
 	if err != nil {
 		return anthropicMessageRequest{}, err
 	}
+	maxTokens := p.maxTokens
+	if req.MaxTokens > 0 && req.MaxTokens < maxTokens {
+		maxTokens = req.MaxTokens
+	}
 	return anthropicMessageRequest{
 		Model:      model,
-		MaxTokens:  p.maxTokens,
+		MaxTokens:  maxTokens,
 		System:     system,
 		Messages:   messages,
 		Tools:      anthropicTools(req.Tools),

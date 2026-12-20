@@ -415,7 +415,7 @@ func TestSQLiteSetupRejectsClosedDatabase(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := bindDatabaseOwner(store.db, "owner-a"); err == nil {
+	if err := bindDatabaseOwner(store.db, "owner-a", true); err == nil {
 		t.Fatal("owner binding succeeded on a closed database")
 	}
 	if err := initializeSchema(store.db); err == nil {

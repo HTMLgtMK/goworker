@@ -14,7 +14,15 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 )
 
-const SessionSourceCapability = "session.source"
+const (
+	SessionSourceCapability = "session.source"
+	MemoryServiceCapability = "memory.service"
+)
+
+// MemoryServiceCapabilityPort is the typed owner-scoped service shared by command and HTTP adapters.
+type MemoryServiceCapabilityPort interface {
+	memory.Service
+}
 
 // SessionSummary is the protocol-neutral view of a persisted session. State is the active/idle/
 // archived lifecycle value; Archived exposes the persisted terminal marker for load routing.

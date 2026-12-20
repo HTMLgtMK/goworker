@@ -29,7 +29,8 @@ type Application struct {
 	// 展示。空 = 非 CLI 壳装配（mobile 等），status 服务不注册。
 	Mode string
 
-	startedAt time.Time
+	startedAt     time.Time
+	memoryProfile *memoryProfile
 }
 
 var ErrCapabilityUnavailable = errors.New("capability unavailable")
@@ -170,6 +171,7 @@ func New(options ...Option) (*Application, error) {
 		// 最后经 error 交壳层决定退出方式（CLI exit 1 / mobile 转 Java 异常）。
 		log.Error("register plugins failed", "error", err)
 		e.StopAll()
+		_ = a.closeMemoryProfile()
 		log.Close()
 		return nil, fmt.Errorf("register plugins failed: %w", err)
 	}
@@ -181,6 +183,7 @@ func New(options ...Option) (*Application, error) {
 	if err := e.StartAll(); err != nil {
 		log.Error("start plugins failed", "error", err)
 		e.StopAll()
+		_ = a.closeMemoryProfile()
 		log.Close()
 		return nil, fmt.Errorf("start plugins failed: %w", err)
 	}
@@ -193,6 +196,7 @@ func New(options ...Option) (*Application, error) {
 			log.Error("stop services after startup failure", "error", stopErr)
 		}
 		e.StopAll()
+		_ = a.closeMemoryProfile()
 		_ = log.Close()
 	}
 
@@ -220,7 +224,19 @@ func (a *Application) Stop() {
 	if a.Engine != nil {
 		a.Engine.StopAll()
 	}
+	if err := a.closeMemoryProfile(); err != nil && a.Log != nil {
+		a.Log.Error("close memory profile failed", "error", err)
+	}
 	if a.Log != nil {
 		_ = a.Log.Close()
 	}
+}
+
+func (a *Application) closeMemoryProfile() error {
+	if a.memoryProfile == nil {
+		return nil
+	}
+	err := a.memoryProfile.Close()
+	a.memoryProfile = nil
+	return err
 }

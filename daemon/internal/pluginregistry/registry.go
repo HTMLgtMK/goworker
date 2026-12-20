@@ -7,14 +7,25 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/tinguo/goworker/ai-memory"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
+// MemoryProfile is the host-locked identity and cutover state shared with the agent subassembly.
+type MemoryProfile interface {
+	OwnerID() memory.OwnerID
+	DataDir() string
+	CutoverDomain() (string, bool)
+	ResolveBackend(string) (string, error)
+	ActivateCutover(string) error
+}
+
 // Dependencies contains the host capabilities available to a built-in plugin factory.
 type Dependencies struct {
-	Runtime *runtimeconfig.Config
-	Paths   runtimeconfig.Paths
+	Runtime       *runtimeconfig.Config
+	Paths         runtimeconfig.Paths
+	MemoryProfile MemoryProfile
 }
 
 // Factory constructs a plugin without performing work during package initialization.

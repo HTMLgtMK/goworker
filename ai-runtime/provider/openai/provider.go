@@ -132,6 +132,7 @@ func (p *Provider) buildChatRequest(req *core.ChatRequest) OpenAIChatRequest {
 		Model:          req.Model,
 		Messages:       messages,
 		Stream:         false,
+		MaxTokens:      req.MaxTokens,
 		Tools:          toolSpec(req.Tools),
 		ToolChoice:     openAIToolChoice(req.ToolChoice),
 		ResponseFormat: openAIResponseFormat(req.JSONMode),

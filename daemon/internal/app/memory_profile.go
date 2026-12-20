@@ -33,10 +33,13 @@ type profileManifest struct {
 }
 
 type memoryProfile struct {
-	ownerID  memory.OwnerID
-	locks    []*os.File
-	once     sync.Once
-	closeErr error
+	ownerID   memory.OwnerID
+	configDir string
+	dataDir   string
+	manifest  profileManifest
+	locks     []*os.File
+	once      sync.Once
+	closeErr  error
 }
 
 func openMemoryProfile(configDir, dataDir string) (*memoryProfile, error) {
@@ -59,13 +62,14 @@ func openMemoryProfile(configDir, dataDir string) (*memoryProfile, error) {
 	if err != nil {
 		return nil, err
 	}
-	profile := &memoryProfile{locks: locks}
-	ownerID, err := loadOrCreateProfileOwner(canonicalConfigDir, canonicalDataDir)
+	profile := &memoryProfile{configDir: canonicalConfigDir, dataDir: canonicalDataDir, locks: locks}
+	manifest, err := loadOrCreateProfileManifest(canonicalConfigDir, canonicalDataDir)
 	if err != nil {
 		_ = profile.Close()
 		return nil, err
 	}
-	profile.ownerID = ownerID
+	profile.ownerID = manifest.OwnerID
+	profile.manifest = manifest
 	return profile, nil
 }
 
@@ -142,45 +146,89 @@ func (p *memoryProfile) Close() error {
 	return p.closeErr
 }
 
-func loadOrCreateProfileOwner(configDir, dataDir string) (memory.OwnerID, error) {
+func (p *memoryProfile) OwnerID() memory.OwnerID { return p.ownerID }
+
+func (p *memoryProfile) DataDir() string { return p.dataDir }
+
+func (p *memoryProfile) CutoverDomain() (string, bool) {
+	if p.manifest.Cutover == nil {
+		return "", false
+	}
+	return p.manifest.Cutover.DataDomain, true
+}
+
+func (p *memoryProfile) ResolveBackend(configured string) (string, error) {
+	if p.manifest.Cutover == nil {
+		return configured, nil
+	}
+	if p.manifest.Cutover.DataDomain != "service" {
+		return "", fmt.Errorf("memory profile: unsupported cutover data domain %q", p.manifest.Cutover.DataDomain)
+	}
+	if configured != "service" {
+		return "", fmt.Errorf("memory profile: legacy backend cannot be selected after service cutover")
+	}
+	return "service", nil
+}
+
+func (p *memoryProfile) ActivateCutover(dataDomain string) error {
+	if dataDomain != "service" {
+		return fmt.Errorf("memory profile: unsupported cutover data domain %q", dataDomain)
+	}
+	if p.manifest.Cutover != nil {
+		if p.manifest.Cutover.DataDomain != dataDomain {
+			return fmt.Errorf("memory profile: cutover already targets %q", p.manifest.Cutover.DataDomain)
+		}
+		return nil
+	}
+	manifest := p.manifest
+	manifest.Cutover = &cutoverManifest{DataDomain: dataDomain}
+	if err := writeProfileManifest(filepath.Join(p.configDir, profileManifestName), manifest); err != nil {
+		return fmt.Errorf("memory profile: persist cutover marker: %w", err)
+	}
+	p.manifest = manifest
+	return nil
+}
+
+func loadOrCreateProfileManifest(configDir, dataDir string) (profileManifest, error) {
 	manifestPath := filepath.Join(configDir, profileManifestName)
 	info, err := os.Lstat(manifestPath)
 	if err == nil {
 		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("memory profile: manifest is not a regular file")
+			return profileManifest{}, fmt.Errorf("memory profile: manifest is not a regular file")
 		}
 		if err := os.Chmod(manifestPath, 0o600); err != nil {
-			return "", fmt.Errorf("memory profile: secure manifest: %w", err)
+			return profileManifest{}, fmt.Errorf("memory profile: secure manifest: %w", err)
 		}
 		data, err := os.ReadFile(manifestPath)
 		if err != nil {
-			return "", fmt.Errorf("memory profile: read manifest: %w", err)
+			return profileManifest{}, fmt.Errorf("memory profile: read manifest: %w", err)
 		}
 		manifest, err := parseProfileManifest(data)
 		if err != nil {
-			return "", fmt.Errorf("memory profile: decode manifest: %w", err)
+			return profileManifest{}, fmt.Errorf("memory profile: decode manifest: %w", err)
 		}
-		return manifest.OwnerID, nil
+		return manifest, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("memory profile: inspect manifest: %w", err)
+		return profileManifest{}, fmt.Errorf("memory profile: inspect manifest: %w", err)
 	}
 
 	existing, err := hasExistingProfileData(dataDir)
 	if err != nil {
-		return "", fmt.Errorf("memory profile: inspect data directory: %w", err)
+		return profileManifest{}, fmt.Errorf("memory profile: inspect data directory: %w", err)
 	}
 	if existing {
-		return "", fmt.Errorf("memory profile: existing data has no owner manifest: %w", memory.ErrOwnerMismatch)
+		return profileManifest{}, fmt.Errorf("memory profile: existing data has no owner manifest: %w", memory.ErrOwnerMismatch)
 	}
 	ownerID, err := newOwnerID()
 	if err != nil {
-		return "", fmt.Errorf("memory profile: generate owner: %w", err)
+		return profileManifest{}, fmt.Errorf("memory profile: generate owner: %w", err)
 	}
-	if err := writeProfileManifest(manifestPath, profileManifest{Version: memoryProfileVersion, OwnerID: ownerID}); err != nil {
-		return "", fmt.Errorf("memory profile: persist owner: %w", err)
+	manifest := profileManifest{Version: memoryProfileVersion, OwnerID: ownerID}
+	if err := writeProfileManifest(manifestPath, manifest); err != nil {
+		return profileManifest{}, fmt.Errorf("memory profile: persist owner: %w", err)
 	}
-	return ownerID, nil
+	return manifest, nil
 }
 
 func parseProfileManifest(data []byte) (profileManifest, error) {
@@ -206,7 +254,17 @@ func hasExistingProfileData(dataDir string) (bool, error) {
 		return false, err
 	}
 	for _, entry := range entries {
-		if entry.Name() != memoryProfileLockFile {
+		if entry.Name() == memoryProfileLockFile {
+			continue
+		}
+		if entry.Name() != "ltm" && entry.Name() != "mtm" {
+			return true, nil
+		}
+		info, err := os.Lstat(filepath.Join(dataDir, entry.Name()))
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() {
 			return true, nil
 		}
 	}
