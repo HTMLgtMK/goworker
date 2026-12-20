@@ -34,6 +34,8 @@ type RunReaderCapability interface {
 }
 
 type ManagementCapability interface {
+	Get(context.Context, Actor, ItemID) (Item, error)
+	List(context.Context, Actor, SearchQuery) ([]Item, error)
 	Remember(context.Context, Actor, ManualInput) (Item, error)
 	Update(context.Context, Actor, UpdateInput) (Item, error)
 	Archive(context.Context, Actor, ItemID, Revision) (Item, error)
