@@ -69,7 +69,7 @@ GOWORKER_CONFIG_DIR="$PROFILE" "$GW_BIN" --tui
     http://localhost/api/v1/memory/items
   ```
 
-  Expect `401` followed by a page containing the CLI item. Fetch detail, use the ETag to edit (see [HTTP contract](contracts/http.md)); repeat with the old ETag and expect `412`. Confirm the CLI sees the change. Forget using the current revision; item and revision reads must stop returning its body. Verify archive instead preserves history on a separate item.
+  Expect `401` followed by a list containing the CLI item. Fetch detail, use the ETag to edit (see the [API reference](../../docs/memory-service-api.md)); repeat with the old ETag and expect `412`. Confirm the CLI sees the change. Forget using the current revision; item and revision reads must stop returning its body. Verify archive instead preserves history on a separate item.
 
 ## Fault-injection and quality gates
 
