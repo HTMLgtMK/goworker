@@ -2,10 +2,10 @@ package config
 
 import "testing"
 
-func TestDefaultMemoryServiceIsDisabledAndUsesLegacyBackend(t *testing.T) {
+func TestDefaultMemoryServiceUsesServiceBackend(t *testing.T) {
 	memory := DefaultMemory()
-	if memory.Backend != "legacy" {
-		t.Fatalf("backend = %q, want legacy", memory.Backend)
+	if memory.Backend != MemoryBackendService {
+		t.Fatalf("backend = %q, want service", memory.Backend)
 	}
 	if memory.Service.Automatic {
 		t.Fatal("automatic processing enabled by default")

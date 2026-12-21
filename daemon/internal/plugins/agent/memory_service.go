@@ -25,11 +25,12 @@ type memoryWorkerLifecycle struct {
 	enabled bool
 	runner  memoryWorkerRunner
 
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	done    chan struct{}
-	err     error
-	stopped bool
+	mu       sync.Mutex
+	cancel   context.CancelFunc
+	done     chan struct{}
+	err      error
+	stopped  bool
+	requests sync.WaitGroup
 }
 
 func newMemoryWorkerLifecycle(enabled bool, runner memoryWorkerRunner) *memoryWorkerLifecycle {
@@ -61,11 +62,54 @@ func (l *memoryWorkerLifecycle) Start() error {
 	return nil
 }
 
+func (l *memoryWorkerLifecycle) RequestMemoryJob(ctx context.Context, input memory.JobTriggerInput) (memory.Job, error) {
+	l.mu.Lock()
+	requester, ok := l.runner.(interface {
+		RequestMemoryJob(context.Context, memory.JobTriggerInput) (memory.Job, error)
+	})
+	if l.stopped || !l.enabled || l.done == nil || !ok {
+		l.mu.Unlock()
+		return memory.Job{}, memory.ErrUnavailable
+	}
+	select {
+	case <-l.done:
+		l.mu.Unlock()
+		return memory.Job{}, memory.ErrUnavailable
+	default:
+	}
+	l.requests.Add(1)
+	l.mu.Unlock()
+	defer l.requests.Done()
+	return requester.RequestMemoryJob(ctx, input)
+}
+
+func (l *memoryWorkerLifecycle) RetryMemoryJob(ctx context.Context, jobID string) (memory.Job, error) {
+	l.mu.Lock()
+	requester, ok := l.runner.(interface {
+		RetryMemoryJob(context.Context, string) (memory.Job, error)
+	})
+	if l.stopped || !l.enabled || l.done == nil || !ok {
+		l.mu.Unlock()
+		return memory.Job{}, memory.ErrUnavailable
+	}
+	select {
+	case <-l.done:
+		l.mu.Unlock()
+		return memory.Job{}, memory.ErrUnavailable
+	default:
+	}
+	l.requests.Add(1)
+	l.mu.Unlock()
+	defer l.requests.Done()
+	return requester.RetryMemoryJob(ctx, jobID)
+}
+
 func (l *memoryWorkerLifecycle) Stop() error {
 	l.mu.Lock()
 	l.stopped = true
 	cancel, done := l.cancel, l.done
 	l.mu.Unlock()
+	l.requests.Wait()
 	if done == nil {
 		return nil
 	}
@@ -152,13 +196,16 @@ func (p *AgentPlugin) openServiceMemory() error {
 	memoryService, err := memory.NewService(owner, store, memory.ServiceOptions{
 		Searcher:        retriever.New(owner, store),
 		Authority:       authority,
+		JobRequester:    p,
 		ManagementGrant: authority.IssueManagementGrant(),
 	})
 	if err != nil {
 		return fmt.Errorf("agent: create memory service: %w", err)
 	}
 	if p.memoryAuthority.OwnerID() == "" {
-		if err := p.BindMemoryAuthority(authority, p.memoryAutomaticMode, nil); err != nil {
+		p.memoryEvidenceSignalQueue = make(chan memory.EvidenceSignal, 128)
+		p.memoryEvidenceSignals = p.memoryEvidenceSignalQueue
+		if err := p.BindMemoryAuthority(authority, p.memoryAutomaticMode, p.memoryEvidenceSignals); err != nil {
 			return fmt.Errorf("agent: bind memory authority: %w", err)
 		}
 	} else if p.memoryAuthority.OwnerID() != owner {

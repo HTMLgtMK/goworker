@@ -24,8 +24,12 @@ import (
 // 快照必须由调用方提供（/new 的同步固化在清 STM 前已取好旧会话快照）。
 // cfg 由调用方传入：所有触发点都在主 goroutine 串行执行，传 s.deps.Config 安全。
 // 串行化在 Client 内完成：后到的固化必然看到前一个已落库的结果。
+func serviceMemoryBackend(cfg *runtimeconfig.Config) bool {
+	return cfg != nil && cfg.Memory.Backend == runtimeconfig.MemoryBackendService
+}
+
 func (s *Session) checkpoint(ctx context.Context, conv []core.Message, cfg *runtimeconfig.Config) (*memory.AppliedSummary, error) {
-	if s.deps.Memory == nil || len(conv) == 0 {
+	if s.deps.Memory == nil || len(conv) == 0 || serviceMemoryBackend(cfg) {
 		return nil, nil
 	}
 	if cfg == nil {
@@ -60,7 +64,7 @@ func publishStage(cb RunCallbacks, label string) {
 // 结果经 cb.Write 回显。仅可在主 goroutine 调用（读共享配置 s.deps.Config）。
 // ctx 取消（用户 Esc）时固化中断，历史仅存 STM，返回前回显警告。
 func (s *Session) CheckpointSync(ctx context.Context, conv []core.Message, cb RunCallbacks) {
-	if s.deps.Memory == nil || len(conv) == 0 {
+	if s.deps.Memory == nil || len(conv) == 0 || serviceMemoryBackend(s.configSnapshot()) {
 		return
 	}
 	publishStage(cb, "固化旧会话记忆")

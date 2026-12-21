@@ -16,6 +16,8 @@ var (
 	ErrNotFound         = errors.New("memory: not found")
 	ErrConflict         = errors.New("memory: revision conflict")
 	ErrClosed           = errors.New("memory: service closed")
+	ErrUnavailable      = errors.New("memory: management store is unavailable")
+	ErrQueueFull        = errors.New("memory: job queue is full")
 )
 
 type OwnerID string
@@ -127,6 +129,114 @@ type EvidenceRef struct {
 	MessageID   string    `json:"message_id"`
 	HeadOffset  int64     `json:"head_offset"`
 	PublishedAt time.Time `json:"published_at"`
+}
+
+type JobKind string
+
+type JobStatus string
+
+const (
+	JobExtract       JobKind = "extract"
+	JobConsolidate   JobKind = "consolidate"
+	JobManualTrigger JobKind = "manual_trigger"
+)
+
+const (
+	JobQueued    JobStatus = "queued"
+	JobRunning   JobStatus = "running"
+	JobRetryWait JobStatus = "retry_wait"
+	JobSucceeded JobStatus = "succeeded"
+	JobFailed    JobStatus = "failed"
+	JobCancelled JobStatus = "cancelled"
+)
+
+type Job struct {
+	ID          string    `json:"id"`
+	Kind        JobKind   `json:"kind"`
+	Status      JobStatus `json:"status"`
+	Attempts    int       `json:"attempts"`
+	RetryAt     time.Time `json:"retry_at,omitempty"`
+	UsageTokens int       `json:"usage_tokens"`
+	ReasonCode  string    `json:"reason_code,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type JobTriggerInput struct {
+	Kind      JobKind `json:"kind"`
+	SessionID string  `json:"session_id,omitempty"`
+	BatchID   string  `json:"batch_id,omitempty"`
+}
+
+type JobQuery struct {
+	Kind    JobKind   `json:"kind,omitempty"`
+	Status  JobStatus `json:"status,omitempty"`
+	AfterID string    `json:"after_id,omitempty"`
+	Limit   int       `json:"limit,omitempty"`
+}
+
+type Stats struct {
+	CategoryCounts map[Category]int `json:"category_counts"`
+	Backlog        int              `json:"backlog"`
+	OpenConflicts  int              `json:"open_conflicts"`
+	FailedJobs     int              `json:"failed_jobs"`
+	UsageTokens    int              `json:"usage_tokens"`
+	OldestBacklog  *time.Time       `json:"oldest_backlog,omitempty"`
+}
+
+type ConflictStatus string
+
+const (
+	ConflictOpen      ConflictStatus = "open"
+	ConflictResolved  ConflictStatus = "resolved"
+	ConflictDismissed ConflictStatus = "dismissed"
+)
+
+type ConflictResolution string
+
+const (
+	ConflictKeepExisting    ConflictResolution = "KEEP_EXISTING"
+	ConflictAcceptCandidate ConflictResolution = "ACCEPT_CANDIDATE"
+	ConflictMerge           ConflictResolution = "MERGE"
+	ConflictDismiss         ConflictResolution = "DISMISS"
+)
+
+type Conflict struct {
+	ID                     string             `json:"id"`
+	CandidateID            string             `json:"candidate_id"`
+	TargetID               ItemID             `json:"target_id,omitempty"`
+	ExpectedTargetRevision Revision           `json:"expected_target_revision,omitempty"`
+	SourceRefs             []EvidenceRef      `json:"source_refs,omitempty"`
+	ReasonCode             string             `json:"reason_code"`
+	Status                 ConflictStatus     `json:"status"`
+	Resolution             ConflictResolution `json:"resolution,omitempty"`
+	Revision               Revision           `json:"revision"`
+	CreatedAt              time.Time          `json:"created_at"`
+	UpdatedAt              time.Time          `json:"updated_at"`
+}
+
+type ConflictQuery struct {
+	Status  ConflictStatus `json:"status,omitempty"`
+	AfterID string         `json:"after_id,omitempty"`
+	Limit   int            `json:"limit,omitempty"`
+}
+
+type ResolveConflictInput struct {
+	ConflictID               string             `json:"conflict_id"`
+	ExpectedConflictRevision Revision           `json:"expected_conflict_revision"`
+	ExpectedTargetRevision   Revision           `json:"expected_target_revision,omitempty"`
+	Resolution               ConflictResolution `json:"resolution"`
+	Input                    *ManualInput       `json:"input,omitempty"`
+}
+
+type RevisionQuery struct {
+	After Revision `json:"after,omitempty"`
+	Limit int      `json:"limit,omitempty"`
+}
+
+type RevisionPage struct {
+	Items      []Item
+	NextCursor string
 }
 
 type Item struct {

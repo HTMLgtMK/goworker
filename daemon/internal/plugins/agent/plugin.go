@@ -78,20 +78,22 @@ type AgentPlugin struct {
 	reviewerLimiter         *runtimereviewer.Limiter
 	// repo caches one store instance per session across boundaries. It is initialized during
 	// Init before concurrent readers exist; nil means persistence is disabled.
-	repo                   *session.Repository
-	aiSessions             *aisession.SessionManager
-	aiSessionMu            sync.Mutex
-	runRecovery            interruptedRunMarker
-	skills                 []skills.Skill        // Init 时加载的 skill 清单，注册为 skill_* 工具
-	mcpClients             map[string]mcp.Client // server name → 连接，Stop 时统一关闭
-	mcpTools               []core.Tool           // 从已连接 server 拉取的工具（静态，collectTools 复用）
-	memory                 *memory.Client        // 记忆组件（MTM+LTM），Init 打开 / Stop 关闭；nil = 禁用
-	memoryProfile          pluginregistry.MemoryProfile
-	memoryStore            *memorysqlite.Store
-	memoryService          memory.Service
-	memoryAuthority        memory.Authority
-	memoryAutomaticEnabled func() bool
-	memoryEvidenceSignals  chan<- memory.EvidenceSignal
+	repo                      *session.Repository
+	aiSessions                *aisession.SessionManager
+	aiSessionMu               sync.Mutex
+	runRecovery               interruptedRunMarker
+	skills                    []skills.Skill        // Init 时加载的 skill 清单，注册为 skill_* 工具
+	mcpClients                map[string]mcp.Client // server name → 连接，Stop 时统一关闭
+	mcpTools                  []core.Tool           // 从已连接 server 拉取的工具（静态，collectTools 复用）
+	memory                    *memory.Client        // 记忆组件（MTM+LTM），Init 打开 / Stop 关闭；nil = 禁用
+	memoryProfile             pluginregistry.MemoryProfile
+	memoryStore               *memorysqlite.Store
+	memoryService             memory.Service
+	memoryWorker              *memoryWorkerLifecycle
+	memoryAuthority           memory.Authority
+	memoryAutomaticEnabled    func() bool
+	memoryEvidenceSignals     chan<- memory.EvidenceSignal
+	memoryEvidenceSignalQueue chan memory.EvidenceSignal
 
 	// mu 只保护 activeTransportSession:ACP 提交方经 session/new|load 声明的会话
 	// cwd 已随状态绑定收口下沉到当前 runtime(SessionRuntime.cwd/cwdErr,
@@ -378,8 +380,15 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	defer func() {
 		if !ok {
 			p.closeMCP()
+			if p.memory != nil {
+				_ = p.memory.Close()
+			}
 			if p.memoryStore != nil {
 				_ = p.memoryStore.Close()
+			}
+			if p.repo != nil {
+				_ = p.repo.Close()
+				p.repo = nil
 			}
 			if h.UnregisterCapability != nil {
 				h.UnregisterCapability(model.SessionSourceCapability)
@@ -510,6 +519,9 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	// 开始 session-independent initialization: load skills, connect MCP servers, fetch tools,
 	// and publish the instruction snapshot. Session creation waits for an explicit frontend boundary.
 	p.startSession()
+	if err := p.initializeMemoryWorker(); err != nil {
+		return err
+	}
 
 	// 未匹配的任何命令都转发给 agent 处理。
 	h.SetFallbackHandler(p.handleAgent)
@@ -536,14 +548,15 @@ func (p *AgentPlugin) Start() error {
 		return nil
 	}
 	p.sessionCleanupStarted = true
-	if p.repo == nil {
-		return nil
+	if p.repo != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		p.sessionCleanupCancel = cancel
+		p.sessionCleanupWG.Add(1)
+		go p.runSessionCleanup(ctx)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	p.sessionCleanupCancel = cancel
-	p.sessionCleanupWG.Add(1)
-	go p.runSessionCleanup(ctx)
+	if p.memoryWorker != nil {
+		return p.memoryWorker.Start()
+	}
 	return nil
 }
 
@@ -572,6 +585,11 @@ func (p *AgentPlugin) Stop() error {
 	// 维护请求可能仍在 Session Gate 前排队；等它们完整返回后才可关闭其访问的
 	// MCP、memory、store 与 repo 句柄。
 	p.inFlight.wait()
+	if p.memoryWorker != nil {
+		if err := p.memoryWorker.Stop(); err != nil {
+			slog.Warn("memory worker stop failed", "err", err)
+		}
+	}
 	// Session lifecycle mutations are drained before freezing the shared identity manager.
 	if p.aiSessions != nil {
 		p.aiSessions.Close()
@@ -784,12 +802,13 @@ func (p *AgentPlugin) startSession() {
 			}
 			return p.cfg
 		},
-		ValidateCWD:  p.validateSessionCWDWithConfig,
-		AuditDir:     p.paths.AuditDir,
-		Memory:       p.memory,
-		MemoryReader: p.memoryService,
-		MemoryScope:  memory.Scope{Kind: memory.ScopeGlobal},
-		Instruction:  resources.instruction,
+		ValidateCWD:     p.validateSessionCWDWithConfig,
+		AuditDir:        p.paths.AuditDir,
+		Memory:          p.memory,
+		MemoryReader:    p.memoryService,
+		MemoryScope:     memory.Scope{Kind: memory.ScopeGlobal},
+		EvidenceSignals: p.memoryEvidenceSignals,
+		Instruction:     resources.instruction,
 		CollectTools: func(cfg *sandbox.Config, options runtimeagent.ToolCollectionOptions) []core.Tool {
 			return p.collectToolsWithResources(cfg, resources, options)
 		},

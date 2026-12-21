@@ -14,6 +14,7 @@ import (
 )
 
 var ErrConsolidationReplayMismatch = errors.New("sqlite: consolidation replay does not match committed request")
+var errForgottenIdentity = errors.New("sqlite: canonical identity is fenced by forget")
 
 type ConsolidationReason string
 
@@ -747,6 +748,11 @@ func applyConsolidationDecision(ctx context.Context, tx *sql.Tx, owner memory.Ow
 	default:
 		err = fmt.Errorf("sqlite: unsupported consolidation operation: %w", memory.ErrInvalid)
 	}
+	if errors.Is(err, errForgottenIdentity) {
+		err = nil
+		decision.Operation = ConsolidationInvalid
+		decision.ReasonCode = ConsolidationReason("forgotten_identity")
+	}
 	if err != nil {
 		return err
 	}
@@ -814,6 +820,16 @@ func persistConsolidationCreate(ctx context.Context, tx *sql.Tx, owner memory.Ow
 func ensureConsolidationCreateAvailable(ctx context.Context, tx *sql.Tx, item memory.Item, now time.Time) error {
 	if item.Key == "" {
 		return nil
+	}
+	identityKey := forgetIdentityKey(item.Owner, item.Scope, item.Category, item.Key, string(item.ID))
+	var reauthorized int
+	err := tx.QueryRowContext(ctx, `SELECT reauthorized FROM memory_forget_fences WHERE owner_id = ? AND identity_key = ? AND scope_kind = ? AND scope_id = ? AND category = ?`,
+		string(item.Owner), identityKey, string(item.Scope.Kind), item.Scope.ID, string(item.Category)).Scan(&reauthorized)
+	if err == nil && reauthorized == 0 {
+		return errForgottenIdentity
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("sqlite: check forgotten identity fence: %w", err)
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT owner_id, item_id, legacy_id, source_type, canonical_key, category, scope_kind, scope_id, content, value_json, tags_json, status, locked, revision, provenance_json, created_at, updated_at, valid_until
 		FROM memory_items WHERE owner_id = ? AND scope_kind = ? AND scope_id = ? AND category = ? AND canonical_key = ?

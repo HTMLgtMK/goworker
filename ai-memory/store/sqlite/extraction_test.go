@@ -31,6 +31,52 @@ func TestCompleteExtractionRejectsInvalidRequest(t *testing.T) {
 	}
 }
 
+func TestQueueExtractionPersistsSnapshotAndDeduplicates(t *testing.T) {
+	store := newTransactionTestStore(t)
+	ctx := context.Background()
+	generation, err := store.MarkDirty(ctx, "session-queued", "incarnation-queued", "branch-queued", 24, "explicit")
+	if err != nil {
+		t.Fatalf("mark session dirty: %v", err)
+	}
+	queue := ExtractionQueue{
+		JobID: "extract-queued", SessionID: "session-queued", Incarnation: "incarnation-queued",
+		Generation: generation, Evidence: []EvidenceRef{{MessageID: "message-queued", HeadOffset: 24}},
+		MaxAttempts: 2, MaxQueued: 1,
+	}
+	if err := store.QueueExtraction(ctx, queue); err != nil {
+		t.Fatalf("queue extraction: %v", err)
+	}
+	if err := store.QueueExtraction(ctx, queue); err != nil {
+		t.Fatalf("deduplicate queued extraction: %v", err)
+	}
+	secondGeneration, err := store.MarkDirty(ctx, "session-queued-2", "incarnation-queued-2", "branch-queued-2", 30, "explicit")
+	if err != nil {
+		t.Fatalf("mark second session dirty: %v", err)
+	}
+	if err := store.QueueExtraction(ctx, ExtractionQueue{
+		JobID: "extract-queued-2", SessionID: "session-queued-2", Incarnation: "incarnation-queued-2",
+		Generation: secondGeneration, Evidence: []EvidenceRef{{MessageID: "message-queued-2", HeadOffset: 30}},
+		MaxAttempts: 2, MaxQueued: 1,
+	}); !errors.Is(err, ErrExtractionQueueFull) {
+		t.Fatalf("queue over capacity error = %v; want ErrExtractionQueueFull", err)
+	}
+	job, err := store.GetJob(ctx, queue.JobID)
+	if err != nil {
+		t.Fatalf("read queued job: %v", err)
+	}
+	if job.Kind != memory.JobExtract || job.Status != memory.JobQueued || job.Attempts != 0 {
+		t.Fatalf("queued job = %+v; want extract/queued/0", job)
+	}
+	progress, err := store.ExtractionProgress(ctx, queue.SessionID, queue.Incarnation)
+	if err != nil || progress.ReservedBatchID != queue.JobID {
+		t.Fatalf("queued extraction reservation = %+v, %v; want %q", progress, err, queue.JobID)
+	}
+	jobs, err := store.RecoverableExtractions(ctx, time.Now())
+	if err != nil || len(jobs) != 1 || jobs[0].JobID != queue.JobID || jobs[0].Evidence[0].MessageID != "message-queued" {
+		t.Fatalf("recoverable queued jobs = %+v, %v", jobs, err)
+	}
+}
+
 func TestCompleteExtractionAcknowledgesSuccessfulEmptyResult(t *testing.T) {
 	store := newTransactionTestStore(t)
 	ctx := context.Background()

@@ -9,6 +9,16 @@ import (
 	"testing"
 )
 
+func TestDefaultUsesServiceMemoryBackend(t *testing.T) {
+	cfg := Default()
+	if cfg.Memory.Backend != "service" {
+		t.Fatalf("default memory backend = %q, want service", cfg.Memory.Backend)
+	}
+	if cfg.Memory.Service.Automatic || cfg.Memory.Service.HTTP.Enabled {
+		t.Fatalf("default service automation or HTTP enabled: %+v", cfg.Memory.Service)
+	}
+}
+
 func TestLoadMemoryServiceDefaultsAndYAMLOverrides(t *testing.T) {
 	t.Setenv("GOWORKER_CONFIG_DIR", filepath.Join(t.TempDir(), "profile"))
 	path := filepath.Join(t.TempDir(), "config.yaml")

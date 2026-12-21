@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,9 +13,10 @@ import (
 )
 
 var (
-	ErrDailyQuotaExceeded = errors.New("sqlite: daily extraction quota exceeded")
-	ErrRetryNotDue        = errors.New("sqlite: extraction retry is not due")
-	ErrEvidenceRevoked    = errors.New("sqlite: extraction evidence was revoked")
+	ErrDailyQuotaExceeded  = errors.New("sqlite: daily extraction quota exceeded")
+	ErrRetryNotDue         = errors.New("sqlite: extraction retry is not due")
+	ErrEvidenceRevoked     = errors.New("sqlite: extraction evidence was revoked")
+	ErrExtractionQueueFull = errors.New("sqlite: extraction queue is full")
 )
 
 type EvidenceRef struct {
@@ -36,6 +38,16 @@ type ExtractionReservation struct {
 	MaxAttempts  int
 	DailyQuota   int
 	BudgetTokens int
+}
+
+type ExtractionQueue struct {
+	JobID       string
+	SessionID   string
+	Incarnation string
+	Generation  int64
+	Evidence    []EvidenceRef
+	MaxAttempts int
+	MaxQueued   int
 }
 
 type ExtractionCompletion struct {
@@ -97,6 +109,90 @@ func (s *Store) MarkDirty(ctx context.Context, sessionID, incarnation, branchID 
 		return 0, fmt.Errorf("sqlite: mark extraction dirty: %w", err)
 	}
 	return generation, nil
+}
+
+func (s *Store) QueueExtraction(ctx context.Context, queue ExtractionQueue) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if queue.JobID == "" || queue.SessionID == "" || queue.Incarnation == "" || queue.Generation < 1 || len(queue.Evidence) == 0 || queue.MaxAttempts < 1 || queue.MaxQueued < 1 {
+		return fmt.Errorf("sqlite: invalid extraction queue request: %w", memory.ErrInvalid)
+	}
+	snapshotJSON, err := json.Marshal(extractionSnapshot{
+		SessionID: queue.SessionID, Incarnation: queue.Incarnation, Generation: queue.Generation,
+		Evidence: queue.Evidence, MaxAttempts: queue.MaxAttempts,
+	})
+	if err != nil {
+		return fmt.Errorf("sqlite: encode queued extraction snapshot: %w", err)
+	}
+	now := time.Now().UTC().Unix()
+	return s.writeTx(ctx, func(tx *sql.Tx) error {
+		var generation int64
+		if err := tx.QueryRowContext(ctx, `SELECT generation FROM memory_dirty_sessions WHERE owner_id = ? AND session_id = ? AND incarnation = ?`,
+			string(s.ownerID), queue.SessionID, queue.Incarnation).Scan(&generation); err != nil {
+			return fmt.Errorf("sqlite: read queued extraction generation: %w", err)
+		}
+		if generation != queue.Generation {
+			return fmt.Errorf("sqlite: queued extraction generation changed: %w", memory.ErrConflict)
+		}
+		for _, ref := range queue.Evidence {
+			var revoked int
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_revoked_evidence WHERE owner_id = ? AND session_id = ? AND incarnation = ? AND message_id = ? AND head_offset = ?)`,
+				string(s.ownerID), queue.SessionID, queue.Incarnation, ref.MessageID, ref.HeadOffset).Scan(&revoked); err != nil {
+				return fmt.Errorf("sqlite: check queued extraction evidence: %w", err)
+			}
+			if revoked != 0 {
+				return ErrEvidenceRevoked
+			}
+		}
+		var reserved string
+		err := tx.QueryRowContext(ctx, `SELECT reserved_batch_id FROM memory_extraction_progress WHERE owner_id = ? AND session_id = ? AND incarnation = ?`,
+			string(s.ownerID), queue.SessionID, queue.Incarnation).Scan(&reserved)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("sqlite: read queued extraction reservation: %w", err)
+		}
+		if err == nil && reserved != "" {
+			if reserved == queue.JobID {
+				return nil
+			}
+			return fmt.Errorf("sqlite: another extraction is reserved: %w", memory.ErrConflict)
+		}
+		var existingKind, existingStatus string
+		var existingSnapshot []byte
+		err = tx.QueryRowContext(ctx, `SELECT kind, status, evidence_snapshot_json FROM memory_jobs WHERE owner_id = ? AND job_id = ?`,
+			string(s.ownerID), queue.JobID).Scan(&existingKind, &existingStatus, &existingSnapshot)
+		if err == nil {
+			if existingKind == string(memory.JobExtract) && (existingStatus == string(memory.JobQueued) || existingStatus == string(memory.JobRunning) || existingStatus == string(memory.JobRetryWait)) && bytes.Equal(existingSnapshot, snapshotJSON) {
+				return fmt.Errorf("sqlite: queued extraction lost its progress reservation: %w", memory.ErrConflict)
+			}
+			return fmt.Errorf("sqlite: extraction job ID already exists: %w", memory.ErrConflict)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("sqlite: inspect queued extraction: %w", err)
+		}
+		var pending int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_jobs WHERE owner_id = ? AND kind = 'extract' AND status IN ('queued', 'running', 'retry_wait')`, string(s.ownerID)).Scan(&pending); err != nil {
+			return fmt.Errorf("sqlite: count queued extractions: %w", err)
+		}
+		if pending >= queue.MaxQueued {
+			return ErrExtractionQueueFull
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO memory_jobs
+			(owner_id, job_id, kind, status, attempts, evidence_snapshot_json, budget_reserved, retry_at, created_at, updated_at)
+			VALUES (?, ?, 'extract', 'queued', 0, ?, 0, 0, ?, ?)`, string(s.ownerID), queue.JobID, snapshotJSON, now, now); err != nil {
+			return fmt.Errorf("sqlite: persist queued extraction: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO memory_extraction_progress
+			(owner_id, session_id, incarnation, acknowledged_refs_json, reserved_batch_id, generation, updated_at)
+			VALUES (?, ?, ?, '[]', ?, ?, ?)
+			ON CONFLICT(owner_id, session_id, incarnation) DO UPDATE SET
+			reserved_batch_id = excluded.reserved_batch_id, generation = excluded.generation, updated_at = excluded.updated_at
+			WHERE memory_extraction_progress.reserved_batch_id = ''`,
+			string(s.ownerID), queue.SessionID, queue.Incarnation, queue.JobID, queue.Generation, now); err != nil {
+			return fmt.Errorf("sqlite: reserve queued extraction: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *Store) FilterRevokedEvidence(ctx context.Context, sessionID, incarnation string, refs []EvidenceRef) ([]EvidenceRef, error) {
@@ -181,7 +277,7 @@ func (s *Store) ReserveExtraction(ctx context.Context, reservation ExtractionRes
 			if kind != "extract" {
 				return fmt.Errorf("sqlite: job ID belongs to %q job, not extraction", kind)
 			}
-			if status != "retry_wait" {
+			if status != "retry_wait" && status != "queued" {
 				return fmt.Errorf("sqlite: extraction job is not retryable")
 			}
 			if retryAt > now.Unix() {
@@ -221,7 +317,7 @@ func (s *Store) ReserveExtraction(ctx context.Context, reservation ExtractionRes
 			ON CONFLICT(owner_id, job_id) DO UPDATE SET status = 'running', attempts = memory_jobs.attempts + 1,
 			evidence_snapshot_json = excluded.evidence_snapshot_json, budget_reserved = excluded.budget_reserved,
 			retry_at = 0, updated_at = excluded.updated_at
-			WHERE memory_jobs.kind = 'extract' AND memory_jobs.status = 'retry_wait' AND memory_jobs.attempts < ?`,
+			WHERE memory_jobs.kind = 'extract' AND memory_jobs.status IN ('retry_wait', 'queued') AND memory_jobs.attempts < ?`,
 			string(s.ownerID), reservation.JobID, snapshotJSON, reservation.BudgetTokens, attemptTime.Unix(), attemptTime.Unix(), reservation.MaxAttempts)
 		if err != nil {
 			return fmt.Errorf("sqlite: reserve extraction job: %w", err)

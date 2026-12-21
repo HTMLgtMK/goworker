@@ -10,6 +10,38 @@ import (
 	"github.com/tinguo/goworker/ai-memory/store/sqlite"
 )
 
+func TestSchedulerQueuesDurableExtractionWithoutInlineProvider(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir()+"/memory.sqlite", "owner-scheduler-test")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	provider := &fakeExtractor{result: Result{Candidates: []Candidate{{ID: "candidate-queued"}}}}
+	worker := New(store, &fakeEvidenceReader{}, provider, Config{MaxAttempts: 2, MaxJobsPerRun: 1, DailyTokenQuota: 100})
+	snapshot := Snapshot{
+		SessionID: "session-explicit", Incarnation: "incarnation-explicit", BranchID: "branch-explicit",
+		HeadOffset: 36, Trigger: "explicit", Refs: []EvidenceRef{{MessageID: "message-explicit", HeadOffset: 36}},
+	}
+	jobID, err := worker.QueueExtraction(context.Background(), snapshot)
+	if err != nil {
+		t.Fatalf("queue explicit extraction: %v", err)
+	}
+	if provider.calls != 0 {
+		t.Fatalf("provider calls during durable enqueue = %d, want 0", provider.calls)
+	}
+	job, err := store.GetJob(context.Background(), jobID)
+	if err != nil || job.Status != memory.JobQueued {
+		t.Fatalf("persisted job = %+v, %v; want queued", job, err)
+	}
+	if err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("process queued extraction: %v", err)
+	}
+	job, err = store.GetJob(context.Background(), jobID)
+	if err != nil || job.Status != memory.JobSucceeded || provider.calls != 1 {
+		t.Fatalf("processed job = %+v, %v; provider calls=%d", job, err, provider.calls)
+	}
+}
+
 func TestSchedulerRecoversSessionWithoutHint(t *testing.T) {
 	store, err := sqlite.Open(t.TempDir()+"/memory.sqlite", "owner-scheduler-test")
 	if err != nil {
@@ -531,4 +563,259 @@ type fakeConsolidator struct {
 func (p *fakeConsolidator) RunConsolidation(_ context.Context, job sqlite.ConsolidationJob) error {
 	p.jobs = append(p.jobs, job)
 	return p.err
+}
+
+func TestSchedulerRunContinuesAfterReconciliationErrorUntilCancelled(t *testing.T) {
+	readErr := errors.New("reader unavailable")
+	reader := &failingEvidenceReader{called: make(chan struct{}, 1), err: readErr}
+	store, err := sqlite.Open(t.TempDir()+"/memory.sqlite", "owner-scheduler-test")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	worker := New(store, reader, &fakeExtractor{}, Config{ReconcileInterval: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- worker.Run(ctx) }()
+	select {
+	case <-reader.called:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("scheduler did not attempt reconciliation")
+	}
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled after reconciliation failure", err)
+	}
+}
+
+func TestSchedulerProcessQueuedExtractionRecordsProviderFailure(t *testing.T) {
+	providerErr := errors.New("provider failed")
+	var failedReason string
+	var retryAt time.Time
+	store := &schedulerStoreStub{
+		reserveExtraction: func(context.Context, sqlite.ExtractionReservation, time.Time) error { return nil },
+		failExtraction: func(_ context.Context, _ string, reason string, _ int, _ time.Time, at time.Time) error {
+			failedReason = reason
+			retryAt = at
+			return nil
+		},
+	}
+	provider := &fakeExtractor{err: providerErr}
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	worker := &Scheduler{
+		store: store, extractor: provider,
+		config: Config{MaxAttempts: 2, DailyTokenQuota: 20, MaxTokensPerJob: 10,
+			RetryBaseDelay: time.Second, RetryMaxDelay: 4 * time.Second, Now: func() time.Time { return now }},
+	}
+	job := sqlite.ExtractionJob{
+		JobID: "job", SessionID: "session", Incarnation: "incarnation", Generation: 2,
+		Evidence: []sqlite.EvidenceRef{{MessageID: "message", HeadOffset: 8}}, MaxAttempts: 2,
+	}
+	started, err := worker.processQueuedExtraction(context.Background(), job, now)
+	if !started || !errors.Is(err, providerErr) || provider.calls != 1 {
+		t.Fatalf("processQueuedExtraction() = (%t, %v), calls=%d; want started with provider error", started, err, provider.calls)
+	}
+	if failedReason != "provider_error" || !retryAt.Equal(now.Add(time.Second)) {
+		t.Fatalf("recorded failure = (%q, %s); want provider_error at %s", failedReason, retryAt, now.Add(time.Second))
+	}
+}
+
+type failingEvidenceReader struct {
+	called chan struct{}
+	err    error
+}
+
+func (r *failingEvidenceReader) ListEligible(context.Context) ([]Snapshot, error) {
+	select {
+	case r.called <- struct{}{}:
+	default:
+	}
+	return nil, r.err
+}
+
+type schedulerStoreStub struct {
+	extractionStore
+	markDirty          func(context.Context, string, string, string, int64, string) (int64, error)
+	queueExtraction    func(context.Context, sqlite.ExtractionQueue) error
+	extractionProgress func(context.Context, string, string) (sqlite.ExtractionProgress, error)
+	filterRevoked      func(context.Context, string, string, []sqlite.EvidenceRef) ([]sqlite.EvidenceRef, error)
+	reserveExtraction  func(context.Context, sqlite.ExtractionReservation, time.Time) error
+	completeExtraction func(context.Context, sqlite.ExtractionCompletion) error
+	failExtraction     func(context.Context, string, string, int, time.Time, time.Time) error
+}
+
+func (s *schedulerStoreStub) MarkDirty(ctx context.Context, sessionID, incarnation, branchID string, headOffset int64, trigger string) (int64, error) {
+	return s.markDirty(ctx, sessionID, incarnation, branchID, headOffset, trigger)
+}
+
+func (s *schedulerStoreStub) QueueExtraction(ctx context.Context, queue sqlite.ExtractionQueue) error {
+	return s.queueExtraction(ctx, queue)
+}
+
+func (s *schedulerStoreStub) ExtractionProgress(ctx context.Context, sessionID, incarnation string) (sqlite.ExtractionProgress, error) {
+	return s.extractionProgress(ctx, sessionID, incarnation)
+}
+
+func (s *schedulerStoreStub) FilterRevokedEvidence(ctx context.Context, sessionID, incarnation string, refs []sqlite.EvidenceRef) ([]sqlite.EvidenceRef, error) {
+	return s.filterRevoked(ctx, sessionID, incarnation, refs)
+}
+
+func (s *schedulerStoreStub) ReserveExtraction(ctx context.Context, reservation sqlite.ExtractionReservation, now time.Time) error {
+	return s.reserveExtraction(ctx, reservation, now)
+}
+
+func (s *schedulerStoreStub) CompleteExtraction(ctx context.Context, completion sqlite.ExtractionCompletion) error {
+	return s.completeExtraction(ctx, completion)
+}
+
+func (s *schedulerStoreStub) FailExtraction(ctx context.Context, jobID, reason string, attemptLimit int, now, retryAt time.Time) error {
+	return s.failExtraction(ctx, jobID, reason, attemptLimit, now, retryAt)
+}
+
+func TestSchedulerQueueExtractionRejectsInvalidAndEmptySnapshots(t *testing.T) {
+	worker := &Scheduler{}
+	for _, tc := range []struct {
+		name     string
+		snapshot Snapshot
+		wantErr  error
+	}{
+		{name: "missing identity", snapshot: Snapshot{HeadOffset: 1}, wantErr: memory.ErrInvalid},
+		{name: "negative head offset", snapshot: Snapshot{SessionID: "s", Incarnation: "i", BranchID: "b", HeadOffset: -1}, wantErr: memory.ErrInvalid},
+		{name: "no evidence", snapshot: Snapshot{SessionID: "s", Incarnation: "i", BranchID: "b"}, wantErr: memory.ErrNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := worker.QueueExtraction(context.Background(), tc.snapshot); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("QueueExtraction() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSchedulerQueueExtractionReportsPersistenceFailures(t *testing.T) {
+	snapshot := Snapshot{
+		SessionID: "session", Incarnation: "incarnation", BranchID: "branch", HeadOffset: 8,
+		Refs: []EvidenceRef{{MessageID: "message", HeadOffset: 8}},
+	}
+	storeErr := errors.New("store failed")
+	baseStore := func() *schedulerStoreStub {
+		return &schedulerStoreStub{
+			markDirty: func(context.Context, string, string, string, int64, string) (int64, error) { return 3, nil },
+			extractionProgress: func(context.Context, string, string) (sqlite.ExtractionProgress, error) {
+				return sqlite.ExtractionProgress{}, nil
+			},
+			filterRevoked: func(_ context.Context, _, _ string, refs []sqlite.EvidenceRef) ([]sqlite.EvidenceRef, error) {
+				return refs, nil
+			},
+			queueExtraction: func(context.Context, sqlite.ExtractionQueue) error { return nil },
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		configure func(*schedulerStoreStub)
+		wantErr   error
+	}{
+		{
+			name: "mark dirty",
+			configure: func(store *schedulerStoreStub) {
+				store.markDirty = func(context.Context, string, string, string, int64, string) (int64, error) { return 0, storeErr }
+			},
+			wantErr: storeErr,
+		},
+		{
+			name: "read progress",
+			configure: func(store *schedulerStoreStub) {
+				store.extractionProgress = func(context.Context, string, string) (sqlite.ExtractionProgress, error) {
+					return sqlite.ExtractionProgress{}, storeErr
+				}
+			},
+			wantErr: storeErr,
+		},
+		{
+			name: "filter revoked evidence",
+			configure: func(store *schedulerStoreStub) {
+				store.filterRevoked = func(context.Context, string, string, []sqlite.EvidenceRef) ([]sqlite.EvidenceRef, error) {
+					return nil, storeErr
+				}
+			},
+			wantErr: storeErr,
+		},
+		{
+			name: "all evidence acknowledged or revoked",
+			configure: func(store *schedulerStoreStub) {
+				store.filterRevoked = func(context.Context, string, string, []sqlite.EvidenceRef) ([]sqlite.EvidenceRef, error) {
+					return nil, nil
+				}
+			},
+			wantErr: memory.ErrNotFound,
+		},
+		{
+			name: "queue full",
+			configure: func(store *schedulerStoreStub) {
+				store.queueExtraction = func(context.Context, sqlite.ExtractionQueue) error { return sqlite.ErrExtractionQueueFull }
+			},
+			wantErr: memory.ErrQueueFull,
+		},
+		{
+			name: "queue persistence failure",
+			configure: func(store *schedulerStoreStub) {
+				store.queueExtraction = func(context.Context, sqlite.ExtractionQueue) error { return storeErr }
+			},
+			wantErr: storeErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := baseStore()
+			tc.configure(store)
+			worker := &Scheduler{store: store, config: Config{MaxAttempts: 2}, hints: make(chan struct{}, 1)}
+			if _, err := worker.QueueExtraction(context.Background(), snapshot); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("QueueExtraction() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSchedulerProcessQueuedExtractionHandlesReserveAndCompletionPaths(t *testing.T) {
+	storeErr := errors.New("store failed")
+	job := sqlite.ExtractionJob{
+		JobID: "job", SessionID: "session", Incarnation: "incarnation", Generation: 2,
+		Evidence: []sqlite.EvidenceRef{{MessageID: "message", HeadOffset: 8}}, MaxAttempts: 2,
+	}
+	for _, tc := range []struct {
+		name        string
+		reserveErr  error
+		completeErr error
+		wantStarted bool
+		wantErr     error
+		wantCalls   int
+	}{
+		{name: "reservation conflict is skipped", reserveErr: memory.ErrConflict},
+		{name: "reservation failure is returned", reserveErr: storeErr, wantErr: storeErr},
+		{name: "completion failure is returned", completeErr: storeErr, wantStarted: true, wantErr: storeErr, wantCalls: 1},
+		{name: "completes successfully", wantStarted: true, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &fakeExtractor{result: Result{Candidates: []Candidate{{ID: "candidate"}}}}
+			store := &schedulerStoreStub{
+				reserveExtraction:  func(context.Context, sqlite.ExtractionReservation, time.Time) error { return tc.reserveErr },
+				completeExtraction: func(context.Context, sqlite.ExtractionCompletion) error { return tc.completeErr },
+			}
+			worker := &Scheduler{store: store, extractor: provider, config: Config{MaxAttempts: 3, DailyTokenQuota: 20, MaxTokensPerJob: 10}}
+			started, err := worker.processQueuedExtraction(context.Background(), job, time.Now())
+			if started != tc.wantStarted || provider.calls != tc.wantCalls || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("processQueuedExtraction() = (%t, %v), calls=%d; want (%t, %v), calls=%d", started, err, provider.calls, tc.wantStarted, tc.wantErr, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestSchedulerRetryDelayCapsBeforeDoubling(t *testing.T) {
+	worker := &Scheduler{config: Config{RetryBaseDelay: 3 * time.Second, RetryMaxDelay: 5 * time.Second}}
+	if got := worker.retryDelay(2); got != 5*time.Second {
+		t.Fatalf("retryDelay(2) = %s, want 5s", got)
+	}
+	worker.config = Config{RetryBaseDelay: 10 * time.Second, RetryMaxDelay: 5 * time.Second}
+	if got := worker.retryDelay(2); got != 5*time.Second {
+		t.Fatalf("retryDelay(2) with an over-cap base = %s, want 5s", got)
+	}
 }
