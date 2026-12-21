@@ -192,7 +192,7 @@ Memory (`ai-memory/`):
 Optional OpenTelemetry traces and metrics (Run, LLM, Tool, ACP, device RPC) with local Grafana dashboards. Disabled by default. See [OpenTelemetry V1](docs/observability-v1.md).
 ### MemoryService rollout and restore
 
-The shipped configuration defaults to `memory.backend: service` for owner-bound local SQLite storage. Manual memory operations are available; background extraction/consolidation and the local HTTP socket remain disabled by default. Enabling either requires explicit configuration and the authorization and recovery safeguards documented in `specs/010-memory-service/quickstart.md`.
+The shipped configuration defaults to `memory.backend: service` for owner-bound local SQLite storage. Manual memory operations are available; background extraction/consolidation and the local HTTP socket remain disabled by default. See the [MemoryService management API reference](docs/memory-service-api.md) for endpoints, parameters, and responses, and the [rollout quickstart](specs/010-memory-service/quickstart.md) for authorization and recovery safeguards.
 
 A service database is bound to one local profile owner. Do not copy `service.sqlite` into another profile or delete/change its owner manifest to work around a mismatch. For restore, stop all Goworker processes first and restore the database together with that profile's matching manifest as one consistent backup; a missing or mismatched binding must fail closed. After service cutover, switching back to legacy is not a rollback path; use a verified whole-profile backup and the documented migration procedure instead.
 
