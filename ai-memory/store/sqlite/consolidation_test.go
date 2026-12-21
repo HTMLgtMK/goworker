@@ -251,6 +251,21 @@ func TestApplyConsolidationReplansAfterForgetChange(t *testing.T) {
 func assertConsolidationRetryPending(t *testing.T, store *Store, batch consolidationTestBatch) {
 	t.Helper()
 	ctx := context.Background()
+	var status string
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM memory_candidate_batches WHERE owner_id = ? AND batch_id = ?`, string(store.ownerID), batch.batchID).Scan(&status); err != nil {
+		t.Fatalf("read candidate batch before retry: %v", err)
+	}
+	if status == "invalidated" {
+		assertJobStatus(t, store.db, batch.jobID, "cancelled")
+		progress, err := store.ExtractionProgress(ctx, batch.sessionID, batch.incarnation)
+		if err != nil {
+			t.Fatalf("read progress after forget invalidation: %v", err)
+		}
+		if progress.ReservedBatchID != "" || len(progress.Acknowledged) != 0 {
+			t.Fatalf("progress after forget invalidation = %+v; want released reservation and no acknowledgement", progress)
+		}
+		return
+	}
 	receipt, err := store.ApplyConsolidation(ctx, ConsolidationApply{
 		JobID: batch.jobID, Attempt: 1, BatchID: batch.batchID,
 		Decisions: []ConsolidationDecision{{CandidateID: batch.candidateIDs[0], Operation: ConsolidationNoop}},
@@ -343,9 +358,11 @@ func TestRecordConsolidationInputLineageRejectsRevokedSources(t *testing.T) {
 		t.Fatalf("Forget(): %v", err)
 	}
 	lineage := []ConsolidationSourceRef{{SessionID: batch.sessionID, Incarnation: batch.incarnation, MessageID: "message-consolidation-1", HeadOffset: 12}}
-	if err := store.RecordConsolidationInputLineage(ctx, batch.jobID, lineage); !errors.Is(err, ErrEvidenceRevoked) {
-		t.Fatalf("RecordConsolidationInputLineage() error = %v; want ErrEvidenceRevoked", err)
+	if err := store.RecordConsolidationInputLineage(ctx, batch.jobID, lineage); err == nil {
+		t.Fatal("RecordConsolidationInputLineage() accepted a cancelled batch after forgetting its source")
 	}
+	assertConsolidationBatchStatus(t, store.db, batch.batchID, "invalidated")
+	assertJobStatus(t, store.db, batch.jobID, "cancelled")
 }
 
 func TestPrepareConsolidationRefreshesForgetGenerationBeforeDispatch(t *testing.T) {
@@ -423,12 +440,8 @@ func TestPrepareConsolidationInvalidatesRevokedLineageBeforeDispatch(t *testing.
 	if err := store.Forget(ctx, item.ID, item.Revision); err != nil {
 		t.Fatalf("Forget(): %v", err)
 	}
-	ready, err := store.PrepareConsolidation(ctx, batch.jobID, 1, time.Now())
-	if err != nil {
-		t.Fatalf("PrepareConsolidation(): %v", err)
-	}
-	if ready {
-		t.Fatal("PrepareConsolidation() ready = true; revoked evidence must not reach provider")
+	if _, err := store.PrepareConsolidation(ctx, batch.jobID, 1, time.Now()); err == nil {
+		t.Fatal("PrepareConsolidation() accepted a batch cancelled by forget")
 	}
 	assertConsolidationBatchStatus(t, store.db, batch.batchID, "invalidated")
 	assertJobStatus(t, store.db, batch.jobID, "cancelled")

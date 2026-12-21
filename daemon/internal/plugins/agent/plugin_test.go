@@ -886,6 +886,7 @@ func TestNewRefreshesRealResourcesWithoutChangingOldSession(t *testing.T) {
 	cfg.Session.Enabled = true
 	cfg.Session.Dir = t.TempDir()
 	cfg.Memory.Enabled = true
+	cfg.Memory.Backend = runtimeconfig.MemoryBackendLegacy
 	cfg.MCP.Servers = []runtimeconfig.MCPServer{{Name: "first", Command: serverPath}}
 	paths := runtimeconfig.Paths{ConfigDir: configDir, SkillsUser: skillsDir}
 	p := NewPlugin(cfg, paths)
@@ -1474,6 +1475,7 @@ func TestHandleNew_CheckpointsConversation(t *testing.T) {
 	defer srv.Close()
 
 	cfg := runtimeconfig.Default()
+	cfg.Memory.Backend = runtimeconfig.MemoryBackendLegacy
 	provider := cfg.LLM.Providers[cfg.LLM.Current.Provider]
 	provider.Endpoint = srv.URL
 	cfg.LLM.Providers[cfg.LLM.Current.Provider] = provider
@@ -1600,6 +1602,7 @@ func TestInitLeavesCLIInDraftWithoutPersistingSession(t *testing.T) {
 
 func TestInit_OpensMemory(t *testing.T) {
 	cfg := runtimeconfig.Default()
+	cfg.Memory.Backend = runtimeconfig.MemoryBackendLegacy
 	cfg.Memory.Dir = t.TempDir()
 	hub := &model.Hub{
 		Config:             cfg,
@@ -1667,6 +1670,7 @@ func TestHandleNew_LtmExtractDisabledSkipsFacts(t *testing.T) {
 	defer srv.Close()
 
 	cfg := runtimeconfig.Default()
+	cfg.Memory.Backend = runtimeconfig.MemoryBackendLegacy
 	provider := cfg.LLM.Providers[cfg.LLM.Current.Provider]
 	provider.Endpoint = srv.URL
 	cfg.LLM.Providers[cfg.LLM.Current.Provider] = provider

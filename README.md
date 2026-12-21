@@ -7,7 +7,7 @@ A modular REPL agent terminal in Go — plugin-based, middleware-driven, LLM-rea
 Six Go modules in one workspace (`go.work`), layered as an SDK. `ai-core` / `ai-sandbox` / `ai-memory` / `ai-dispatch` are standalone, independently-releasable; `ai-runtime` aggregates core+memory+sandbox into an out-of-the-box agent for external projects; `daemon/` is the agent backend consuming `ai-runtime` — one shared assembly (`internal/app`) behind per-frontend shells (CLI `cmd/goworker`, Android `mobile/` via gobind) and the multi-agent dispatcher host (`internal/plugins/dispatcher`).
 
 ```
-ai-memory/                     ← standalone: MTM task archive + LTM facts (mem0-like), zero deps
+ai-memory/                     ← standalone: MTM task archive + LTM facts; service storage uses embedded SQLite
 ai-sandbox/                    ← standalone: command safety layer (risk benign-reserved → policy → allow/hitl/deny), stdlib only
 ai-core/                       ← pure engine kernel: spec protocol + ReAct engine + core types + engine middlewares
 │  ├── spec/                   ← Hub, Command, Plugin, Context (pure protocol)
@@ -35,6 +35,7 @@ daemon/                        ← agent backend: engine + plugins + shell per f
 │  ├── internal/plugins/dispatcher/ ← Dispatcher 内置插件（可由 Build Tag 裁剪）
 │  └── internal/cli/           ← stdin REPL + statusbar (subscribes ai-runtime events); external editors connect via the app ACP service (frontend/acp.sock)
 docs/architecture.md           ← detailed architecture doc
+docs/main-flow-use-case.md    ← end-to-end user journey across Goworker capabilities
 docs/dispatcher.md             ← dispatcher design (ACP dual-role, worktree isolation, HITL merge)
 docs/vscode-acp-integration.md ← VS Code 扩展接入对接（frontend/acp.sock、能力协商）
 daemon/mobile/PROTOCOL.md      ← ACP 客户端协议契约（能力协商、session 面、x-device 设备能力扩展）
@@ -183,8 +184,14 @@ MCP servers:
 Memory (`ai-memory/`):
 - Two-layer model: MTM (task archive, open/closed, cross-session summary) + LTM (distilled facts)
 - Every query retrieves top-K relevant memory (open tasks + facts) and injects it into the prompt
-- Standalone module with zero external deps — `Retriever` interface leaves room for RAG/embedding backends
+- Standalone domain module; service storage uses an embedded pure-Go SQLite driver, while `Retriever` leaves room for RAG/embedding backends
 - `/memory` manage facts, `/task` manage task archive, `/new` / `/compact` consolidate the session
+
+### MemoryService rollout and restore
+
+The shipped configuration defaults to `memory.backend: service` for owner-bound local SQLite storage. Manual memory operations are available; background extraction/consolidation and the local HTTP socket remain disabled by default. Enabling either requires explicit configuration and the authorization and recovery safeguards documented in `specs/010-memory-service/quickstart.md`.
+
+A service database is bound to one local profile owner. Do not copy `service.sqlite` into another profile or delete/change its owner manifest to work around a mismatch. For restore, stop all Goworker processes first and restore the database together with that profile's matching manifest as one consistent backup; a missing or mismatched binding must fail closed. After service cutover, switching back to legacy is not a rollback path; use a verified whole-profile backup and the documented migration procedure instead.
 
 ## Configuration
 
@@ -263,6 +270,8 @@ Dispatcher (`docs/dispatcher.md`, `dispatch.enabled: true` in config.yaml):
 Config: YAML at `~/.config/goworker/config.yaml` (`GOWORKER_CONFIG_DIR` relocates the whole runtime dir — one dir per instance when running multiple goworkers).
 
 ## Getting Started
+
+The default memory backend is the owner-bound local `service` store. In the TUI, `/memory` and `/task` provide manual memory management without extra provider configuration; background extraction/consolidation and the local HTTP listener stay disabled by default.
 
 ```bash
 cmake -B build && cmake --build build   # -> build/bin/goworker（版本号经 git describe 注入）

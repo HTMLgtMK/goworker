@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"time"
 
+	memory "github.com/tinguo/goworker/ai-memory"
 	"github.com/tinguo/goworker/ai-memory/store/sqlite"
 )
 
@@ -67,6 +68,7 @@ type Config struct {
 
 type extractionStore interface {
 	MarkDirty(context.Context, string, string, string, int64, string) (int64, error)
+	QueueExtraction(context.Context, sqlite.ExtractionQueue) error
 	ReserveExtraction(context.Context, sqlite.ExtractionReservation, time.Time) error
 	CompleteExtraction(context.Context, sqlite.ExtractionCompletion) error
 	ExtractionProgress(context.Context, string, string) (sqlite.ExtractionProgress, error)
@@ -157,6 +159,43 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 }
 
+func (s *Scheduler) QueueExtraction(ctx context.Context, snapshot Snapshot) (string, error) {
+	if snapshot.SessionID == "" || snapshot.Incarnation == "" || snapshot.BranchID == "" || snapshot.HeadOffset < 0 {
+		return "", fmt.Errorf("scheduler: invalid extraction snapshot: %w", memory.ErrInvalid)
+	}
+	if len(snapshot.Refs) == 0 {
+		return "", fmt.Errorf("scheduler: session has no eligible evidence: %w", memory.ErrNotFound)
+	}
+	generation, err := s.store.MarkDirty(ctx, snapshot.SessionID, snapshot.Incarnation, snapshot.BranchID, snapshot.HeadOffset, "explicit")
+	if err != nil {
+		return "", fmt.Errorf("scheduler: mark explicit extraction dirty: %w", err)
+	}
+	progress, err := s.store.ExtractionProgress(ctx, snapshot.SessionID, snapshot.Incarnation)
+	if err != nil {
+		return "", fmt.Errorf("scheduler: read explicit extraction progress: %w", err)
+	}
+	remaining := unacknowledged(snapshot.Refs, progress.Acknowledged)
+	remaining, err = s.store.FilterRevokedEvidence(ctx, snapshot.SessionID, snapshot.Incarnation, remaining)
+	if err != nil {
+		return "", fmt.Errorf("scheduler: filter explicit extraction evidence: %w", err)
+	}
+	if len(remaining) == 0 {
+		return "", fmt.Errorf("scheduler: no unacknowledged evidence: %w", memory.ErrNotFound)
+	}
+	jobID := extractionJobID(snapshot.SessionID, snapshot.Incarnation, generation)
+	if err := s.store.QueueExtraction(ctx, sqlite.ExtractionQueue{
+		JobID: jobID, SessionID: snapshot.SessionID, Incarnation: snapshot.Incarnation,
+		Generation: generation, Evidence: remaining, MaxAttempts: s.config.MaxAttempts, MaxQueued: 64,
+	}); err != nil {
+		if errors.Is(err, sqlite.ErrExtractionQueueFull) {
+			return "", memory.ErrQueueFull
+		}
+		return "", fmt.Errorf("scheduler: persist explicit extraction: %w", err)
+	}
+	s.Notify()
+	return jobID, nil
+}
+
 func (s *Scheduler) RunOnce(ctx context.Context) error {
 	select {
 	case s.runMu <- struct{}{}:
@@ -218,6 +257,14 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("scheduler: list eligible evidence: %w", err)
 	}
+	for _, snapshot := range snapshots {
+		if len(snapshot.Refs) == 0 || !s.eligible(snapshot) {
+			continue
+		}
+		if _, err := s.store.MarkDirty(ctx, snapshot.SessionID, snapshot.Incarnation, snapshot.BranchID, snapshot.HeadOffset, snapshot.Trigger); err != nil {
+			return fmt.Errorf("scheduler: mark session dirty: %w", err)
+		}
+	}
 	jobs, err := s.store.RecoverableExtractions(ctx, now)
 	if err != nil {
 		return fmt.Errorf("scheduler: recover extraction jobs: %w", err)
@@ -225,6 +272,16 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 	recoverable := make(map[string]sqlite.ExtractionJob, len(jobs))
 	for _, job := range jobs {
 		recoverable[job.JobID] = job
+		if admitted >= s.config.MaxJobsPerRun || (job.Status != "queued" && job.Status != "retry_wait") {
+			continue
+		}
+		started, err := s.processQueuedExtraction(ctx, job, now)
+		if err != nil {
+			return err
+		}
+		if started {
+			admitted++
+		}
 	}
 
 	for _, snapshot := range snapshots {
@@ -315,6 +372,55 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 		admitted++
 	}
 	return nil
+}
+
+func (s *Scheduler) processQueuedExtraction(ctx context.Context, job sqlite.ExtractionJob, now time.Time) (bool, error) {
+	attemptLimit := job.MaxAttempts
+	if attemptLimit < 1 {
+		attemptLimit = s.config.MaxAttempts
+	}
+	if job.Attempts >= attemptLimit || s.config.DailyTokenQuota <= 0 || s.config.MaxTokensPerJob < attemptLimit {
+		return false, nil
+	}
+	budgetTokens := s.config.MaxTokensPerJob / attemptLimit
+	quotaAttemptBudget := s.config.DailyTokenQuota / attemptLimit
+	if budgetTokens > quotaAttemptBudget {
+		budgetTokens = quotaAttemptBudget
+	}
+	if budgetTokens < 1 {
+		budgetTokens = 1
+	}
+	if err := s.store.ReserveExtraction(ctx, sqlite.ExtractionReservation{
+		JobID: job.JobID, SessionID: job.SessionID, Incarnation: job.Incarnation,
+		Generation: job.Generation, Evidence: job.Evidence, MaxAttempts: attemptLimit,
+		DailyQuota: s.config.DailyTokenQuota, BudgetTokens: budgetTokens,
+	}, now); err != nil {
+		if errors.Is(err, sqlite.ErrDailyQuotaExceeded) || errors.Is(err, sqlite.ErrRetryNotDue) || errors.Is(err, sqlite.ErrEvidenceRevoked) || errors.Is(err, memory.ErrConflict) {
+			return false, nil
+		}
+		return false, fmt.Errorf("scheduler: reserve queued extraction: %w", err)
+	}
+	attemptNo := job.Attempts + 1
+	batch := Batch{ID: job.JobID, SessionID: job.SessionID, Incarnation: job.Incarnation,
+		Generation: job.Generation, BudgetTokens: budgetTokens, Evidence: job.Evidence}
+	result, err := s.extractor.Extract(ctx, batch)
+	if err != nil {
+		persistErr := s.failExtraction(context.WithoutCancel(ctx), job.JobID, "provider_error", attemptNo, attemptLimit)
+		if persistErr != nil {
+			return true, errors.Join(fmt.Errorf("scheduler: extract queued evidence: %w", err), fmt.Errorf("scheduler: record queued extraction failure: %w", persistErr))
+		}
+		return true, fmt.Errorf("scheduler: extract queued evidence: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = s.failExtraction(context.WithoutCancel(ctx), job.JobID, "cancelled", attemptNo, attemptLimit)
+		return true, err
+	}
+	if err := s.store.CompleteExtraction(ctx, sqlite.ExtractionCompletion{
+		JobID: job.JobID, BatchID: job.JobID + "-batch", ResultValid: true, Candidates: result.Candidates,
+	}); err != nil {
+		return true, fmt.Errorf("scheduler: complete queued extraction: %w", err)
+	}
+	return true, nil
 }
 
 func (s *Scheduler) failExtraction(ctx context.Context, jobID, reason string, attemptNo, attemptLimit int) error {

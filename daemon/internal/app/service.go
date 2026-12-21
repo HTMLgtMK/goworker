@@ -23,6 +23,7 @@ type serviceRegistration struct {
 var serviceRegistrations = []serviceRegistration{
 	{name: "acp", register: registerACPService},
 	{name: "status", register: registerStatusService},
+	{name: "memory-http", register: registerMemoryHTTPService},
 }
 
 // registerServices wires every application-owned service into the generic core

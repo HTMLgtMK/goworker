@@ -40,6 +40,7 @@ func TestCheckpoint_FiltersToolMessages(t *testing.T) {
 	defer srv.Close()
 
 	cfg := runtimeconfig.Default()
+	cfg.Memory.Backend = runtimeconfig.MemoryBackendLegacy
 	provider := cfg.LLM.Providers["openai"]
 	provider.Endpoint = srv.URL
 	cfg.LLM.Providers["openai"] = provider
@@ -80,6 +81,7 @@ func newCheckpointSession(t *testing.T, response string) *Session {
 	t.Cleanup(srv.Close)
 
 	cfg := runtimeconfig.Default()
+	cfg.Memory.Backend = runtimeconfig.MemoryBackendLegacy
 	provider := cfg.LLM.Providers["openai"]
 	provider.Endpoint = srv.URL
 	cfg.LLM.Providers["openai"] = provider
@@ -163,8 +165,11 @@ func TestCheckpointSync_SkipsWhenNoop(t *testing.T) {
 	}
 
 	// memory 禁用：同样静默
+	noMemConfig := runtimeconfig.Default()
+	noMemConfig.Memory.Backend = runtimeconfig.MemoryBackendLegacy
+	noMemConfig.Memory.Enabled = false
 	noMem := NewSession(SessionDeps{
-		Config:       runtimeconfig.Default(),
+		Config:       noMemConfig,
 		CollectTools: func(*sandbox.Config, ToolCollectionOptions) []core.Tool { return nil },
 		NewProvider: func(*runtimeconfig.Config) (core.Provider, error) {
 			return nil, fmt.Errorf("should not be called")

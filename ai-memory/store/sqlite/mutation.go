@@ -53,6 +53,11 @@ func (s *Store) Remember(ctx context.Context, input memory.ManualInput) (memory.
 		if err := insertItem(ctx, tx, item, taskState, nil); err != nil {
 			return err
 		}
+		identityKey := forgetIdentityKey(s.ownerID, item.Scope, item.Category, item.Key, string(item.ID))
+		if _, err := tx.ExecContext(ctx, `UPDATE memory_forget_fences SET reauthorized = 1 WHERE owner_id = ? AND identity_key = ? AND scope_kind = ? AND scope_id = ? AND category = ?`,
+			string(s.ownerID), identityKey, string(item.Scope.Kind), item.Scope.ID, string(item.Category)); err != nil {
+			return fmt.Errorf("sqlite: authorize explicit remembered identity: %w", err)
+		}
 		return writeAudit(ctx, tx, s.ownerID, "remember", string(item.ID), nil, revisionPointer(item.Revision), "manual_remember")
 	}); err != nil {
 		return memory.Item{}, err
@@ -167,41 +172,48 @@ func (s *Store) Forget(ctx context.Context, itemID memory.ItemID, expected memor
 		if item.Revision != expected {
 			return fmt.Errorf("sqlite: item revision is %d, expected %d: %w", item.Revision, expected, memory.ErrConflict)
 		}
+		purge, evidence, err := collectForgottenLineage(ctx, tx, s.ownerID, item)
+		if err != nil {
+			return err
+		}
 		generation, err := nextForgetGeneration(ctx, tx, s.ownerID)
 		if err != nil {
 			return err
 		}
-		identity := item.Key
-		if identity == "" {
-			identity = string(item.ID)
-		}
-		identityHash := sha256.Sum256([]byte(strings.Join([]string{string(s.ownerID), string(item.Scope.Kind), item.Scope.ID, string(item.Category), identity}, "\x00")))
-		identityKey := hex.EncodeToString(identityHash[:])
-		now := time.Now().UTC().UnixNano()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO memory_forget_fences (owner_id, identity_key, scope_kind, scope_id, category, generation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(owner_id, identity_key, scope_kind, scope_id, category) DO UPDATE SET generation = excluded.generation, created_at = excluded.created_at`, string(s.ownerID), identityKey, string(item.Scope.Kind), item.Scope.ID, string(item.Category), generation, now); err != nil {
-			return fmt.Errorf("sqlite: write forget fence: %w", err)
-		}
-		for _, ref := range item.Evidence {
-			if ref.Owner != s.ownerID {
-				return fmt.Errorf("sqlite: item evidence belongs to another owner: %w", memory.ErrOwnerMismatch)
+		now := time.Now().UTC()
+		for _, forgotten := range purge {
+			identityKey := forgetIdentityKey(s.ownerID, forgotten.Scope, forgotten.Category, forgotten.Key, string(forgotten.ID))
+			if _, err := tx.ExecContext(ctx, `INSERT INTO memory_forget_fences (owner_id, identity_key, scope_kind, scope_id, category, generation, created_at, reauthorized) VALUES (?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT(owner_id, identity_key, scope_kind, scope_id, category) DO UPDATE SET generation = excluded.generation, created_at = excluded.created_at, reauthorized = 0`, string(s.ownerID), identityKey, string(forgotten.Scope.Kind), forgotten.Scope.ID, string(forgotten.Category), generation, now.UnixNano()); err != nil {
+				return fmt.Errorf("sqlite: write forget fence: %w", err)
 			}
+		}
+		for _, ref := range evidence {
 			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO memory_revoked_evidence (owner_id, session_id, incarnation, message_id, head_offset, generation) VALUES (?, ?, ?, ?, ?, ?)`, string(s.ownerID), ref.SessionID, ref.Incarnation, ref.MessageID, ref.HeadOffset, generation); err != nil {
 				return fmt.Errorf("sqlite: revoke forgotten evidence: %w", err)
 			}
 		}
-		if err := writeAudit(ctx, tx, s.ownerID, "forget", string(itemID), revisionPointer(item.Revision), nil, "manual_forget"); err != nil {
+		if err := invalidateForgottenEvidenceWork(ctx, tx, s.ownerID, purge, evidence, now); err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `DELETE FROM memory_items WHERE owner_id = ? AND item_id = ? AND revision = ?`, string(s.ownerID), string(itemID), item.Revision)
-		if err != nil {
-			return fmt.Errorf("sqlite: purge forgotten item: %w", err)
-		}
-		rows, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("sqlite: inspect forgotten item purge: %w", err)
-		}
-		if rows != 1 {
-			return fmt.Errorf("sqlite: forgotten item changed during purge: %w", memory.ErrConflict)
+		for _, forgotten := range purge {
+			operation, reason := "forget_derived", "derived_evidence_revoked"
+			if forgotten.ID == item.ID {
+				operation, reason = "forget", "manual_forget"
+			}
+			if err := writeAudit(ctx, tx, s.ownerID, operation, string(forgotten.ID), revisionPointer(forgotten.Revision), nil, reason); err != nil {
+				return err
+			}
+			result, err := tx.ExecContext(ctx, `DELETE FROM memory_items WHERE owner_id = ? AND item_id = ? AND revision = ?`, string(s.ownerID), string(forgotten.ID), forgotten.Revision)
+			if err != nil {
+				return fmt.Errorf("sqlite: purge forgotten item: %w", err)
+			}
+			rows, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("sqlite: inspect forgotten item purge: %w", err)
+			}
+			if rows != 1 {
+				return fmt.Errorf("sqlite: forgotten item changed during purge: %w", memory.ErrConflict)
+			}
 		}
 		return nil
 	})
@@ -429,6 +441,15 @@ func writeAudit(ctx context.Context, tx *sql.Tx, ownerID memory.OwnerID, operati
 		return fmt.Errorf("sqlite: write memory audit: %w", err)
 	}
 	return nil
+}
+
+func forgetIdentityKey(owner memory.OwnerID, scope memory.Scope, category memory.Category, key, itemID string) string {
+	identity := key
+	if identity == "" {
+		identity = itemID
+	}
+	hash := sha256.Sum256([]byte(strings.Join([]string{string(owner), string(scope.Kind), scope.ID, string(category), identity}, "\x00")))
+	return hex.EncodeToString(hash[:])
 }
 
 func nextForgetGeneration(ctx context.Context, tx *sql.Tx, ownerID memory.OwnerID) (int64, error) {

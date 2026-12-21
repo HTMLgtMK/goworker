@@ -209,8 +209,8 @@ func TestOpenSetsSchemaVersion(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 }
 
@@ -244,8 +244,8 @@ func TestInitializeSchemaMigratesVersionOneImportColumns(t *testing.T) {
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("migrated schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("migrated schema version = %d, want 6", version)
 	}
 	assertIndexWithLeadingColumns(t, db, "memory_candidates", []string{"owner_id", "batch_id"})
 	assertIndexWithLeadingColumns(t, db, "memory_conflicts", []string{"owner_id", "candidate_id"})
@@ -280,8 +280,8 @@ func TestInitializeSchemaMigratesVersionTwoIndexes(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("migrated schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("migrated schema version = %d, want 6", version)
 	}
 	assertIndexWithLeadingColumns(t, store.db, "memory_candidates", []string{"owner_id", "batch_id"})
 	assertIndexWithLeadingColumns(t, store.db, "memory_conflicts", []string{"owner_id", "candidate_id"})
@@ -302,8 +302,8 @@ func TestInitializeSchemaMigratesVersionThreeAttemptLedger(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("migrated schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("migrated schema version = %d, want 6", version)
 	}
 	assertIndexWithLeadingColumns(t, store.db, "memory_job_attempts", []string{"owner_id", "budget_day"})
 }
@@ -326,13 +326,68 @@ func TestOpenValidatesDurableConnectionSettings(t *testing.T) {
 	}
 }
 
+func TestSchemaV6AddsExplicitForgetReauthorization(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.sqlite")
+	store, err := Open(path, "owner-a")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if _, err := store.db.Exec(`ALTER TABLE memory_forget_fences DROP COLUMN reauthorized`); err != nil {
+		t.Fatalf("prepare v5 fence table: %v", err)
+	}
+	if _, err := store.db.Exec(`ALTER TABLE memory_conflicts DROP COLUMN resolution`); err != nil {
+		t.Fatalf("prepare v5 conflict table: %v", err)
+	}
+	if _, err := store.db.Exec(`ALTER TABLE memory_conflicts DROP COLUMN revision`); err != nil {
+		t.Fatalf("prepare v5 conflict table: %v", err)
+	}
+	if _, err := store.db.Exec(`PRAGMA user_version = 5`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(path, "owner-a")
+	if err != nil {
+		t.Fatalf("migrate v5 store: %v", err)
+	}
+	defer store.Close()
+	var version int
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 6 {
+		t.Fatalf("schema version = %d; want 6", version)
+	}
+	rows, err := store.db.Query(`PRAGMA table_info(memory_forget_fences)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			t.Fatal(err)
+		}
+		if name == "reauthorized" {
+			return
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Fatal("memory_forget_fences is missing the reauthorized column")
+}
+
 func TestOpenRejectsUnsupportedSchemaVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "memory.sqlite")
 	store, err := Open(path, "owner-a")
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	if _, err := store.db.Exec(`PRAGMA user_version = 6`); err != nil {
+	if _, err := store.db.Exec(`PRAGMA user_version = 7`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {

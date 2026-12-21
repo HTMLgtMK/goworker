@@ -481,7 +481,16 @@ func (p *AgentPlugin) handleServiceTask(ctx *model.Context, args []string) error
 		}
 		ctx.Writer(fmt.Sprintf("✔ 已关闭 task %s\n", item.ID))
 	case "checkpoint":
-		ctx.Writer("✘ service-backed checkpoints are managed by the memory worker\n")
+		runtime, err := p.sessionRuntimeIn(ctx.Ctx)
+		if err != nil || runtime == nil {
+			ctx.Writer("✘ service-backed checkpoint requires an active session\n")
+			return nil
+		}
+		if _, err := p.requestMemoryCheckpoint(ctx.Ctx, runtime.ID); err != nil {
+			ctx.Writer(fmt.Sprintf("✘ service-backed checkpoint unavailable: %v\n", err))
+			return nil
+		}
+		ctx.Writer(fmt.Sprintf("✔ checkpoint queued for session %s\n", runtime.ID))
 	default:
 		ctx.Writer(fmt.Sprintf("未知子命令: %s（使用 /task help 查看用法）\n", args[0]))
 	}

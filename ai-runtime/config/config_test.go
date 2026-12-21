@@ -431,7 +431,7 @@ func TestDefaultConfig(t *testing.T) {
 		t.Fatal("Default() returned nil")
 	}
 	wantMemory := MemoryConfig{
-		Enabled: true, Backend: MemoryBackendLegacy,
+		Enabled: true, Backend: MemoryBackendService,
 		Service: MemoryServiceConfig{
 			IdleSeconds: 1800, ExtractTokens: 8000, ConsolidateIdleSeconds: 300,
 			DailyTokens: 40000, JobTimeoutSeconds: 30, MaxAttempts: 3,

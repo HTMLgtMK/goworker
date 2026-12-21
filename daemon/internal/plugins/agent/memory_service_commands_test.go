@@ -76,6 +76,66 @@ func TestServiceMemoryAndTaskCommandsShareOwnerScopedItems(t *testing.T) {
 	}
 }
 
+type checkpointRequestWorker struct {
+	queued chan memory.JobTriggerInput
+}
+
+func (*checkpointRequestWorker) Run(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (w *checkpointRequestWorker) RequestMemoryJob(_ context.Context, input memory.JobTriggerInput) (memory.Job, error) {
+	w.queued <- input
+	return memory.Job{ID: "extract-checkpoint", Kind: memory.JobExtract, Status: memory.JobQueued}, nil
+}
+
+func (*checkpointRequestWorker) RetryMemoryJob(context.Context, string) (memory.Job, error) {
+	return memory.Job{}, memory.ErrUnavailable
+}
+
+func TestQueueServiceCheckpointRequiresWorkerAndSession(t *testing.T) {
+	cfg := runtimeconfig.Default()
+	cfg.Memory.Enabled = true
+	cfg.Memory.Backend = runtimeconfig.MemoryBackendService
+	cfg.Memory.Service.Automatic = true
+	cfg.Memory.Dir = t.TempDir()
+	profile := &testMemoryProfile{
+		owner:   memory.OwnerID("owner_0123456789abcdef0123456789abcdef"),
+		dataDir: cfg.Memory.Dir,
+	}
+	plugin := NewPluginWithMemoryProfile(cfg, runtimeconfig.Paths{}, profile)
+	if err := plugin.openServiceMemory(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = plugin.memoryStore.Close() })
+
+	if err := plugin.queueServiceCheckpoint(context.Background(), ""); err == nil {
+		t.Fatal("empty session was admitted")
+	}
+	if err := plugin.queueServiceCheckpoint(context.Background(), "session-1"); err == nil {
+		t.Fatal("checkpoint was admitted without a worker")
+	}
+
+	worker := &checkpointRequestWorker{queued: make(chan memory.JobTriggerInput, 1)}
+	plugin.memoryWorker = newMemoryWorkerLifecycle(true, worker)
+	if err := plugin.memoryWorker.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = plugin.memoryWorker.Stop() })
+	if err := plugin.queueServiceCheckpoint(context.Background(), "session-1"); err != nil {
+		t.Fatalf("queue service checkpoint: %v", err)
+	}
+	select {
+	case input := <-worker.queued:
+		if input != (memory.JobTriggerInput{Kind: memory.JobExtract, SessionID: "session-1"}) {
+			t.Fatalf("queued trigger = %+v", input)
+		}
+	default:
+		t.Fatal("durable service checkpoint was not requested")
+	}
+}
+
 func TestMemoryCommandUsesConfiguredServiceBackend(t *testing.T) {
 	cfg := runtimeconfig.Default()
 	cfg.Memory.Backend = runtimeconfig.MemoryBackendService

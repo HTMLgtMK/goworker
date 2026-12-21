@@ -17,6 +17,7 @@ type Service interface {
 type ServiceOptions struct {
 	Searcher        Searcher
 	Notifier        EvidenceNotifier
+	JobRequester    JobRequester
 	Authority       Authority
 	ManagementGrant ManagementGrant
 }
@@ -26,6 +27,7 @@ type memoryService struct {
 	store           ServiceStore
 	searcher        Searcher
 	notifier        EvidenceNotifier
+	jobRequester    JobRequester
 	authority       Authority
 	managementGrant ManagementGrant
 }
@@ -55,7 +57,7 @@ func NewService(owner OwnerID, store ServiceStore, options ...ServiceOptions) (S
 	}
 	return &memoryService{
 		owner: owner, store: store, searcher: configured.Searcher, notifier: configured.Notifier,
-		authority: configured.Authority, managementGrant: configured.ManagementGrant,
+		jobRequester: configured.JobRequester, authority: configured.Authority, managementGrant: configured.ManagementGrant,
 	}, nil
 }
 

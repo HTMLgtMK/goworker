@@ -358,7 +358,7 @@ func validProviderName(name string) bool {
 func DefaultMemory() MemoryConfig {
 	return MemoryConfig{
 		Enabled: true,
-		Backend: MemoryBackendLegacy,
+		Backend: MemoryBackendService,
 		Service: MemoryServiceConfig{
 			IdleSeconds:            1800,
 			ExtractTokens:          8000,

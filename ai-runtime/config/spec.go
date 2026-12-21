@@ -112,7 +112,7 @@ const (
 type MemoryConfig struct {
 	Dir               string              `yaml:"dir"`     // 存储目录，默认 <DefaultDir>/memory
 	Enabled           bool                `yaml:"enabled"` // false = 整个记忆模块关闭
-	Backend           string              `yaml:"backend"` // legacy by default; service requires an explicit selection
+	Backend           string              `yaml:"backend"` // service is the default; legacy remains selectable
 	Service           MemoryServiceConfig `yaml:"service"`
 	TaskKeep          int                 `yaml:"task_keep"`           // 保留任务档案数，0 = 不裁剪
 	TaskInjectN       int                 `yaml:"task_inject_n"`       // 会话边界时注入最近 N 个未完成任务
