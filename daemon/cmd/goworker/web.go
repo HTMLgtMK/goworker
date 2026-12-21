@@ -34,11 +34,12 @@ type webOverrides struct {
 }
 
 type webSettings struct {
-	Entry       string // 绝对路径（~ 已展开）
-	Port        string
-	Host        string
-	Workspace   string // 空 = 不注入 GOWORKER_WEB_WORKSPACE（网关取自身 cwd）
-	EntrySource string // flag / env / config / auto，仅用于启动提示
+	Entry           string // 绝对路径（~ 已展开）
+	Port            string
+	Host            string
+	Workspace       string // 空 = 不注入 GOWORKER_WEB_WORKSPACE（网关取自身 cwd）
+	DispatchEnabled bool
+	EntrySource     string // flag / env / config / auto，仅用于启动提示
 }
 
 func runWeb(args []string) {
@@ -106,11 +107,12 @@ func resolveWebSettings(ov webOverrides) (webSettings, error) {
 	}
 
 	return webSettings{
-		Entry:       entry,
-		Port:        port,
-		Host:        host,
-		Workspace:   workspace,
-		EntrySource: entrySource,
+		Entry:           entry,
+		Port:            port,
+		Host:            host,
+		Workspace:       workspace,
+		DispatchEnabled: cfg != nil && cfg.Dispatch.Enabled,
+		EntrySource:     entrySource,
 	}, nil
 }
 
@@ -289,6 +291,7 @@ func webChildEnv(settings webSettings) []string {
 	env := appendEnvOverride(os.Environ(), "GOWORKER_CONFIG_DIR", appconfig.DefaultDir())
 	env = appendEnvOverride(env, "GOWORKER_WEB_PORT", settings.Port)
 	env = appendEnvOverride(env, "GOWORKER_WEB_HOST", settings.Host)
+	env = appendEnvOverride(env, "GOWORKER_DISPATCH_ENABLED", strconv.FormatBool(settings.DispatchEnabled))
 	if settings.Workspace != "" {
 		env = appendEnvOverride(env, "GOWORKER_WEB_WORKSPACE", settings.Workspace)
 	}

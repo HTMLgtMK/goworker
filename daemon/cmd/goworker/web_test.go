@@ -33,7 +33,7 @@ func TestResolveWebSettingsPrecedence(t *testing.T) {
 	if err := os.MkdirAll(configDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfgYAML := "frontend:\n  web:\n    entry: " + configEntry + "\n    port: 6001\n    host: 127.0.0.1\n    workspace: /from/config\n"
+	cfgYAML := "frontend:\n  web:\n    entry: " + configEntry + "\n    port: 6001\n    host: 127.0.0.1\n    workspace: /from/config\ndispatch:\n  enabled: true\n  workers:\n    - name: fixture\n      command: worker\n  default_worker: fixture\n"
 	if err := os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -73,6 +73,9 @@ func TestResolveWebSettingsPrecedence(t *testing.T) {
 	if s.EntrySource != "config" {
 		t.Errorf("EntrySource = %q, want config", s.EntrySource)
 	}
+	if !s.DispatchEnabled {
+		t.Error("DispatchEnabled = false, want true from config.yaml")
+	}
 }
 
 func TestResolveWebSettingsAutoDetect(t *testing.T) {
@@ -100,6 +103,9 @@ func TestResolveWebSettingsAutoDetect(t *testing.T) {
 	// 默认端口/主机
 	if s.Port != "5177" || s.Host != "127.0.0.1" {
 		t.Errorf("默认端口/主机失效: %+v", s)
+	}
+	if s.DispatchEnabled {
+		t.Error("DispatchEnabled = true without config, want default false")
 	}
 }
 
@@ -133,6 +139,25 @@ func TestWebChildEnvOverridesHostEnv(t *testing.T) {
 	} {
 		if vals := got[key]; len(vals) != 1 || vals[0] != want {
 			t.Errorf("%s = %v, want exactly [%q] (宿主残留必须被覆盖且不重复)", key, vals, want)
+		}
+	}
+}
+
+func TestWebChildEnvPassesDispatchEnabled(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		env := webChildEnv(webSettings{DispatchEnabled: enabled})
+		values := map[string][]string{}
+		for _, kv := range env {
+			if i := strings.IndexByte(kv, '='); i > 0 {
+				values[kv[:i]] = append(values[kv[:i]], kv[i+1:])
+			}
+		}
+		want := "false"
+		if enabled {
+			want = "true"
+		}
+		if got := values["GOWORKER_DISPATCH_ENABLED"]; len(got) != 1 || got[0] != want {
+			t.Errorf("dispatch enabled=%t: env value = %v, want exactly [%q]", enabled, got, want)
 		}
 	}
 }
