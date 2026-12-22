@@ -2,6 +2,7 @@ package task
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -24,6 +25,9 @@ func OpenFeatures(path string) (*FeatureStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("feature: mkdir: %w", err)
 	}
+	if err := trimFeaturePartialLine(path); err != nil {
+		return nil, fmt.Errorf("feature: recover tail: %w", err)
+	}
 	s := &FeatureStore{
 		path:     path,
 		features: make(map[string]*Feature),
@@ -37,6 +41,24 @@ func OpenFeatures(path string) (*FeatureStore, error) {
 	}
 	s.file = f
 	return s, nil
+}
+
+func trimFeaturePartialLine(path string) error {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read tail %s: %w", path, err)
+	}
+	if len(data) == 0 || data[len(data)-1] == '\n' {
+		return nil
+	}
+	lastNewline := bytes.LastIndexByte(data, '\n')
+	if err := os.Truncate(path, int64(lastNewline+1)); err != nil {
+		return fmt.Errorf("trim partial record: %w", err)
+	}
+	return nil
 }
 
 func (s *FeatureStore) replay() error {
@@ -107,6 +129,9 @@ func (s *FeatureStore) appendLocked(f *Feature) error {
 	}
 	if _, err := s.file.Write(append(data, '\n')); err != nil {
 		return fmt.Errorf("feature: append: %w", err)
+	}
+	if err := s.file.Sync(); err != nil {
+		return fmt.Errorf("feature: sync: %w", err)
 	}
 	clone := f.Clone()
 	if _, exists := s.features[f.ID]; !exists {

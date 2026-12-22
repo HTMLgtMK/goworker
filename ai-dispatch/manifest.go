@@ -26,6 +26,14 @@ type ManifestTask struct {
 	DependsOn []string  `json:"depends_on,omitempty"`
 }
 
+// PromptOrTitle returns the explicit prompt or falls back to the task title.
+func (t ManifestTask) PromptOrTitle() string {
+	if strings.TrimSpace(t.Prompt) != "" {
+		return strings.TrimSpace(t.Prompt)
+	}
+	return strings.TrimSpace(t.Title)
+}
+
 // Manifest 是一次导入的权威输入：feature 标题 + 任务清单。
 type Manifest struct {
 	Title  string         `json:"title"`

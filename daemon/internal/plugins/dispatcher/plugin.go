@@ -32,9 +32,10 @@ type DispatcherPlugin struct {
 	paths runtimeconfig.Paths
 	hub   *model.Hub
 
-	store    *task.Store
-	eventLog *task.EventLog
-	orch     *dispatch.Orchestrator
+	store        *task.Store
+	featureStore *task.FeatureStore
+	eventLog     *task.EventLog
+	orch         *dispatch.Orchestrator
 
 	// running 追踪在跑的任务：taskID → cancel。Stop 时统一取消并等待退出。
 	// 后台任务（launch）与同步派发（dispatchSync）都必须登记 —— 否则 cancel
@@ -159,8 +160,15 @@ func (p *DispatcherPlugin) Init(h *model.Hub) error {
 		return fmt.Errorf("dispatcher: open task store: %w", err)
 	}
 	p.store = store
+	featureStore, err := task.OpenFeatures(filepath.Join(p.paths.DispatchDir, "features.jsonl"))
+	if err != nil {
+		_ = store.Close()
+		return fmt.Errorf("dispatcher: open feature store: %w", err)
+	}
+	p.featureStore = featureStore
 	eventLog, err := task.OpenEventLog(filepath.Join(p.paths.DispatchDir, "task-events.jsonl"))
 	if err != nil {
+		_ = featureStore.Close()
 		_ = store.Close()
 		return fmt.Errorf("dispatcher: open task event log: %w", err)
 	}
@@ -198,6 +206,7 @@ func (p *DispatcherPlugin) Init(h *model.Hub) error {
 			})
 		}
 	})
+	p.resumeFeatureImports()
 	p.resumeInterrupted()
 
 	if err := h.RegisterCommand(model.Command{
@@ -207,18 +216,28 @@ func (p *DispatcherPlugin) Init(h *model.Hub) error {
 	}); err != nil {
 		return err
 	}
-	return h.RegisterCommand(model.Command{
+	if err := h.RegisterCommand(model.Command{
 		Name:        "/workers",
 		Description: "查看已配置的 ACP worker 清单",
 		Handler:     p.handleWorkers,
+	}); err != nil {
+		return err
+	}
+	return h.RegisterCommand(model.Command{
+		Name:        "/feature",
+		Description: "创建、查看和管理 feature 任务族",
+		Handler:     p.handleFeature,
 	})
 }
 
-// resumeInterrupted 重启恢复：store 里停在 queued/dispatching/working 的任务
-// 全部重新派发。working 任务带 WorkerSession 时 orchestrator 优先 session/load
-// 续接 worker 上下文（能力协商失败则降级重跑）。
+// resumeInterrupted 重启恢复散任务；feature 子任务由 feature scheduler 自己按依赖图恢复。
 func (p *DispatcherPlugin) resumeInterrupted() {
 	for _, t := range p.store.List() {
+		// Feature 子任务由 feature scheduler 按依赖统一恢复；不能让旧的散任务
+		// 恢复路径绕过 DAG 抢跑 queued child。
+		if t.FeatureID != "" {
+			continue
+		}
 		// 跳过不重派的状态：终态已了结；awaiting_review 等人审批；merging
 		// 崩溃后重派会撞非法迁移（merging→dispatching）落 failed 并清掉
 		// worktree —— 留给人工 --complete 收尾（评审 M4）。
@@ -320,6 +339,11 @@ func (p *DispatcherPlugin) Stop() error {
 	_ = os.Remove(filepath.Join(p.paths.DispatchDir, "acp.sock"))
 	if p.eventLog != nil {
 		if err := p.eventLog.Close(); err != nil {
+			return err
+		}
+	}
+	if p.featureStore != nil {
+		if err := p.featureStore.Close(); err != nil {
 			return err
 		}
 	}

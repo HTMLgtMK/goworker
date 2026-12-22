@@ -90,6 +90,19 @@ func TestFeatureStore_ReplaySkipsHalfLine(t *testing.T) {
 	if len(reopened.List()) != 1 {
 		t.Fatalf("List = %+v", reopened.List())
 	}
+	added := newFeature(NewFeatureID(), "after recovery")
+	if err := reopened.Add(added); err != nil {
+		t.Fatalf("append after half-line recovery: %v", err)
+	}
+	_ = reopened.Close()
+	final, err := OpenFeatures(path)
+	if err != nil {
+		t.Fatalf("reopen after recovered append: %v", err)
+	}
+	defer final.Close()
+	if len(final.List()) != 2 {
+		t.Fatalf("append after recovery was lost: %+v", final.List())
+	}
 }
 
 func TestFeatureStore_UpdateOverwritesSnapshot(t *testing.T) {

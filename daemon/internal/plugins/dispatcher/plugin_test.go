@@ -120,7 +120,11 @@ func newTestPlugin(t *testing.T) (*DispatcherPlugin, *recordingHub) {
 		Dispatch: runtimeconfig.DispatchConfig{
 			Enabled:       true,
 			DefaultWorker: "fake",
-			Workers:       []runtimeconfig.WorkerConfig{{Name: "fake", Command: "fake"}},
+			Workers: []runtimeconfig.WorkerConfig{
+				{Name: "fake", Command: "fake"},
+				{Name: "claude", Command: "fake"},
+				{Name: "codex", Command: "fake"},
+			},
 		},
 	}
 	paths := runtimeconfig.Paths{

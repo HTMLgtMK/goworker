@@ -38,6 +38,43 @@ func TestTask_AdditiveFeatureFieldsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestStore_TrimsPartialLineBeforeAppendingAfterRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks.jsonl")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := newTask("first")
+	if err := store.Add(first); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = file.WriteString(`{"id":"task_partial"`)
+	_ = file.Close()
+
+	recovered, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := newTask("second")
+	if err := recovered.Add(second); err != nil {
+		t.Fatal(err)
+	}
+	_ = recovered.Close()
+	final, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer final.Close()
+	if len(final.List()) != 2 {
+		t.Fatalf("expected both valid records after recovered append, got %+v", final.List())
+	}
+}
+
 func TestStore_CloneIsolatesFeatureFields(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "tasks.jsonl"))
 	if err != nil {

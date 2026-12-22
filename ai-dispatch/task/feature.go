@@ -16,11 +16,24 @@ type Feature struct {
 	Fingerprint string            `json:"fingerprint"`
 	RequestKey  string            `json:"request_key,omitempty"`
 	CreatedBy   string            `json:"created_by,omitempty"`
-	Keys        []string          `json:"keys"`  // manifest 声明顺序
-	Tasks       map[string]string `json:"tasks"` // key -> task_id
+	Keys        []string          `json:"keys"`                   // manifest 声明顺序
+	Tasks       map[string]string `json:"tasks"`                  // key -> task_id
+	Manifest    []FeatureTask     `json:"manifest,omitempty"`     // import 恢复用的不可变任务定义
+	ImportState string            `json:"import_state,omitempty"` // importing | complete
 	Finalize    *FeatureFinalize  `json:"finalize,omitempty"`
 	CreatedAt   time.Time         `json:"created_at"`
 	UpdatedAt   time.Time         `json:"updated_at"`
+}
+
+// FeatureTask 是 feature 快照中的导入定义；任务项落盘成功后依旧保留，供审计与恢复。
+type FeatureTask struct {
+	Key       string   `json:"key"`
+	Title     string   `json:"title"`
+	Prompt    string   `json:"prompt"`
+	Worker    string   `json:"worker,omitempty"`
+	Kind      Kind     `json:"kind"`
+	Repo      string   `json:"repo,omitempty"`
+	DependsOn []string `json:"depends_on,omitempty"`
 }
 
 // FeatureFinalize 是收尾门的持久记录：终态判定 + 聚合 diff 概要 + 清理结果。
@@ -51,6 +64,10 @@ func (f Feature) Clone() Feature {
 		for k, v := range f.Tasks {
 			out.Tasks[k] = v
 		}
+	}
+	out.Manifest = append([]FeatureTask(nil), f.Manifest...)
+	for i := range out.Manifest {
+		out.Manifest[i].DependsOn = append([]string(nil), f.Manifest[i].DependsOn...)
 	}
 	if f.Finalize != nil {
 		fin := *f.Finalize
