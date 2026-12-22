@@ -1,0 +1,61 @@
+{
+  "title": "Dispatcher MCP 接入",
+  "source": "specs/011-dispatcher-mcp/tasks.md",
+  "tasks": [
+    {
+      "key": "T001",
+      "title": "协议夹具与互操作 spike",
+      "prompt": "落地冻结协议的夹具与互操作 spike",
+      "worker": "claude",
+      "kind": "code"
+    },
+    {
+      "key": "T002",
+      "title": "受理与幂等基座",
+      "kind": "code",
+      "depends_on": []
+    },
+    {
+      "key": "T003",
+      "title": "角色授权与配置开关",
+      "kind": "code",
+      "depends_on": [
+        "T002"
+      ]
+    },
+    {
+      "key": "T004",
+      "title": "MCP server 端点与工具注册",
+      "kind": "code",
+      "depends_on": [
+        "T001"
+      ]
+    },
+    {
+      "key": "T005",
+      "title": "目录与筛选查询",
+      "kind": "code",
+      "depends_on": [
+        "T002",
+        "T003"
+      ]
+    },
+    {
+      "key": "T006",
+      "title": "trace 续接与分页",
+      "kind": "code",
+      "depends_on": [
+        "T004"
+      ]
+    },
+    {
+      "key": "T007",
+      "title": "权限仲裁与过期",
+      "kind": "general",
+      "depends_on": [
+        "T003",
+        "T006"
+      ]
+    }
+  ]
+}

@@ -113,12 +113,18 @@ func (s *Store) appendLocked(t *Task) error {
 	if _, err := s.file.Write(append(data, '\n')); err != nil {
 		return fmt.Errorf("task: append: %w", err)
 	}
-	snapshot := *t
+	snapshot := cloneTask(*t)
 	if _, exists := s.tasks[t.ID]; !exists {
 		s.order = append(s.order, t.ID)
 	}
 	s.tasks[t.ID] = &snapshot
 	return nil
+}
+
+func cloneTask(t Task) Task {
+	t.DependsOn = append([]string(nil), t.DependsOn...)
+	t.Commits = append([]string(nil), t.Commits...)
+	return t
 }
 
 // Get 返回任务副本。
@@ -129,7 +135,7 @@ func (s *Store) Get(id string) (Task, bool) {
 	if !ok {
 		return Task{}, false
 	}
-	return *t, true
+	return cloneTask(*t), true
 }
 
 // List 按插入顺序返回全部任务副本。
@@ -138,7 +144,7 @@ func (s *Store) List() []Task {
 	defer s.mu.Unlock()
 	out := make([]Task, 0, len(s.order))
 	for _, id := range s.order {
-		out = append(out, *s.tasks[id])
+		out = append(out, cloneTask(*s.tasks[id]))
 	}
 	return out
 }

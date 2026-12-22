@@ -70,6 +70,11 @@ func CanTransition(from, to Status) bool {
 type Task struct {
 	ID            string    `json:"id"`
 	Source        string    `json:"source"` // "repl" | "acp:<client>"
+	FeatureID     string    `json:"feature_id,omitempty"`
+	Key           string    `json:"key,omitempty"`            // feature 内任务键（T001…），散任务为空
+	DependsOn     []string  `json:"depends_on,omitempty"`     // 同 feature 内依赖的 key
+	BlockedReason string    `json:"blocked_reason,omitempty"` // 仅 queued 且依赖未满足时有值
+	DiffStat      string    `json:"diff_stat,omitempty"`      // code 任务合并前的 diff 摘要
 	Kind          Kind      `json:"kind"`
 	Prompt        string    `json:"prompt"`
 	Repo          string    `json:"repo"` // code 任务必须；general 任务可选（workdir）
