@@ -150,6 +150,11 @@ func (o *Orchestrator) Run(ctx context.Context, t *task.Task, spec WorkerSpec, o
 			return Outcome{}, o.fail(ctx, t, fmt.Errorf("collect commits: %w", err))
 		}
 		t.Commits = commits
+		diffStat, err := CollectDiffStat(ctx, t.Worktree, t.BaseCommit)
+		if err != nil {
+			return Outcome{}, o.fail(ctx, t, fmt.Errorf("collect diff stat: %w", err))
+		}
+		t.DiffStat = diffStat
 	}
 	if err := t.Transition(task.StatusAwaitingReview); err != nil {
 		return Outcome{}, o.fail(ctx, t, err)

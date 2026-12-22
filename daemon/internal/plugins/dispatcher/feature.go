@@ -22,7 +22,7 @@ const maxFeatureManifestBytes = 1 << 20
 func (p *DispatcherPlugin) handleFeature(ctx *model.Context) error {
 	args := ctx.Args
 	if len(args) == 0 || args[0] == "help" {
-		ctx.Writer("用法:\n  /feature import <manifest.json|tasks.md> [--dry-run] [--confirm] [--request-key <key>]\n  /feature ls\n  /feature show <feature_id>\n")
+		ctx.Writer("用法:\n  /feature import <manifest.json|tasks.md> [--dry-run] [--confirm] [--request-key <key>]\n  /feature ls\n  /feature show <feature_id>\n  /feature cascade <feature_id> <task_key> [--confirm]\n  /feature detach <feature_id> <task_key> <upstream_key> [--confirm]\n")
 		return nil
 	}
 	switch args[0] {
@@ -32,6 +32,10 @@ func (p *DispatcherPlugin) handleFeature(ctx *model.Context) error {
 		return p.handleFeatureList(ctx, args[1:])
 	case "show":
 		return p.handleFeatureShow(ctx, args[1:])
+	case "cascade":
+		return p.handleFeatureCascade(ctx, args[1:])
+	case "detach":
+		return p.handleFeatureDetach(ctx, args[1:])
 	default:
 		ctx.Writer("未知子命令；使用 /feature help 查看用法。\n")
 		return nil
@@ -83,6 +87,7 @@ func (p *DispatcherPlugin) handleFeatureImport(ctx *model.Context, args []string
 	}
 	if created {
 		p.audit("feature_create", feature.ID, feature.Fingerprint)
+		p.requestFeatureTick()
 		ctx.Writer(fmt.Sprintf("✔ Feature %s 已创建（%d tasks）\n", feature.ID, len(feature.Tasks)))
 	} else {
 		ctx.Writer(fmt.Sprintf("ℹ Feature %s 已存在（幂等重试）\n", feature.ID))
@@ -341,5 +346,23 @@ func (p *DispatcherPlugin) handleFeatureShow(ctx *model.Context, args []string) 
 	if feature.ImportState != "complete" {
 		ctx.Writer("⚠ import recovery pending\n")
 	}
+	return nil
+}
+
+func (p *DispatcherPlugin) handleFeatureCascade(ctx *model.Context, args []string) error {
+	if len(args) < 2 || len(args) > 3 || (len(args) == 3 && args[2] != "--confirm") {
+		ctx.Writer("用法: /feature cascade <feature_id> <task_key> [--confirm]\n")
+		return nil
+	}
+	p.featureCascade(args[0], args[1], len(args) == 3, ctx.Writer)
+	return nil
+}
+
+func (p *DispatcherPlugin) handleFeatureDetach(ctx *model.Context, args []string) error {
+	if len(args) < 3 || len(args) > 4 || (len(args) == 4 && args[3] != "--confirm") {
+		ctx.Writer("用法: /feature detach <feature_id> <task_key> <upstream_key> [--confirm]\n")
+		return nil
+	}
+	p.featureDetach(args[0], args[1], args[2], len(args) == 4, ctx.Writer)
 	return nil
 }

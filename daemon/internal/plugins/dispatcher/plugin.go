@@ -40,9 +40,12 @@ type DispatcherPlugin struct {
 	// running 追踪在跑的任务：taskID → cancel。Stop 时统一取消并等待退出。
 	// 后台任务（launch）与同步派发（dispatchSync）都必须登记 —— 否则 cancel
 	// 会删掉 worker 正在使用的 worktree/分支，且 Stop 在任务存活时关闭 store。
-	mu      sync.Mutex
-	running map[string]context.CancelFunc
-	wg      sync.WaitGroup
+	mu            sync.Mutex
+	running       map[string]context.CancelFunc
+	deferred      map[string]struct{}
+	wg            sync.WaitGroup
+	featureTicks  chan struct{}
+	featureTickMu sync.Mutex
 	// transitionMu 串行化任务终态迁移（approve/reject/cancel/complete）：
 	// 这些操作都是 Get→检查→Transition→Update，无 CAS 时 REPL 与 ACP service
 	// 并发 approve+reject 会以最后写入者获胜，被拒任务可能变成 done（评审 I1）。
@@ -140,13 +143,15 @@ func (p *DispatcherPlugin) snapshotLiveRoutes(taskID string) []acpRoute {
 // NewPlugin 构造 dispatcher 插件。cfg.Dispatch.Enabled=false 时 main 不会注册本插件。
 func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *DispatcherPlugin {
 	return &DispatcherPlugin{
-		cfg:        cfg,
-		paths:      paths,
-		running:    make(map[string]context.CancelFunc),
-		acpServers: make(map[*dispatch.Server]struct{}),
-		stopped:    make(chan struct{}),
-		acpRoutes:  make(map[string][]acpRoute),
-		liveRoutes: make(map[string][]acpRoute),
+		cfg:          cfg,
+		paths:        paths,
+		running:      make(map[string]context.CancelFunc),
+		deferred:     make(map[string]struct{}),
+		acpServers:   make(map[*dispatch.Server]struct{}),
+		stopped:      make(chan struct{}),
+		featureTicks: make(chan struct{}, 1),
+		acpRoutes:    make(map[string][]acpRoute),
+		liveRoutes:   make(map[string][]acpRoute),
 	}
 }
 
@@ -176,6 +181,7 @@ func (p *DispatcherPlugin) Init(h *model.Hub) error {
 	p.orch = dispatch.NewOrchestrator(store)
 	p.orch.SetStatusListener(func(t *task.Task, from, to task.Status) {
 		p.notifyStatus(t, from, to)
+		p.requestFeatureTick()
 	})
 	p.orch.SetProgress(func(taskID string, u protocol.SessionUpdateBody) {
 		if err := p.eventLog.Append(task.TaskEvent{
@@ -263,8 +269,10 @@ func (p *DispatcherPlugin) Start() error {
 	}
 	p.listener = ln
 
-	p.wg.Add(1)
+	p.wg.Add(2)
 	go p.acceptLoop()
+	go p.featureSchedulerLoop()
+	p.requestFeatureTick()
 	slog.Info("dispatcher: acp ingress listening", "socket", sockPath)
 	return nil
 }
@@ -769,11 +777,15 @@ func (h *acpIngress) detach(ctx context.Context, sessionID, cwd, prompt string, 
 func (p *DispatcherPlugin) atCapacity() (bool, int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	maxParallel := p.cfg.Dispatch.MaxParallel
-	if maxParallel <= 0 {
-		maxParallel = 1
-	}
+	maxParallel := p.maxParallel()
 	return len(p.running) >= maxParallel, maxParallel
+}
+
+func (p *DispatcherPlugin) maxParallel() int {
+	if p.cfg.Dispatch.MaxParallel <= 0 {
+		return 1
+	}
+	return p.cfg.Dispatch.MaxParallel
 }
 
 // dispatchSync 同步派发：连接存续期间跑完任务，进度实时回流。
@@ -793,12 +805,26 @@ func (h *acpIngress) dispatchSync(ctx context.Context, sessionID, cwd, prompt st
 	// 随之丢失），orch.Run 收尾还会把已取消的任务覆写回 awaiting_review。
 	runCtx, cancel := context.WithCancel(ctx)
 	p.mu.Lock()
+	select {
+	case <-p.stopped:
+		p.mu.Unlock()
+		cancel()
+		return "", statusError("dispatcher is stopping")
+	default:
+	}
+	if len(p.running) >= p.maxParallel() {
+		p.mu.Unlock()
+		cancel()
+		return "", statusError(fmt.Sprintf("已有 %d 个任务在运行（max_parallel=%d），稍后再派", p.maxParallel(), p.maxParallel()))
+	}
 	p.running[t.ID] = cancel
 	p.mu.Unlock()
+	defer cancel()
 	defer func() {
 		p.mu.Lock()
 		delete(p.running, t.ID)
 		p.mu.Unlock()
+		p.requestFeatureTick()
 	}()
 
 	// 进度路由：orchestrator 的全局 ProgressFunc 按 taskID 转回本连接
@@ -1009,6 +1035,7 @@ func (p *DispatcherPlugin) updateTask(t *task.Task) error {
 		return err
 	}
 	p.notifyStatus(t, old.Status, t.Status)
+	p.requestFeatureTick()
 	return nil
 }
 
@@ -1134,16 +1161,38 @@ func (p *DispatcherPlugin) noObserverReason(taskID string) string {
 func (p *DispatcherPlugin) launch(t *task.Task) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	p.mu.Lock()
+	select {
+	case <-p.stopped:
+		p.mu.Unlock()
+		cancel()
+		return
+	default:
+	}
+	if _, exists := p.running[t.ID]; exists {
+		p.mu.Unlock()
+		cancel()
+		return
+	}
+	if len(p.running) >= p.maxParallel() {
+		if t.FeatureID == "" {
+			p.deferred[t.ID] = struct{}{}
+		}
+		p.mu.Unlock()
+		cancel()
+		return
+	}
+	delete(p.deferred, t.ID)
 	p.running[t.ID] = cancel
+	p.wg.Add(1)
 	p.mu.Unlock()
 
-	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
 		defer func() {
 			p.mu.Lock()
 			delete(p.running, t.ID)
 			p.mu.Unlock()
+			p.requestFeatureTick()
 		}()
 
 		// M1：排队窗口期任务可能已被取消（store 已落 cancelled，手里的 t 还是

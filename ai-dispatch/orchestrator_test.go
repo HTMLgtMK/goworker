@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -21,12 +22,21 @@ import (
 type commitWorker struct {
 	conn *protocol.Conn
 
-	mu      sync.Mutex
-	workdir string
+	mu          sync.Mutex
+	workdir     string
+	writeChange bool
 }
 
 func newCommitWorker(rwc io.ReadWriteCloser) *commitWorker {
-	w := &commitWorker{conn: protocol.NewConn(rwc)}
+	return newCommitWorkerWithChange(rwc, false)
+}
+
+func newDiffWorker(rwc io.ReadWriteCloser) *commitWorker {
+	return newCommitWorkerWithChange(rwc, true)
+}
+
+func newCommitWorkerWithChange(rwc io.ReadWriteCloser, writeChange bool) *commitWorker {
+	w := &commitWorker{conn: protocol.NewConn(rwc), writeChange: writeChange}
 	w.conn.Handle(protocol.MethodInitialize, func(context.Context, json.RawMessage) (any, error) {
 		return protocol.InitializeResponse{ProtocolVersion: protocol.Version}, nil
 	})
@@ -62,6 +72,14 @@ func (w *commitWorker) handlePrompt(ctx context.Context, params json.RawMessage)
 	w.mu.Unlock()
 	// git 仓库里才产生 commit（general 任务在非 git 目录跑）
 	if DetectGit(ctx, dir) {
+		if w.writeChange {
+			if err := os.WriteFile(filepath.Join(dir, "result.txt"), []byte("feature result\n"), 0o600); err != nil {
+				return nil, err
+			}
+			if out, err := exec.Command("git", "-C", dir, "add", "result.txt").CombinedOutput(); err != nil {
+				return nil, fmt.Errorf("worker git add: %w: %s", err, out)
+			}
+		}
 		cmd := exec.Command("git", "-C", dir, "commit", "--allow-empty", "-m", "worker commit")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("worker commit: %w: %s", err, out)
@@ -163,6 +181,31 @@ func TestOrchestrator_CodeTaskHappyPath(t *testing.T) {
 	}
 
 	// 测试收尾：清 worktree
+	_ = RemoveWorktree(context.Background(), repo, outcome.Task.Worktree, outcome.Task.Branch, true)
+}
+
+func TestOrchestrator_CodeTaskPersistsDiffStatBeforeReview(t *testing.T) {
+	repo := initRepo(t)
+	store, err := task.Open(filepath.Join(t.TempDir(), "tasks.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	orch := NewOrchestrator(store)
+	orch.SetOpener(workerOpener(t, newDiffWorker))
+	tk := newCodeTask(repo)
+	outcome, err := orch.Run(context.Background(), tk, WorkerSpec{Name: "fake", Command: "fake"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(outcome.Task.DiffStat, "result.txt") || !strings.Contains(outcome.Task.DiffStat, "1 insertion") {
+		t.Fatalf("diff stat = %q", outcome.Task.DiffStat)
+	}
+	saved, ok := store.Get(tk.ID)
+	if !ok || saved.DiffStat != outcome.Task.DiffStat {
+		t.Fatalf("stored diff stat = %q, outcome = %q, ok=%v", saved.DiffStat, outcome.Task.DiffStat, ok)
+	}
 	_ = RemoveWorktree(context.Background(), repo, outcome.Task.Worktree, outcome.Task.Branch, true)
 }
 

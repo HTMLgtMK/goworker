@@ -74,6 +74,15 @@ func CollectCommits(ctx context.Context, dir, base string) ([]string, error) {
 	return collectCommitsWith(ctx, runGit, dir, base)
 }
 
+// CollectDiffStat returns the summary of changes between base and HEAD.
+func CollectDiffStat(ctx context.Context, dir, base string) (string, error) {
+	out, err := runGit(ctx, dir, "diff", "--stat", base+"..HEAD")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
 func collectCommitsWith(ctx context.Context, run gitRunner, dir, base string) ([]string, error) {
 	out, err := run(ctx, dir, "log", "--oneline", base+"..HEAD")
 	if err != nil {
