@@ -305,3 +305,15 @@ type GuardedConnectionBinder interface {
 type GuardedMultiSessionBinder interface {
 	BindConnectionSessionReferenceGuarded(connectionID, sessionID string, allowBind func() bool) bool
 }
+
+// DraftGreetingRequest is independent of any persisted session.
+type DraftGreetingRequest struct {
+	DraftID, CWD, Locale, Timezone string
+}
+
+// SessionGreetingSource exposes only independent generation and persisted reads.
+type SessionGreetingSource interface {
+	SessionGreetingAvailable() bool
+	GenerateDraftGreeting(context.Context, string, DraftGreetingRequest) (string, session.GreetingState, error)
+	GetSessionGreeting(string) (*session.GreetingState, error)
+}

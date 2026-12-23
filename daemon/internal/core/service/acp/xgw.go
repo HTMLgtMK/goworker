@@ -179,6 +179,12 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 	if fh.multi != nil {
 		fh.registerXGWMethod(server, XMethodSessionArchive, fh.xgwSessionArchive)
 	}
+	if fh.greetingSource != nil {
+		if _, ok := fh.multi.(model.DraftTransactionalBoundSessionCreator); ok {
+			fh.registerXGWMethod(server, xgwprotocol.MethodGreetingGenerate, fh.xgwGreetingGenerate)
+			fh.registerXGWMethod(server, xgwprotocol.MethodSessionGreetingGet, fh.xgwSessionGreetingGet)
+		}
+	}
 	if fh.titleReader != nil {
 		fh.registerXGWMethod(server, XMethodSessionTitleGet, fh.xgwSessionTitleGet)
 	}

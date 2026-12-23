@@ -18,8 +18,9 @@ const (
 	kindCheckpoint      = "checkpoint"
 	kindCursor          = "cursor"
 	kindMetadata        = "metadata"
-	kindWorkspace       = "workspace"        // 工作目录声明，读取时采用最后一条
-	kindArchived        = "archived"         // 不可逆的归档终态标记
+	kindWorkspace       = "workspace" // 工作目录声明，读取时采用最后一条
+	kindArchived        = "archived"  // 不可逆的归档终态标记
+	kindGreeting        = "greeting"
 	kindTitle           = "title"            // 标题状态，读取时采用最后一条
 	kindSecurityState   = "security_state"   // session 审批模式状态
 	kindSecurityRule    = "security_rule"    // session scoped rule grant/revoke event
@@ -97,6 +98,14 @@ type TitleState struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// GreetingState is immutable session metadata, never a conversation node.
+type GreetingState struct {
+	Text        string    `json:"text"`
+	Suggestions []string  `json:"suggestions"`
+	GeneratedAt time.Time `json:"generated_at"`
+	Source      string    `json:"source"`
+}
+
 // ApprovalMode identifies how a session routes tool approvals.
 type ApprovalMode string
 
@@ -171,6 +180,7 @@ type Record struct {
 	Meta     *metadataFields      // kind == kindMetadata
 	Ws       *workspaceFields     // kind == kindWorkspace
 	Arc      *archivedFields      // kind == kindArchived
+	Greeting *GreetingState       // kind == kindGreeting
 	Title    *TitleState          // kind == kindTitle
 	Security *securityStateFields // kind == kindSecurityState
 	Rule     *securityRuleFields  // kind == kindSecurityRule
@@ -245,6 +255,10 @@ func (r Record) Created() time.Time {
 		if r.Arc != nil {
 			return r.Arc.CreatedAt
 		}
+	case kindGreeting:
+		if r.Greeting != nil {
+			return r.Greeting.GeneratedAt
+		}
 	case kindTitle:
 		if r.Title != nil {
 			return r.Title.CreatedAt
@@ -290,6 +304,10 @@ func (r Record) MarshalJSON() ([]byte, error) {
 		Path         string                     `json:"path,omitempty"`
 		Title        string                     `json:"title,omitempty"`
 		TitleVersion uint64                     `json:"titleVersion,omitempty"`
+		Text         string                     `json:"text,omitempty"`
+		Suggestions  []string                   `json:"suggestions,omitempty"`
+		GeneratedAt  *time.Time                 `json:"generated_at,omitempty"`
+		Source       string                     `json:"source,omitempty"`
 		Version      uint16                     `json:"version,omitempty"`
 		Revision     uint64                     `json:"revision,omitempty"`
 		ApprovalMode ApprovalMode               `json:"approval_mode,omitempty"`
@@ -339,6 +357,11 @@ func (r Record) MarshalJSON() ([]byte, error) {
 	case kindWorkspace:
 		if r.Ws != nil {
 			f.Path = r.Ws.Path
+		}
+	case kindGreeting:
+		if r.Greeting != nil {
+			f.Text, f.Suggestions, f.Source = r.Greeting.Text, r.Greeting.Suggestions, r.Greeting.Source
+			f.GeneratedAt = &r.Greeting.GeneratedAt
 		}
 	case kindTitle:
 		if r.Title != nil {
@@ -428,6 +451,12 @@ func (r *Record) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		r.Arc = &f
+	case kindGreeting:
+		var f GreetingState
+		if err := json.Unmarshal(data, &f); err != nil {
+			return err
+		}
+		r.Greeting = &f
 	case kindTitle:
 		var f TitleState
 		if err := json.Unmarshal(data, &f); err != nil {

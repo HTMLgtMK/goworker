@@ -33,6 +33,7 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
+	"github.com/tinguo/goworker/daemon/internal/greeting"
 	"github.com/tinguo/goworker/daemon/internal/providercontrol"
 )
 
@@ -97,6 +98,7 @@ type AgentPlugin struct {
 	providerControl *providercontrol.Service
 	sessionEvents   sessionEventHub
 	titleAttempts   sync.Map
+	greetings       greeting.Service
 
 	// inFlight tracks external maintenance requests, which may be queued at a session gate.
 	// Stop closes admission, closes the manager, waits for these requests, and then releases

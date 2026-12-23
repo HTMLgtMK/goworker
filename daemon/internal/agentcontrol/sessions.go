@@ -17,6 +17,7 @@ import (
 // SessionDraft holds options selected before a session exists. Empty fields use defaults.
 type SessionDraft struct {
 	ApprovalMode session.ApprovalMode
+	GreetingID   string
 }
 
 // SessionBinding is one connection's session selector, not a control lease or event

@@ -66,8 +66,9 @@ type FrontendHandler struct {
 	// guarded single-current-session fallback.
 	multi model.BoundSessionSource
 	// titleSource is optional so backends without fenced rename retain their existing surface.
-	titleSource model.SessionTitleSource
-	titleReader model.SessionTitleReader
+	titleSource    model.SessionTitleSource
+	titleReader    model.SessionTitleReader
+	greetingSource model.SessionGreetingSource
 	// titleGenerator is optional: only backends that can create a title advertise title/generate.
 	titleGenerator model.SessionTitleGeneratorSource
 
@@ -207,6 +208,9 @@ func NewFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Comma
 			// 只读判定面(可选能力,缺省 nil 时落单活动降级路径)。
 			if multi, ok := sessions.(model.BoundSessionSource); ok {
 				handler.multi = multi
+			}
+			if greetings, ok := sessions.(model.SessionGreetingSource); ok && greetings.SessionGreetingAvailable() {
+				handler.greetingSource = greetings
 			}
 			if reader, ok := sessions.(model.SessionTitleReader); ok {
 				handler.titleReader = reader
