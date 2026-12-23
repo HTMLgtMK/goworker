@@ -2,6 +2,7 @@ package greeting
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -155,5 +156,124 @@ func TestGenerationPanicWakesCoalescedCallers(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("coalesced caller stranded after panic")
+	}
+}
+
+func TestGenerateEvictsOldestClaimedUnderCapacityPressure(t *testing.T) {
+	ctx := context.Background()
+	var service Service
+	scope := Scope{ConnectionID: "conn"}
+	generate := func(context.Context) session.GreetingState { return Fallback("en") }
+	results := make([]Result, maxEntries)
+	for i := range results {
+		var err error
+		results[i], err = service.Generate(ctx, scope, fmt.Sprint(i), generate)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Claim in a different order from generation to verify claim-time ordering.
+	early, releaseEarly := service.Claim(scope, results[1].ID)
+	late, releaseLate := service.Claim(scope, results[0].ID)
+	if early == nil || late == nil {
+		t.Fatal("failed to claim initial results")
+	}
+	service.mu.Lock()
+	service.entries[key{Scope: scope, DraftID: "1"}].claimedAt = time.Now().Add(-time.Second)
+	service.mu.Unlock()
+
+	// The cache may serve multiple connections. A new draft can proceed when
+	// it is full of previous results, without evicting any unclaimed result.
+	other := Scope{ConnectionID: "other"}
+	fresh, err := service.Generate(ctx, other, "new", generate)
+	if err != nil || fresh.ID == "" {
+		t.Fatalf("new draft = %+v, %v", fresh, err)
+	}
+	if len(service.entries) != maxEntries {
+		t.Fatalf("cache size = %d", len(service.entries))
+	}
+	if _, ok := service.entries[key{Scope: scope, DraftID: "1"}]; ok {
+		t.Fatal("oldest claim was not evicted")
+	}
+	if value, _ := service.Claim(scope, results[1].ID); value != nil {
+		t.Fatal("evicted greeting ID remains claimable")
+	}
+	for i := 2; i < maxEntries; i++ {
+		got, err := service.Generate(ctx, scope, fmt.Sprint(i), generate)
+		if err != nil || got.ID != results[i].ID {
+			t.Fatalf("unclaimed draft %d changed: %+v, %v", i, got, err)
+		}
+	}
+
+	// Reusing the evicted draft may generate a replacement. A late rollback
+	// on the old entry must not unclaim that replacement.
+	replacement, err := service.Generate(ctx, scope, "1", generate)
+	if err != nil || replacement.ID == results[1].ID {
+		t.Fatalf("replacement = %+v, %v", replacement, err)
+	}
+	if value, _ := service.Claim(scope, replacement.ID); value == nil {
+		t.Fatal("replacement was not claimable")
+	}
+	releaseEarly()
+	if value, _ := service.Claim(scope, replacement.ID); value != nil {
+		t.Fatal("old rollback released replacement claim")
+	}
+	releaseLate()
+	if value, _ := service.Claim(scope, results[0].ID); value != nil {
+		t.Fatal("evicted late result restored by rollback")
+	}
+}
+
+func TestGenerateFullCachePreservesUnclaimedAndRolledBackResults(t *testing.T) {
+	ctx := context.Background()
+	var service Service
+	scope := Scope{ConnectionID: "conn"}
+	generate := func(context.Context) session.GreetingState { return Fallback("en") }
+	var first Result
+	for i := 0; i < maxEntries; i++ {
+		got, err := service.Generate(ctx, scope, fmt.Sprint(i), generate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = got
+		}
+	}
+	if _, err := service.Generate(ctx, scope, "new", generate); err == nil {
+		t.Fatal("full cache unexpectedly evicted an unclaimed entry")
+	}
+	value, release := service.Claim(scope, first.ID)
+	if value == nil {
+		t.Fatal("unclaimed result was lost")
+	}
+	release()
+	if _, err := service.Generate(ctx, scope, "new", generate); err == nil {
+		t.Fatal("full cache unexpectedly evicted a rolled-back entry")
+	}
+	if value, _ := service.Claim(scope, first.ID); value == nil {
+		t.Fatal("rollback no longer permits reclaim before capacity eviction")
+	}
+	if _, err := service.Generate(ctx, scope, "new", generate); err != nil {
+		t.Fatalf("claimed entry should now allow admission: %v", err)
+	}
+}
+
+func TestClaimedResultsCannotExhaustCacheAcrossConsecutiveDrafts(t *testing.T) {
+	ctx := context.Background()
+	var service Service
+	scope := Scope{ConnectionID: "conn"}
+	generate := func(context.Context) session.GreetingState { return Fallback("en") }
+	for i := 0; i < maxEntries*2; i++ {
+		got, err := service.Generate(ctx, scope, fmt.Sprint(i), generate)
+		if err != nil {
+			t.Fatalf("draft %d: %v", i, err)
+		}
+		if value, _ := service.Claim(scope, got.ID); value == nil {
+			t.Fatalf("draft %d could not be claimed", i)
+		}
+		if len(service.entries) > maxEntries {
+			t.Fatal("cache exceeded capacity")
+		}
 	}
 }

@@ -37,11 +37,11 @@ type Result struct {
 var errGenerationAborted = errors.New("greeting: generation aborted")
 
 type entry struct {
-	result  Result
-	err     error
-	done    chan struct{}
-	expires time.Time
-	claimed bool
+	result    Result
+	err       error
+	done      chan struct{}
+	expires   time.Time
+	claimedAt time.Time
 }
 
 type Service struct {
@@ -68,7 +68,7 @@ func (s *Service) Generate(ctx context.Context, scope Scope, draftID string, gen
 			return Result{}, ctx.Err()
 		}
 	}
-	if len(s.entries) >= maxEntries || s.active >= maxConcurrent {
+	if s.active >= maxConcurrent || (len(s.entries) >= maxEntries && !s.evictOldestClaimed()) {
 		s.mu.Unlock()
 		return Result{}, fmt.Errorf("greeting: capacity reached")
 	}
@@ -103,7 +103,8 @@ func (s *Service) Generate(ctx context.Context, scope Scope, draftID string, gen
 }
 
 // Claim reserves a completed result for one session only. A failed creation or
-// successful rollback releases the reservation; a successful creation retains it.
+// successful rollback releases the reservation; a successful creation retains it
+// until expiration or capacity pressure. An evicted reservation is not restored.
 func (s *Service) Claim(scope Scope, id string) (*session.GreetingState, func()) {
 	if id == "" {
 		return nil, func() {}
@@ -112,10 +113,10 @@ func (s *Service) Claim(scope Scope, id string) (*session.GreetingState, func())
 	defer s.mu.Unlock()
 	s.prune(time.Now())
 	for k, e := range s.entries {
-		if k.Scope != scope || e.result.ID != id || e.claimed || e.expires.IsZero() {
+		if k.Scope != scope || e.result.ID != id || !e.claimedAt.IsZero() || e.expires.IsZero() {
 			continue
 		}
-		e.claimed = true
+		e.claimedAt = time.Now()
 		result := cloneResult(e.result)
 		var once sync.Once
 		return &result.Greeting, func() {
@@ -123,12 +124,35 @@ func (s *Service) Claim(scope Scope, id string) (*session.GreetingState, func())
 				s.mu.Lock()
 				defer s.mu.Unlock()
 				if s.entries[k] == e {
-					e.claimed = false
+					e.claimedAt = time.Time{}
 				}
 			})
 		}
 	}
 	return nil, func() {}
+}
+
+// evictOldestClaimed makes room only for a new draft under capacity pressure.
+// Completed claimed results are preferred over any unclaimed or in-flight
+// draft. A rolled-back creation can reclaim its greeting unless its old
+// reservation was evicted. Never invalidate an unclaimed greeting ID.
+// Caller holds s.mu.
+func (s *Service) evictOldestClaimed() bool {
+	var oldestKey key
+	var oldest *entry
+	for k, e := range s.entries {
+		if e.claimedAt.IsZero() || e.expires.IsZero() {
+			continue
+		}
+		if oldest == nil || e.claimedAt.Before(oldest.claimedAt) {
+			oldestKey, oldest = k, e
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	delete(s.entries, oldestKey)
+	return true
 }
 
 func (s *Service) prune(now time.Time) {

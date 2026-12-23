@@ -793,7 +793,7 @@ App 打开到无会话草稿或用户显式新建草稿时，生成客户端唯�
 ```
 
 - `draftId` 是连接内的草稿身份，不是 session ID。重试同一草稿复用 ID；切换 workspace、Agent、语言或时区时新建 ID，旧请求返回后只有在仍匹配当前草稿时才展示。
-- `greetingId` 为服务端颁发的不透明临时凭证，绑定生成时的连接、声明的 cwd 与 agent resource snapshot，30 分钟 TTL，仅可成功绑定一个 session。重连/daemon 重启/过期或不匹配时不再有效。
+- `greetingId` 为服务端颁发的不透明临时凭证，绑定生成时的连接、声明的 cwd 与 agent resource snapshot，30 分钟 TTL，仅可成功绑定一个 session。重连/daemon 重启/过期或不匹配时不再有效。缓存满时只提前淘汰最早被 claim 的已生成结果；未 claim 或仍在生成的结果不参与容量淘汰。若创建回滚时原结果已被淘汰，无法重新绑定该结果，仍可正常聊天。
 - 模型故障、超时或格式错误返回 `source: "fallback"`；容量限制等 RPC 失败则由客户端直接展示默认欢迎语。生成过程中不禁用输入框，也不要求先收到结果才能发送消息。
 - UI 把 `greeting` 放在独立的 Header/Welcome component；最多三条 suggestions，点击只填入输入框，用户确认发送才成为真实 user message。
 
