@@ -98,13 +98,8 @@ func TestXGWDeviceCallCarriesRuntimeSessionAndRunIdentity(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"x-device":{"tools":true}}`), &caps); err != nil {
 		t.Fatalf("decode client capabilities: %v", err)
 	}
-	if _, err := client.InitializeWithRequest(context.Background(), protocol.InitializeRequest{
-		ProtocolVersion:    protocol.Version,
-		ClientCapabilities: caps,
-	}); err != nil {
-		t.Fatalf("initialize: %v", err)
-	}
-
+	// Install reverse-call handlers before initialize. The server probes x-device/tools
+	// immediately after writing the initialize response, racing late registration.
 	client.Handle(acpworker.MethodDeviceTools, func(context.Context, json.RawMessage) (any, error) {
 		return json.RawMessage(xgwDeviceToolsPayload), nil
 	})
@@ -139,6 +134,13 @@ func TestXGWDeviceCallCarriesRuntimeSessionAndRunIdentity(t *testing.T) {
 			return nil, fmt.Errorf("unexpected runtime session id %q", request.SessionID)
 		}
 	})
+
+	if _, err := client.InitializeWithRequest(context.Background(), protocol.InitializeRequest{
+		ProtocolVersion:    protocol.Version,
+		ClientCapabilities: caps,
+	}); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
 
 	newSession := func(cwd string) string {
 		t.Helper()

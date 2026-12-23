@@ -195,11 +195,15 @@ func TestClient_PromptFlow(t *testing.T) {
 
 	var mu sync.Mutex
 	var updates []protocol.SessionUpdateBody
+	updatesDone := make(chan struct{})
 	client.SetCallbacks(ClientCallbacks{
 		OnUpdate: func(u protocol.SessionUpdate) {
 			mu.Lock()
 			defer mu.Unlock()
 			updates = append(updates, u.Update)
+			if len(updates) == 2 {
+				close(updatesDone)
+			}
 		},
 		OnPermission: func(context.Context, protocol.PermissionRequest) (string, error) {
 			return "allow", nil
@@ -217,10 +221,21 @@ func TestClient_PromptFlow(t *testing.T) {
 		t.Errorf("agent prompt = %q", agent.promptText())
 	}
 
+	// Notifications run asynchronously in FIFO order. The prompt response can
+	// arrive before the last OnUpdate callback has finished.
+	select {
+	case <-updatesDone:
+	case <-time.After(5 * time.Second):
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("timed out waiting for updates: %+v", updates)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 	if len(updates) != 2 ||
 		updates[0].SessionUpdate != protocol.UpdateAgentMessageChunk ||
+		updates[0].Content == nil ||
 		updates[0].Content.Text != "working" ||
 		updates[1].SessionUpdate != protocol.UpdateToolCall ||
 		updates[1].ToolCallID != "tc_1" {
