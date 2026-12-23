@@ -456,6 +456,8 @@ func isEmptySessionData(path, id string) bool {
 			empty = metadataCount == 1 && rec.Meta != nil && rec.Meta.SessionID == id
 		case kindWorkspace:
 			empty = metadataCount == 1 && rec.Ws != nil && rec.Ws.Path != ""
+		case kindGreeting:
+			empty = metadataCount == 1 && rec.Greeting != nil && rec.Greeting.Text != ""
 		default:
 			empty = false
 		}

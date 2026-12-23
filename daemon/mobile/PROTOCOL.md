@@ -98,6 +98,8 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 | `x-goworker/session/attach` | 请求 | `{sessionId, afterSeq, mode?}` | `{currentRun, latestSeq, replayIntegrity, tookOver?}` | 建立事件订阅和独立生命周期引用；mode 不影响操作权限 |
 | `x-goworker/session/detach` | 请求 | `{sessionId, mode?}` | `{detached}` | 移除本连接的订阅及其独立引用；mode 不影响操作权限 |
 | `x-goworker/session/archive` | 请求 | `{sessionId}` | `{archived}` | 可路由 session，无需 attach |
+| `x-goworker/greeting/generate` | 请求 | `{draftId,cwd,locale,timezone}` | `{greetingId,greeting}` | 不需要（仅草稿，不创建会话） |
+| `x-goworker/session/greeting/get` | 请求 | `{sessionId}` | `{greeting: Greeting 或 null}` | 不需要（只读） |
 | `x-goworker/session/title/get` | 请求 | `{sessionId}` | `{title, titleVersion}` | 不需要（只读，支持清单 50 条之外的会话） |
 | `x-goworker/session/title/set` | 请求 | `{sessionId, title}` | `{updated}` | 可路由 session，无需 attach；标题去除首尾空白，1–80 个 Unicode 字符 |
 | `x-goworker/session/title/generate` | 请求 | `{sessionId}` | `{title, source}` | 可路由 session，无需 attach；按需用会话首个 user/assistant 轮生成并追加标题，标题为纯 last-wins，手动与自动生成不设优先级 |
@@ -766,3 +768,51 @@ daemon 侧已全部实现并有协议级集成测试覆盖（`xgw_integration_te
   扩展，不进标准面）同款先例；标准面回归由集成测试钉死
   （`TestXGWStandardMethodsUnaffected` 等）
 - 破坏性变更：`protocolVersion` 递增，Kotlin 客户端按 initialize 协商降级
+
+## 个性化欢迎语（Greeting V1）
+
+欢迎语是 session 级展示元数据，不是 ACP message、Run、Turn 或 Journal item。
+生成动作不创建 session，不经过 Agent.Run、middleware、工具调用或记忆提取。
+客户端只能在动态方法清单同时包含下列两个方法时启用该流程：
+
+| 方法 | 参数 | 响应 |
+| --- | --- | --- |
+| `x-goworker/greeting/generate` | `{draftId, cwd, locale, timezone}` | `{greetingId, greeting}` |
+| `x-goworker/session/greeting/get` | `{sessionId}` | `{greeting: Greeting \| null}` |
+
+### 新草稿
+
+App 打开到无会话草稿或用户显式新建草稿时，生成客户端唯一 `draftId`，异步发起：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"x-goworker/greeting/generate","params":{"draftId":"draft-uuid","cwd":"/project","locale":"zh-CN","timezone":"Asia/Shanghai"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"greetingId":"greeting_opaque","greeting":{"text":"早上好！今天想继续推进项目吗？","suggestions":["继续上次的任务","查看待优化事项"],"generatedAt":"2026-12-23T09:00:00+08:00","source":"llm_greeting_api"}}}
+```
+
+- `draftId` 是连接内的草稿身份，不是 session ID。重试同一草稿复用 ID；切换 workspace、Agent、语言或时区时新建 ID，旧请求返回后只有在仍匹配当前草稿时才展示。
+- `greetingId` 为服务端颁发的不透明临时凭证，绑定生成时的连接、声明的 cwd 与 agent resource snapshot，30 分钟 TTL，仅可成功绑定一个 session。重连/daemon 重启/过期或不匹配时不再有效。
+- 模型故障、超时或格式错误返回 `source: "fallback"`；容量限制等 RPC 失败则由客户端直接展示默认欢迎语。生成过程中不禁用输入框，也不要求先收到结果才能发送消息。
+- UI 把 `greeting` 放在独立的 Header/Welcome component；最多三条 suggestions，点击只填入输入框，用户确认发送才成为真实 user message。
+
+### 首条真实消息
+
+若欢迎语在首条真实消息发送前已获取，标准 `session/new` 附带：
+```json
+{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/project","mcpServers":[],"_meta":{"x-goworker.session-greeting":{"version":1,"greetingId":"greeting_opaque"}}}}
+```
+可同时携带现有 `x-goworker.session-create` 审批模式元数据，互不影响。
+若未生成完成则立即正常创建 session，不附带 greetingId，丢弃旧草稿晚到响应。
+会话创建成功后按正常 ACP 流程提交 `session/prompt`，不要发送欢迎语生成 Prompt。
+客户端应查询 `session/greeting/get` 确认最终持久化结果；未知、过期或已消费的 ID 不阻止 session 创建，查询返回 null 即未绑定。未发出的 session/new 响应触发事务回滚时，成功回滚会释放同一草稿的绑定保留。
+
+### 恢复会话
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"x-goworker/session/greeting/get","params":{"sessionId":"sess_canonical"}}
+```
+
+`greeting` 是不可变的结果对象，或 null（老会话、未绑定的新会话）；重入、重连、归档、compact、rewind 不重新生成。
+服务端独立写入 session JSONL 的 `kind: "greeting"` 行，而非 message。消息流、LLM 正式上下文、记忆提取、run token 用量不包含欢迎语生成数据。仅有 greeting 的空 session 不因此变成有效历史会话。V1 不包含流式欢迎语、历史编辑、定时刷新及自动执行 suggestions。

@@ -133,6 +133,11 @@ func (p *AgentPlugin) initializeAISession(ctx context.Context, managed aisession
 			return nil, errors.Join(fmt.Errorf("agent: initialize approval mode: %w", err), p.repo.CloseSession(id))
 		}
 	}
+	if value, ok := ctx.Value(initialGreetingKey{}).(*session.GreetingState); ok && value != nil {
+		if err := st.AppendGreeting(*value); err != nil {
+			slog.Warn("agent: persist initial greeting failed", "session", id, "err", err)
+		}
+	}
 	if st.Archived() {
 		_ = p.repo.CloseSession(id)
 		return nil, boundSessionUnknownErr(id)
@@ -203,7 +208,7 @@ func (p *AgentPlugin) CreateBoundSessionFromDraft(cwd, connectionID string, draf
 	if p.repo == nil {
 		return p.createInMemoryBoundSessionWithMode(cwd, connectionID, mode)
 	}
-	id, _, err := p.createBoundSessionWithMode(cwd, p.currentResources(), connectionID, false, mode)
+	id, _, err := p.createBoundSessionWithMode(cwd, p.currentResources(), connectionID, false, mode, draft.GreetingID)
 	return id, err
 }
 
@@ -268,7 +273,7 @@ func (p *AgentPlugin) CreateBoundSessionWithRollbackFromDraft(cwd, connectionID 
 	if err != nil {
 		return "", nil, err
 	}
-	return p.createBoundSessionWithMode(cwd, p.currentResources(), connectionID, false, mode)
+	return p.createBoundSessionWithMode(cwd, p.currentResources(), connectionID, false, mode, draft.GreetingID)
 }
 
 func (p *AgentPlugin) createBoundSessionWithResources(cwd string, resources *sessionResources) (string, func() error, error) {
@@ -285,10 +290,10 @@ func (p *AgentPlugin) createBoundSessionWithConnection(cwd string, resources *se
 	if err != nil {
 		return "", nil, err
 	}
-	return p.createBoundSessionWithMode(cwd, resources, connectionID, pending, mode)
+	return p.createBoundSessionWithMode(cwd, resources, connectionID, pending, mode, "")
 }
 
-func (p *AgentPlugin) createBoundSessionWithMode(cwd string, resources *sessionResources, connectionID string, pending bool, mode session.ApprovalMode) (string, func() error, error) {
+func (p *AgentPlugin) createBoundSessionWithMode(cwd string, resources *sessionResources, connectionID string, pending bool, mode session.ApprovalMode, greetingID string) (string, func() error, error) {
 	if p.repo == nil {
 		return "", nil, fmt.Errorf("agent: session persistence disabled")
 	}
@@ -316,8 +321,17 @@ func (p *AgentPlugin) createBoundSessionWithMode(cwd string, resources *sessionR
 		defer p.lifecycleMu.Unlock()
 	}
 	createCtx := context.WithValue(context.Background(), initialApprovalModeKey{}, mode)
+	var releaseGreeting = func() {}
+	if greetingID != "" {
+		value, release := p.greetings.Claim(greetingScope(connectionID, declared, resources), greetingID)
+		releaseGreeting = release
+		if value != nil {
+			createCtx = context.WithValue(createCtx, initialGreetingKey{}, value)
+		}
+	}
 	created, err := p.aiSessions.Create(createCtx, aisession.CreateOptions{Metadata: metadata})
 	if err != nil {
+		releaseGreeting()
 		return "", nil, fmt.Errorf("agent: create session: %w", err)
 	}
 	if connectionID != "" && p.control != nil {
@@ -347,6 +361,7 @@ func (p *AgentPlugin) createBoundSessionWithMode(cwd string, resources *sessionR
 			return abandonErr
 		}
 		rolledBack = true
+		releaseGreeting()
 		return nil
 	}
 	return created.ID().String(), rollback, nil

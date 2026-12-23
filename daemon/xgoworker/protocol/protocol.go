@@ -19,6 +19,8 @@ const (
 	MethodSessionAttach                = "x-goworker/session/attach"
 	MethodSessionDetach                = "x-goworker/session/detach"
 	MethodSessionArchive               = "x-goworker/session/archive"
+	MethodGreetingGenerate             = "x-goworker/greeting/generate"
+	MethodSessionGreetingGet           = "x-goworker/session/greeting/get"
 	MethodSessionTitleGet              = "x-goworker/session/title/get"
 	MethodSessionTitleSet              = "x-goworker/session/title/set"
 	MethodSessionTitleGenerate         = "x-goworker/session/title/generate"
@@ -536,6 +538,8 @@ func Methods() []string {
 		MethodSessionAttach,
 		MethodSessionDetach,
 		MethodSessionArchive,
+		MethodGreetingGenerate,
+		MethodSessionGreetingGet,
 		MethodSessionTitleGet,
 		MethodSessionTitleSet,
 		MethodSessionTitleGenerate,
@@ -574,4 +578,40 @@ func ProviderMethods() []string {
 		ProviderMethodUpsert,
 		ProviderMethodRemove,
 	}
+}
+
+// SessionGreetingKey identifies optional session/new draft metadata (version 1).
+const SessionGreetingKey = "x-goworker.session-greeting"
+const SessionGreetingVersion = 1
+
+type XSessionGreetingOptions struct {
+	Version    int    `json:"version"`
+	GreetingID string `json:"greetingId"`
+}
+
+type XGreetingGenerateParams struct {
+	DraftID  string `json:"draftId"`
+	CWD      string `json:"cwd"`
+	Locale   string `json:"locale"`
+	Timezone string `json:"timezone"`
+}
+
+type XGreeting struct {
+	Text        string    `json:"text"`
+	Suggestions []string  `json:"suggestions"`
+	GeneratedAt time.Time `json:"generatedAt"`
+	Source      string    `json:"source"`
+}
+
+type XGreetingGenerateResult struct {
+	GreetingID string    `json:"greetingId"`
+	Greeting   XGreeting `json:"greeting"`
+}
+
+type XSessionGreetingGetParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+type XSessionGreetingGetResult struct {
+	Greeting *XGreeting `json:"greeting"`
 }
