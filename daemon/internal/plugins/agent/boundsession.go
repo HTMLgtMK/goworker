@@ -135,6 +135,13 @@ func (p *AgentPlugin) initializeAISession(ctx context.Context, managed aisession
 	}
 	if value, ok := ctx.Value(initialGreetingKey{}).(*session.GreetingState); ok && value != nil {
 		if err := st.AppendGreeting(*value); err != nil {
+			// A recoverable append failure only loses the optional greeting.
+			// An unusable store cannot accept the first real prompt: fail the
+			// initializer so ai-session rolls back the new session and the
+			// caller releases its greeting claim.
+			if errors.Is(err, session.ErrStorePoisoned) || errors.Is(err, session.ErrStoreClosed) || errors.Is(err, session.ErrSecurityStateInvalid) {
+				return nil, errors.Join(fmt.Errorf("agent: initialize greeting on unusable store: %w", err), p.repo.CloseSession(id))
+			}
 			slog.Warn("agent: persist initial greeting failed", "session", id, "err", err)
 		}
 	}

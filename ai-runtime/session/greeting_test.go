@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -99,5 +100,43 @@ func TestGreetingOnlySessionRemainsEmpty(t *testing.T) {
 	deleted, err := repo.DeleteIfEmpty(context.Background(), id)
 	if err != nil || !deleted {
 		t.Fatalf("greeting only cleanup = %v, %v", deleted, err)
+	}
+}
+
+// An uncertain append is not equivalent to an ordinary optional greeting failure:
+// it fail-closes all subsequent session writes.
+func TestGreetingAppendFailurePoisonsStoreWhenRollbackFails(t *testing.T) {
+	st := openStore(t)
+	st.syncAppend = func() error {
+		if err := st.file.Close(); err != nil {
+			return err
+		}
+		return errors.New("injected sync failure")
+	}
+	err := st.AppendGreeting(GreetingState{Text: "Hello", GeneratedAt: time.Now(), Source: "fallback"})
+	if !errors.Is(err, ErrStorePoisoned) {
+		t.Fatalf("AppendGreeting error = %v, want ErrStorePoisoned", err)
+	}
+	if _, err := st.SecurityStateChecked(); !errors.Is(err, ErrStorePoisoned) {
+		t.Fatalf("security state error = %v, want ErrStorePoisoned", err)
+	}
+	if _, err := st.Commit(msgs("user", "first prompt")); !errors.Is(err, ErrStorePoisoned) {
+		t.Fatalf("Commit error = %v, want ErrStorePoisoned", err)
+	}
+}
+
+func TestGreetingRecoverableAppendFailureKeepsStoreUsable(t *testing.T) {
+	st := openStore(t)
+	st.syncAppend = func() error { return errors.New("injected sync failure") }
+	err := st.AppendGreeting(GreetingState{Text: "Hello", GeneratedAt: time.Now(), Source: "fallback"})
+	if err == nil || errors.Is(err, ErrStorePoisoned) {
+		t.Fatalf("AppendGreeting error = %v, want recoverable append failure", err)
+	}
+	st.syncAppend = nil
+	if st.Greeting() != nil {
+		t.Fatal("failed greeting was published")
+	}
+	if _, err := st.Commit(msgs("user", "first prompt")); err != nil {
+		t.Fatalf("first real prompt blocked by optional greeting: %v", err)
 	}
 }

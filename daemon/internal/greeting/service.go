@@ -5,6 +5,7 @@ package greeting
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -33,8 +34,11 @@ type Result struct {
 	Greeting session.GreetingState
 }
 
+var errGenerationAborted = errors.New("greeting: generation aborted")
+
 type entry struct {
 	result  Result
+	err     error
 	done    chan struct{}
 	expires time.Time
 	claimed bool
@@ -56,6 +60,9 @@ func (s *Service) Generate(ctx context.Context, scope Scope, draftID string, gen
 		s.mu.Unlock()
 		select {
 		case <-existing.done:
+			if existing.err != nil {
+				return Result{}, existing.err
+			}
 			return cloneResult(existing.result), nil
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
@@ -73,13 +80,25 @@ func (s *Service) Generate(ctx context.Context, scope Scope, draftID string, gen
 	s.active++
 	s.mu.Unlock()
 
-	result := Result{ID: "greeting_" + rand.Text(), Greeting: generate(ctx)}
-	s.mu.Lock()
-	e.result = cloneResult(result)
-	e.expires = time.Now().Add(cacheTTL)
-	s.active--
-	close(e.done)
-	s.mu.Unlock()
+	// Finalize even when a provider panics (the ACP boundary recovers it).
+	// A failed entry must not retain a slot or strand coalesced callers.
+	var result Result
+	completed := false
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.active--
+		if completed {
+			e.result = cloneResult(result)
+			e.expires = time.Now().Add(cacheTTL)
+		} else {
+			e.err = errGenerationAborted
+			delete(s.entries, k)
+		}
+		close(e.done)
+	}()
+	result = Result{ID: "greeting_" + rand.Text(), Greeting: generate(ctx)}
+	completed = true
 	return result, nil
 }
 

@@ -71,3 +71,89 @@ func TestCoalesceAndScopeClaim(t *testing.T) {
 		t.Fatal("expired claim")
 	}
 }
+
+// A recovered provider panic must not leave an in-flight entry in the cache.
+func TestGenerationPanicReleasesCapacityAndDraft(t *testing.T) {
+	var service Service
+	scope := Scope{ConnectionID: "conn"}
+	for i := 0; i < maxConcurrent; i++ {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected provider panic")
+				}
+			}()
+			_, _ = service.Generate(context.Background(), scope, "draft", func(context.Context) session.GreetingState {
+				panic("injected provider panic")
+			})
+		}()
+		if service.active != 0 || len(service.entries) != 0 {
+			t.Fatalf("panic leaked active=%d entries=%d", service.active, len(service.entries))
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := service.Generate(ctx, scope, "draft", func(context.Context) session.GreetingState {
+		return Fallback("en")
+	})
+	if err != nil || got.ID == "" {
+		t.Fatalf("retry after panic = %+v, %v", got, err)
+	}
+}
+
+// Done is evaluated by the coalescing select, so it provides a deterministic
+// signal that the follower already holds the failed leader's entry.
+type greetingWaitContext struct {
+	context.Context
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *greetingWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.started) })
+	return c.Context.Done()
+}
+
+func TestGenerationPanicWakesCoalescedCallers(t *testing.T) {
+	var service Service
+	scope := Scope{ConnectionID: "conn"}
+	leaderStarted, releaseLeader, leaderDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		defer func() { _ = recover() }()
+		_, _ = service.Generate(context.Background(), scope, "draft", func(context.Context) session.GreetingState {
+			close(leaderStarted)
+			<-releaseLeader
+			panic("injected provider panic")
+		})
+	}()
+	<-leaderStarted
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	waitCtx := &greetingWaitContext{Context: ctx, started: make(chan struct{})}
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := service.Generate(waitCtx, scope, "draft", func(context.Context) session.GreetingState {
+			return Fallback("en")
+		})
+		waitErr <- err
+	}()
+	select {
+	case <-waitCtx.started:
+	case <-ctx.Done():
+		close(releaseLeader)
+		<-leaderDone
+		t.Fatal("follower did not join leader")
+	}
+	close(releaseLeader)
+	<-leaderDone
+	select {
+	case err := <-waitErr:
+		if err != errGenerationAborted {
+			t.Fatalf("coalesced caller error = %v, want generation aborted", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("coalesced caller stranded after panic")
+	}
+}

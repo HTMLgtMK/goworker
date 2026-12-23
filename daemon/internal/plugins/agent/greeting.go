@@ -80,8 +80,10 @@ func (p *AgentPlugin) greetingContext(resources *sessionResources, cwd, locale s
 	if resources != nil && resources.instruction != nil && resources.instruction.Profile() != nil {
 		material.Profile = greetingLimit(resources.instruction.Profile().Content(), 1200)
 	}
-	if p.memory != nil {
-		if tasks, err := p.memory.OpenTasks(20); err == nil {
+	if p.memory != nil && cwd != "" {
+		// OpenTasks is globally ordered; limit only after workspace filtering,
+		// otherwise recent tasks in other projects can hide relevant tasks.
+		if tasks, err := p.memory.OpenTasks(0); err == nil {
 			for _, task := range tasks {
 				if task.Cwd == "" || normalizeSessionCWDSilent(task.Cwd) != cwd {
 					continue
