@@ -7,14 +7,16 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/tinguo/goworker/ai-core/core"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
 // Dependencies contains the host capabilities available to a built-in plugin factory.
 type Dependencies struct {
-	Runtime *runtimeconfig.Config
-	Paths   runtimeconfig.Paths
+	Observer core.Observer
+	Runtime  *runtimeconfig.Config
+	Paths    runtimeconfig.Paths
 }
 
 // Factory constructs a plugin without performing work during package initialization.

@@ -19,8 +19,9 @@ func RegisterPlugins(a *Application) error {
 	}
 
 	deps := pluginregistry.Dependencies{
-		Runtime: a.Runtime,
-		Paths:   defaultPaths(),
+		Runtime:  a.Runtime,
+		Observer: a.telemetry.Observer(),
+		Paths:    defaultPaths(),
 	}
 	for _, descriptor := range descriptors {
 		plugin, err := descriptor.New(context.Background(), deps)

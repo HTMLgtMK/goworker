@@ -54,7 +54,9 @@ func WithThinkingOptions(thinking provider.ThinkingOptions) ProviderOptions {
 	}
 }
 
-func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (*core.ChatResponse, error) {
+func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (result *core.ChatResponse, err error) {
+	ctx, obs := p.ObserveInference(ctx, req, "nonstream", "openai")
+	defer func() { provider.FinishInference(ctx, obs, result, err) }()
 	request := *req
 	if request.Model == "" {
 		request.Model = p.Model()
@@ -297,7 +299,14 @@ func thinkingText(name string, raw json.RawMessage) string {
 	return strings.Join(parts, "\n")
 }
 
-func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (<-chan core.Token, error) {
+func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (stream <-chan core.Token, err error) {
+	ctx, obs := p.ObserveInference(ctx, req, "stream", "openai")
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			provider.FinishInference(ctx, obs, nil, err)
+		}
+	}()
 	request := *req
 	if request.Model == "" {
 		request.Model = p.Model()
@@ -336,7 +345,8 @@ func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (<-cha
 	}
 
 	tokenCh := make(chan core.Token)
-	go p.readSSE(ctx, resp.Body, tokenCh)
+	handedOff = true
+	go p.readSSE(ctx, resp.Body, tokenCh, obs)
 	return tokenCh, nil
 }
 
@@ -349,9 +359,13 @@ func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (<-cha
 // done 语义保持与旧契约一致：finish_reason 所在 chunk 打 Done=true，代表
 // "本轮模型响应结束"——不等于整个 agent 运行结束，也不代表会话结束。
 // finish chunk 之后继续读到 [DONE]/EOF：include_usage 的 usage chunk 落在它后面。
-func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan<- core.Token) {
+func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan<- core.Token, obs core.Observation) {
 	defer body.Close()
 	defer close(tokenCh)
+	var final *core.ChatResponse
+	var streamErr error
+	firstChunk, firstText := false, false
+	defer func() { provider.FinishInference(ctx, obs, final, streamErr) }()
 
 	var (
 		content strings.Builder
@@ -363,8 +377,15 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 	acc := &streamAcc{content: &content, rcText: &rcText, rText: &rText, calls: &calls}
 	// 投递失败（ctx 取消）时直接返回，让 close(tokenCh) 收尾
 	send := func(tok core.Token) bool {
+		if !firstText && tok.Type == core.TokenTypeText && strings.TrimSpace(tok.Content) != "" {
+			firstText = true
+			obs.Mark(core.FirstText)
+		}
 		select {
 		case tokenCh <- tok:
+			if tok.Response != nil {
+				final = tok.Response
+			}
 			return true
 		case <-ctx.Done():
 			return false
@@ -381,6 +402,7 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 
 		line, err := reader.ReadString('\n')
 		if err != nil && err != io.EOF {
+			streamErr = err
 			// 传输中断（连接重置等）：按失败处理，跳过末尾重组——
 			// 绝不能把截断的半截响应当成功交付，那会污染会话历史
 			return
@@ -394,6 +416,10 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 			}
 			var chunk core.StreamChunk
 			if jsonErr := json.Unmarshal([]byte(data), &chunk); jsonErr == nil {
+				if !firstChunk {
+					firstChunk = true
+					obs.Mark(core.FirstChunk)
+				}
 				if chunk.Usage != nil {
 					usage = chunk.Usage
 				}

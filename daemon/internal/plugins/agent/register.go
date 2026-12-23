@@ -21,5 +21,5 @@ func newAgentFactory(_ context.Context, deps pluginregistry.Dependencies) (model
 	if deps.Runtime == nil {
 		return nil, fmt.Errorf("agent: runtime config is required")
 	}
-	return NewPlugin(deps.Runtime, deps.Paths), nil
+	return NewPlugin(deps.Runtime, deps.Paths, deps.Observer), nil
 }

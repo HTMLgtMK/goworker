@@ -757,7 +757,11 @@ func TestClientToolProxyExecuteInvokeAndTimeoutFail(t *testing.T) {
 	// 无绑定:等待满短预算 → 明确失败文本(error 恒 nil,不 panic、不中断)。
 	empty := NewClientToolProxy(NewCapabilityRegistry(), "sess-1", specs, 80*time.Millisecond)
 	start := time.Now()
-	res, err := empty[0].Execute(withRunIdentity(context.Background(), "sess-1", "run-test"), map[string]any{})
+	ctx, status := core.WithToolOutcome(withRunIdentity(context.Background(), "sess-1", "run-test"))
+	res, err := empty[0].Execute(ctx, map[string]any{})
+	if got := status.Outcome(err); got != core.OutcomeTimeout {
+		t.Errorf("telemetry outcome=%s, want timeout", got)
+	}
 	if err != nil {
 		t.Fatalf("timeout exit must be a tool result, not an error: %v", err)
 	}

@@ -493,14 +493,16 @@ func executeCapabilityToolForSpec(ctx context.Context, reg *CapabilityRegistry, 
 		timerC    <-chan time.Time
 		waitStart time.Time
 		waiting   bool
+		waitObs   core.Observation
 	)
-	leaveWait := func() {
+	leaveWait := func(outcome string) {
 		if waiting {
+			waitObs.End(outcome)
 			waiting = false
 			onWait(false)
 		}
 	}
-	defer leaveWait() // 兜底:任何 return 前收敛等待态(出口矩阵的安全网)
+	defer leaveWait(core.OutcomeError) // 兜底:任何 return 前收敛等待态(出口矩阵的安全网)
 	defer func() {
 		if timer != nil {
 			timer.Stop()
@@ -512,7 +514,7 @@ func executeCapabilityToolForSpec(ctx context.Context, reg *CapabilityRegistry, 
 		if ok {
 			// 绑定在(直接命中 / 等待中重绑成功):先收敛等待态再执行
 			// (「→ onWait(false) → 重绑成功则 Invoke」)。
-			leaveWait()
+			leaveWait(core.OutcomeSuccess)
 			result, err := exec.Invoke(ctx, toolName, argsJSON)
 			if err == nil {
 				return result, nil
@@ -525,6 +527,7 @@ func executeCapabilityToolForSpec(ctx context.Context, reg *CapabilityRegistry, 
 		}
 		if !waiting {
 			waiting = true
+			_, waitObs = core.StartObservation(ctx, core.Operation{Name: core.ObserveDeviceWait, Tool: toolName, ToolType: "device"})
 			onWait(true)
 			if timer == nil {
 				timer = time.NewTimer(wait)
@@ -537,10 +540,13 @@ func executeCapabilityToolForSpec(ctx context.Context, reg *CapabilityRegistry, 
 			// 唤醒:回顶部重查 registry(通知可能来自不含本工具的重绑/TTL
 			// 刷新,事实源是 registry 的 Bind;不匹配继续等)。
 		case <-ctx.Done():
-			leaveWait()
+			outcome := core.ObservationOutcome(ctx.Err())
+			leaveWait(outcome)
+			core.ReportToolOutcome(ctx, outcome)
 			return capabilityFailureText(toolName, time.Since(waitStart)), nil
 		case <-timerC:
-			leaveWait()
+			leaveWait(core.OutcomeTimeout)
+			core.ReportToolOutcome(ctx, core.OutcomeTimeout)
 			return capabilityFailureText(toolName, time.Since(waitStart)), nil
 		}
 	}

@@ -58,7 +58,9 @@ func (m *MemoryMiddleware) SearchOnce(ctx context.Context, query string) string 
 	if !m.cfg.Enabled || m.client == nil {
 		return ""
 	}
-	results, err := m.client.Search(ctx, query, m.cfg.TaskInjectN, m.cfg.LtmInjectTopK)
+	searchCtx, obs := core.StartObservation(ctx, core.Operation{Name: core.ObserveMemory})
+	results, err := m.client.Search(searchCtx, query, m.cfg.TaskInjectN, m.cfg.LtmInjectTopK)
+	obs.End(core.ObservationOutcome(err))
 	if err != nil {
 		slog.Warn("memory: search failed, skipping injection", "err", err)
 		return ""

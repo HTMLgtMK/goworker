@@ -21,7 +21,7 @@ func (a *llmAdapter) Chat(ctx context.Context, req *memory.ChatRequest) (*memory
 		Messages: toCoreMessages(req.Messages),
 		JSONMode: req.JSONMode,
 	}
-	resp, err := a.inner.Chat(ctx, coreReq)
+	resp, err := a.inner.Chat(core.WithObservationPurpose(ctx, "memory"), coreReq)
 	if err != nil {
 		return nil, err
 	}

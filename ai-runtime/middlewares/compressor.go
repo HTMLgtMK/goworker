@@ -118,7 +118,7 @@ func (c *Compressor) summarize(ctx context.Context, old []core.Message) (string,
 			old...,
 		),
 	}
-	resp, err := c.provider.Chat(ctx, req)
+	resp, err := c.provider.Chat(core.WithObservationPurpose(ctx, "compression"), req)
 	if err != nil {
 		return "", nil, fmt.Errorf("summarize history: %w", err)
 	}

@@ -62,7 +62,9 @@ func NewProvider(name, endpoint, apiKey, model string, client *http.Client, auth
 	return provider
 }
 
-func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (*core.ChatResponse, error) {
+func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (result *core.ChatResponse, err error) {
+	ctx, obs := p.ObserveInference(ctx, req, "nonstream", "anthropic")
+	defer func() { provider.FinishInference(ctx, obs, result, err) }()
 	wireReq, err := p.buildMessageRequest(req)
 	if err != nil {
 		return nil, err
@@ -116,7 +118,14 @@ func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (*core.ChatR
 // ChatStream 走 SSE 流式请求（stream:true）：thinking/text 增量实时投递，
 // tool_use 的 input_json_delta 按 content block 重组（不透传），流结束把完整
 // 响应作为收尾 token 交付（agent 据此回填历史与触发 AfterModel）。
-func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (<-chan core.Token, error) {
+func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (stream <-chan core.Token, err error) {
+	ctx, obs := p.ObserveInference(ctx, req, "stream", "anthropic")
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			provider.FinishInference(ctx, obs, nil, err)
+		}
+	}()
 	wireReq, err := p.buildMessageRequest(req)
 	if err != nil {
 		return nil, err
@@ -192,11 +201,14 @@ func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (<-cha
 		tokenCh := make(chan core.Token, 1)
 		tokenCh <- core.Token{Type: core.TokenTypeText, Done: true, Response: full}
 		close(tokenCh)
+		provider.FinishInference(ctx, obs, full, nil)
+		handedOff = true
 		return tokenCh, nil
 	}
 
 	tokenCh := make(chan core.Token)
-	go p.readSSE(ctx, resp.Body, tokenCh)
+	handedOff = true
+	go p.readSSE(ctx, resp.Body, tokenCh, obs)
 	return tokenCh, nil
 }
 
@@ -217,9 +229,13 @@ type anthropicStreamBlockState struct {
 // readSSE 解析 Anthropic Messages SSE：按 data.type 分派（event: 行不参与判别，
 // 部分兼容代理只发 data:），thinking/text 增量即时投递，tool_use 分片重组，
 // 流结束组装完整 ChatResponse 随收尾 token 交付。
-func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan<- core.Token) {
+func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan<- core.Token, obs core.Observation) {
 	defer body.Close()
 	defer close(tokenCh)
+	var final *core.ChatResponse
+	var streamErr error
+	firstChunk, firstText := false, false
+	defer func() { provider.FinishInference(ctx, obs, final, streamErr) }()
 
 	var (
 		blocks     []*anthropicStreamBlockState
@@ -230,8 +246,15 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 		sawContent bool
 	)
 	send := func(tok core.Token) bool {
+		if !firstText && tok.Type == core.TokenTypeText && strings.TrimSpace(tok.Content) != "" {
+			firstText = true
+			obs.Mark(core.FirstText)
+		}
 		select {
 		case tokenCh <- tok:
+			if tok.Response != nil {
+				final = tok.Response
+			}
 			return true
 		case <-ctx.Done():
 			return false
@@ -273,6 +296,10 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 			if data != "" && data != "[DONE]" {
 				var ev anthropicStreamEvent
 				if json.Unmarshal([]byte(data), &ev) == nil {
+					if !firstChunk {
+						firstChunk = true
+						obs.Mark(core.FirstChunk)
+					}
 					switch ev.Type {
 					case "message_start":
 						if ev.Message != nil {
@@ -358,6 +385,7 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		streamErr = err
 		// 传输中断或单行超长（bufio.ErrTooLong）：不重组半截响应（会污染会话历史），
 		// 保留可观测日志让排查不靠猜。
 		slog.Warn("anthropic: SSE stream read failed", "provider", p.Name(), "err", err)

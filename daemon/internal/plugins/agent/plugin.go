@@ -45,9 +45,10 @@ const defaultHTTPTimeout = 2 * time.Minute
 // AgentPlugin 是 /agent 插件入口，只负责三件事：持有会话状态、注册命令、管理生命周期。
 // 配置与路径由 NewPlugin 构造函数注入（model.Hub.Config 已 any 化，插件不再从 hub 读配置）。
 type AgentPlugin struct {
-	cfg   *runtimeconfig.Config
-	paths runtimeconfig.Paths
-	hub   *model.Hub
+	observer core.Observer
+	cfg      *runtimeconfig.Config
+	paths    runtimeconfig.Paths
+	hub      *model.Hub
 	// manager 注册每个会话的 runtime，并提供执行 gate 与 run 生命周期管理。Stop 时
 	// 通过 manager.Close 收口全部 run。
 	manager *runtimeagent.SessionManager
@@ -126,15 +127,18 @@ type AgentPlugin struct {
 // NewPlugin builds the agent from injected runtime configuration and host paths. Init prepares
 // shared resources but does not create a session; sessions are created only at explicit
 // session boundaries (ACP session/new, CLI first prompt, or /new after a selected session).
-func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *AgentPlugin {
+func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths, observers ...core.Observer) *AgentPlugin {
 	// Manager options apply configured run quotas, publish the gate reentry marker into
 	// run contexts, and register the terminal-run hook. The reentry marker lets a run invoke
 	// same-session commands without requeuing on its own gate.
 	p := &AgentPlugin{cfg: cfg, paths: paths}
+	if len(observers) > 0 {
+		p.observer = observers[0]
+	}
 	p.reviewerLimiter = runtimereviewer.NewLimiter(cfg.Reviewer.EffectiveLimits().MaxConcurrent)
 	client := p.createhHttpClient()
-	p.providerFactory = acpworker.ProviderFactory(client)
-	p.reviewerProviderFactory = acpworker.ReviewerProviderFactory(client)
+	p.providerFactory = acpworker.ProviderFactory(client, p.observer)
+	p.reviewerProviderFactory = acpworker.ReviewerProviderFactory(client, p.observer)
 	p.manager = runtimeagent.NewSessionManager(
 		runtimeagent.WithRunLimits(cfg.Session.MaxConcurrentRuns, cfg.Session.MaxPendingRuns),
 		runtimeagent.WithRunContext(runtimeagent.RunContextValue{Key: sessionGateKey{}, Value: p}),
@@ -721,7 +725,8 @@ func (p *AgentPlugin) startSession() {
 	// ③ Session-independent dependencies. Session-specific fields (Store/Title*/SessionEvent/
 	// RunJournal) are attached by the ai-session initializer at an explicit boundary.
 	p.deps = runtimeagent.SessionDeps{
-		Config: p.cfg,
+		Observer: p.observer,
+		Config:   p.cfg,
 		ConfigSnapshot: func() *runtimeconfig.Config {
 			if p.hub != nil && p.hub.ConfigSnapshot != nil {
 				return p.hub.ConfigSnapshot()

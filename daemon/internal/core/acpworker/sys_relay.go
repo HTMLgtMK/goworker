@@ -150,7 +150,10 @@ func CallDeviceTool(ctx context.Context, caller DeviceCaller, toolName string, a
 		Name:      name,
 		Arguments: argsJSON,
 	}
-	if err := caller.Call(ctx, MethodDeviceCall, request, &resp); err != nil {
+	rpcCtx, obs := core.StartObservation(ctx, core.Operation{Name: core.ObserveDeviceRPC, Tool: sysToolPrefix + name, ToolType: "device"})
+	err := caller.Call(rpcCtx, MethodDeviceCall, request, &resp)
+	obs.End(core.ObservationOutcome(err))
+	if err != nil {
 		return "", fmt.Errorf("device call %s: %w", name, err)
 	}
 	return resp.Result, nil

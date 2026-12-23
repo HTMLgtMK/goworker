@@ -16,21 +16,23 @@ import (
 
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/logger"
+	"github.com/tinguo/goworker/ai-runtime/telemetry"
 	"github.com/tinguo/goworker/ai-sandbox"
 	"gopkg.in/yaml.v3"
 )
 
 // Config 是 goworker 的整体配置。
 type Config struct {
-	Frontend FrontendConfig               `yaml:"frontend"`
-	LLM      runtimeconfig.LLMConfig      `yaml:"llm"`
-	Reviewer runtimeconfig.ReviewerConfig `yaml:"reviewer,omitempty"`
-	Memory   runtimeconfig.MemoryConfig   `yaml:"memory"`
-	Sandbox  SandboxConfig                `yaml:"sandbox"`
-	Session  runtimeconfig.SessionConfig  `yaml:"session"`
-	MCP      runtimeconfig.MCPConfig      `yaml:"mcp"`
-	Dispatch runtimeconfig.DispatchConfig `yaml:"dispatch"`
-	Log      logger.Config                `yaml:"log"`
+	Telemetry telemetry.Config             `yaml:"telemetry,omitempty"`
+	Frontend  FrontendConfig               `yaml:"frontend"`
+	LLM       runtimeconfig.LLMConfig      `yaml:"llm"`
+	Reviewer  runtimeconfig.ReviewerConfig `yaml:"reviewer,omitempty"`
+	Memory    runtimeconfig.MemoryConfig   `yaml:"memory"`
+	Sandbox   SandboxConfig                `yaml:"sandbox"`
+	Session   runtimeconfig.SessionConfig  `yaml:"session"`
+	MCP       runtimeconfig.MCPConfig      `yaml:"mcp"`
+	Dispatch  runtimeconfig.DispatchConfig `yaml:"dispatch"`
+	Log       logger.Config                `yaml:"log"`
 }
 
 type FrontendConfig struct {
@@ -257,6 +259,9 @@ func (c *Config) Display() string {
 		cfg.Reviewer.Provider.APIKey = "***"
 	}
 	cfg.Reviewer.Provider.Endpoint = RedactEndpoint(cfg.Reviewer.Provider.Endpoint)
+	if cfg.Telemetry.Endpoint != "" {
+		cfg.Telemetry.Endpoint = RedactEndpoint(cfg.Telemetry.Endpoint)
+	}
 	data, _ := yaml.Marshal(cfg)
 	return string(data)
 }

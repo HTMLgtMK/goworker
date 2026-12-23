@@ -18,7 +18,8 @@ import (
 )
 
 type RunRequest struct {
-	Input string
+	ObservationParent context.Context // optional trace parent only, never a cancellation source
+	Input             string
 	// Config is captured when a run is accepted; callers normally leave it nil.
 	Config *runtimeconfig.Config
 	// ToolOptions controls runtime default-tool collection for this run. The zero value
@@ -111,6 +112,7 @@ type SecurityStateRevisionStore interface {
 // SessionDeps 是会话构造输入包：插件级资源 + 本会话参数，Init 组装后每次 NewSession 复用。
 // 其余字段跨会话不变。可变资源（instructions）的装载在 plugin 层，这里只收最终值。
 type SessionDeps struct {
+	Observer            core.Observer                                     // Optional host-owned telemetry sink; nil disables observation.
 	InitialApprovalMode session.ApprovalMode                              // Initial mode for a newly created in-memory session.
 	Config              *runtimeconfig.Config                             // Initial runtime configuration.
 	ConfigSnapshot      func() *runtimeconfig.Config                      // Current global config; called once for each accepted run.

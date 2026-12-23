@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
+	"github.com/tinguo/goworker/ai-runtime/telemetry"
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
+	"time"
 )
 
 // RunACPWorker 以 stdio ACP Agent 模式服务 ZCode 会话：配置解析、HTTP 客户端、
@@ -25,8 +28,18 @@ func RunACPWorker() error {
 		return err
 	}
 
+	observability, telemetryErr := telemetry.New(context.Background(), cfg.Telemetry)
+	if telemetryErr != nil {
+		log.Warn("telemetry disabled: initialization failed", "err", telemetryErr)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		_ = observability.Shutdown(ctx)
+	}()
 	server := acpworker.ServeACPWorker(acpworker.Stdio(), acpworker.ACPWorkerDeps{
 		Config:   runtimeCfg,
+		Observer: observability.Observer(),
 		AuditDir: defaultPaths().AuditDir,
 	})
 	// 阻塞到对端关闭输入（dispatcher spawn 的子进程随任务结束被回收）

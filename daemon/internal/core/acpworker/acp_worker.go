@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 
 // ACPWorkerDeps 是 worker 模式的最小装配输入。
 type ACPWorkerDeps struct {
+	Observer core.Observer
 	Config   *runtimeconfig.Config
 	AuditDir string // sandbox 审计目录（可空）
 	// Nil disables persistent Allow always for worker sessions.
@@ -123,13 +125,14 @@ func (w *acpWorker) setSession(sessionID, cwd string) {
 	}
 	newProvider := w.deps.NewProvider
 	if newProvider == nil {
-		newProvider = ProviderFactory(acpHTTPClient())
+		newProvider = ProviderFactory(acpHTTPClient(), w.deps.Observer)
 	}
 	newReviewer := w.deps.NewReviewer
 	if newReviewer == nil {
-		newReviewer = workerReviewerFactory(acpHTTPClient(), w.reviewerLimiter)
+		newReviewer = workerReviewerFactory(acpHTTPClient(), w.reviewerLimiter, w.deps.Observer)
 	}
 	w.sessions[sessionID] = runtimeagent.NewSession(runtimeagent.SessionDeps{
+		Observer:            w.deps.Observer,
 		InitialApprovalMode: initialMode,
 		Config:              w.deps.Config,
 		AuditDir:            w.deps.AuditDir,
@@ -144,8 +147,8 @@ func (w *acpWorker) setSession(sessionID, cwd string) {
 }
 
 // workerReviewerFactory keeps a shared limit even when a timed-out provider is still running.
-func workerReviewerFactory(client *http.Client, limiter *reviewer.Limiter) func(*runtimeconfig.Config) (middlewares.AutoReviewer, error) {
-	providerFactory := ReviewerProviderFactory(client)
+func workerReviewerFactory(client *http.Client, limiter *reviewer.Limiter, observers ...core.Observer) func(*runtimeconfig.Config) (middlewares.AutoReviewer, error) {
+	providerFactory := ReviewerProviderFactory(client, observers...)
 	return func(cfg *runtimeconfig.Config) (middlewares.AutoReviewer, error) {
 		provider, err := providerFactory(cfg)
 		if err != nil {
@@ -162,7 +165,9 @@ func workerReviewerFactory(client *http.Client, limiter *reviewer.Limiter) func(
 }
 
 // Run 执行一回合：session/prompt 文本进 Session.Run，token 流映射为 session/update。
-func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispatch.Reporter) (string, error) {
+func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispatch.Reporter) (stop string, retErr error) {
+	ctx, obs := core.StartObservation(core.WithObserver(ctx, w.deps.Observer), core.Operation{Name: core.ObserveACP, SessionID: sessionID})
+	defer func() { obs.End(core.ObservationOutcome(retErr)) }()
 	w.mu.Lock()
 	session, ok := w.sessions[sessionID]
 	w.mu.Unlock()
@@ -177,6 +182,9 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 			rep.MessageChunk(sessionID, text)
 		},
 		EmitToken: func(token core.Token) {
+			if token.Type == core.TokenTypeText && strings.TrimSpace(token.Content) != "" && !strings.HasPrefix(strings.TrimSpace(token.Content), "⚠ [harness]") {
+				obs.Mark(core.FirstText)
+			}
 			rep.Update(sessionID, acpmapping.TokenToUpdate(token))
 		},
 		// HITL 经 ACP 授权请求回传提交方（dispatcher 侧按 worker 的 on_permission
@@ -191,7 +199,7 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 	if err := manager.Register(runtimeagent.NewSessionRuntime(sessionID, session)); err != nil {
 		return "", fmt.Errorf("register worker session: %w", err)
 	}
-	handle, err := manager.StartRun(sessionID, runtimeagent.RunRequest{Input: prompt}, cb)
+	handle, err := manager.StartRun(sessionID, runtimeagent.RunRequest{Input: prompt, ObservationParent: ctx}, cb)
 	if err != nil {
 		return "", fmt.Errorf("start worker run: %w", err)
 	}
