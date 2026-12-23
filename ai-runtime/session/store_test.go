@@ -1527,6 +1527,9 @@ func TestNewMsgIDGeneration(t *testing.T) {
 	ids := make(map[string]bool)
 	for i := 0; i < 100; i++ {
 		id := NewMsgID()
+		if len(id) != 34 || !strings.HasPrefix(id, "m_") {
+			t.Fatalf("invalid message ID format: %q", id)
+		}
 		if ids[id] {
 			t.Errorf("duplicate id generated: %s", id)
 		}

@@ -3,18 +3,15 @@ package core
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
-	"time"
 )
 
-// NewMsgID 返回 m_ 开头的 8 位 hex 随机 id。
-// 用 crypto/rand 读 4 字节，出错时回退到时间戳生成的 id。
-// 供 session store 与 agent 消息盖章共用（跨包唯一入口，避免实现漂移）。
+// NewMsgID returns an opaque m_-prefixed ID with 128 bits of randomness.
+// A 32-bit random ID has an appreciable collision probability even at 10,000
+// messages. Existing persisted IDs retain their original values.
 func NewMsgID() string {
-	b := make([]byte, 4)
-	if _, err := rand.Read(b); err != nil {
-		// crypto/rand 极少失败，但万一系统熵池干了就回退
-		return fmt.Sprintf("m_%016x", time.Now().UnixNano())
-	}
-	return "m_" + hex.EncodeToString(b)
+	var b [16]byte
+	// With this workspace's Go version, rand.Read fills b or terminates on
+	// entropy failure; it never returns a recoverable error.
+	_, _ = rand.Read(b[:])
+	return "m_" + hex.EncodeToString(b[:])
 }

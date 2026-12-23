@@ -34,10 +34,10 @@ func TestNewMsgID_Unique(t *testing.T) {
 	if len(ids) != n {
 		t.Errorf("generated %d ids but only %d unique", n, len(ids))
 	}
-	// 格式校验：m_ + 8 hex
+	// 格式校验：m_ + 32 hex
 	for id := range ids {
-		if len(id) != 2+8 {
-			t.Errorf("id %q length = %d, want 10", id, len(id))
+		if len(id) != 2+32 {
+			t.Errorf("id %q length = %d, want 34", id, len(id))
 		}
 		if id[0] != 'm' || id[1] != '_' {
 			t.Errorf("id %q should start with m_", id)
