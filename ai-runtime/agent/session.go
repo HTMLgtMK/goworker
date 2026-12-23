@@ -23,6 +23,12 @@ import (
 // NewSession 创建一个会话。usage 初始清零，conversation 从空开始。
 // 有 store 时从持久化恢复会话（重启恢复），无 store（nil）时纯内存。
 func NewSession(deps SessionDeps) *Session {
+	deps.RunMiddlewares = append([]RunMiddleware(nil), deps.RunMiddlewares...)
+	deps.AgentMiddlewareFactories = append([]func() core.Middleware(nil), deps.AgentMiddlewareFactories...)
+	if deps.Observer != nil {
+		deps.RunMiddlewares = append(deps.RunMiddlewares, runTelemetryMiddleware{observer: deps.Observer})
+		deps.AgentMiddlewareFactories = append(deps.AgentMiddlewareFactories, func() core.Middleware { return middlewares.NewTelemetryMiddleware() })
+	}
 	s := &Session{
 		usage:         core.NewUsageTracker(),
 		deps:          deps,
@@ -101,12 +107,11 @@ func sessionSandboxConfig(cfg *runtimeconfig.Config) *sandbox.Config {
 // 持久化失败优先返回 Failed 且 Persisted=false，成功时 Completed 且 Persisted=true。
 // 空输入不启动执行；第二返回值仅用于调用层错误。
 func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (result RunResult, retErr error) {
-	ctx = core.WithObserver(ctx, s.deps.Observer)
-	if _, managed := RunIdentityFromContext(ctx); !managed {
-		var obs core.Observation
-		ctx, obs = core.StartObservation(ctx, core.Operation{Name: core.ObserveRun})
-		ctx = core.WithRunObservation(ctx, obs)
-		defer func() { obs.End(runOutcome(result)) }()
+	runHooks := currentRunLifecycle(ctx)
+	if runHooks == nil {
+		ctx, runHooks = s.beginRunLifecycle(ctx, RunLifecycleEvent{ParentContext: req.LifecycleParent})
+		runHooks.Started()
+		defer func() { runHooks.Finished(result) }()
 	}
 	input := strings.TrimSpace(req.Input)
 	if input == "" {
@@ -126,8 +131,17 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (res
 		securitySnapshot = s.SecurityState()
 	}
 	ctx = withSecurityStateSnapshot(ctx, securitySnapshot)
-	prepareCtx, prepareObs := core.StartObservation(ctx, core.Operation{Name: core.ObservePrepare})
-	defer func() { prepareObs.End(runOutcome(result)) }()
+	prepareCtx, finishPrepare := runHooks.Phase(ctx, RunPhasePrepare)
+	defer func() {
+		outcome := core.OutcomeFromError(result.Err)
+		if result.State == RunFailed {
+			outcome = core.OutcomeError
+		}
+		if result.State == RunCancelled && outcome == core.OutcomeSuccess {
+			outcome = core.OutcomeCancelled
+		}
+		finishPrepare(RunPhaseResult{Outcome: outcome, Err: result.Err})
+	}()
 
 	cfg := req.Config
 	if cfg == nil {
@@ -214,7 +228,7 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (res
 	// agentCtx 不设硬超时：多轮 tool call 总耗时不可控，5 分钟硬超时只会在工具循环
 	// 中途切断会话，且超时瞬间 sendToken 会把唯一的错误提示吞掉，前端表现成"莫名停止"。
 	// 兜底交给单次请求自身：provider http 30s 超时；bash 类子进程工具受 60s 限制。
-	prepareObs.End(core.OutcomeSuccess)
+	finishPrepare(RunPhaseResult{Outcome: core.OutcomeSuccess})
 	agentCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -242,12 +256,12 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (res
 	// 等待 msgCh 与 agent goroutine 的发送建立 happens-before，确保错误捕获可见。
 	runErr := errCap.captured()
 	if len(messages) > 1 {
-		_, persistObs := core.StartObservation(ctx, core.Operation{Name: core.ObservePersist})
+		_, finishPersist := runHooks.Phase(ctx, RunPhasePersist)
 		defer func() {
 			if result.Persisted {
-				persistObs.End(core.OutcomeSuccess)
+				finishPersist(RunPhaseResult{Outcome: core.OutcomeSuccess})
 			} else {
-				persistObs.End(core.OutcomeError)
+				finishPersist(RunPhaseResult{Outcome: core.OutcomeError, Err: result.Err})
 			}
 		}()
 		conv2 := messages[1:] // messages[0] 是 system prompt
@@ -301,12 +315,9 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (res
 // streamTokens 消费 agent 的流式输出：渲染 token、转发 HITL 决策。
 // HITL 决策由前端按 spec 契约完成，plugin 只负责转交；agentCtx 取消时决策投递放弃。
 func (s *Session) streamTokens(cfg *runtimeconfig.Config, cb RunCallbacks, agentCtx context.Context, tokenCh <-chan core.Token, decisions chan hitl.Decision) {
-	firstText := false
+	runHooks := currentRunLifecycle(agentCtx)
 	for tok := range tokenCh {
-		if !firstText && tok.Type == core.TokenTypeText && strings.TrimSpace(tok.Content) != "" && !strings.HasPrefix(strings.TrimSpace(tok.Content), "⚠ [harness]") {
-			firstText = true
-			core.RunObservation(agentCtx).Mark(core.FirstText)
-		}
+		runHooks.Token(tok)
 		// 先输出内容再检查 Done — Done token 也可能带内容（如错误信息）。
 		// 空 content 的 Done 也要转发：前端靠它定稿未完成的流式渲染。
 		showToken := tok.Type != core.TokenTypeThinking || cfg.LLM.Thinking.Show
@@ -470,6 +481,13 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 		publish(runtimeconfig.EventIteration, nil)
 	})
 	mws := []core.Middleware{usageMw, iterationMw}
+	for _, factory := range s.deps.AgentMiddlewareFactories {
+		if factory != nil {
+			if mw := factory(); mw != nil {
+				mws = append(mws, mw)
+			}
+		}
+	}
 	// Title updates outlive a run and use the host's session event publisher.
 	if s.deps.TitleStore != nil && provider != nil {
 		once := s.deps.TitleOnce

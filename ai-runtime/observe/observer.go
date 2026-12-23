@@ -1,9 +1,10 @@
-package core
+// Package observe defines runtime-side observation contracts independent of an exporter SDK.
+package observe
 
 import (
 	"context"
-	"errors"
-	"sync/atomic"
+
+	"github.com/tinguo/goworker/ai-core/core"
 )
 
 // Observer is an optional host-owned observation sink. It must return promptly,
@@ -45,13 +46,6 @@ const (
 	ObserveDeviceRPC  = "device.rpc"
 	ObservePersist    = "session.persist"
 
-	OutcomeSuccess   = "success"
-	OutcomeError     = "error"
-	OutcomeTimeout   = "timeout"
-	OutcomeCancelled = "cancelled"
-	OutcomeDenied    = "denied"
-	OutcomeInvalid   = "invalid"
-
 	FirstChunk = "first_chunk"
 	FirstText  = "first_text"
 )
@@ -61,16 +55,16 @@ const (
 type Observation interface {
 	End(outcome string)
 	Mark(name string)
-	Usage(*UsageInfo)
+	Usage(*core.UsageInfo)
 	Count(name string, value int64)
 }
 
 type noopObservation struct{}
 
-func (noopObservation) End(string)          {}
-func (noopObservation) Mark(string)         {}
-func (noopObservation) Usage(*UsageInfo)    {}
-func (noopObservation) Count(string, int64) {}
+func (noopObservation) End(string)            {}
+func (noopObservation) Mark(string)           {}
+func (noopObservation) Usage(*core.UsageInfo) {}
+func (noopObservation) Count(string, int64)   {}
 
 type observerKey struct{}
 type purposeKey struct{}
@@ -94,6 +88,9 @@ func StartObservation(ctx context.Context, op Operation) (context.Context, Obser
 	}
 	if op.Purpose == "" {
 		op.Purpose, _ = ctx.Value(purposeKey{}).(string)
+		if op.Purpose == "" && op.Name == ObserveInference {
+			op.Purpose = "chat"
+		}
 	}
 	return observer.Start(ctx, op)
 }
@@ -109,19 +106,6 @@ func RunObservation(ctx context.Context) Observation {
 	return noopObservation{}
 }
 
-func ObservationOutcome(err error) string {
-	switch {
-	case err == nil:
-		return OutcomeSuccess
-	case errors.Is(err, context.DeadlineExceeded):
-		return OutcomeTimeout
-	case errors.Is(err, context.Canceled):
-		return OutcomeCancelled
-	default:
-		return OutcomeError
-	}
-}
-
 // WithObservationParent transfers only the sink's trace correlation, leaving
 // run cancellation and authorization values on the manager-owned context.
 func WithObservationParent(ctx, parent context.Context) context.Context {
@@ -134,33 +118,4 @@ func WithObservationParent(ctx, parent context.Context) context.Context {
 		return observer.WithParent(ctx, parent)
 	}
 	return ctx
-}
-
-type toolOutcomeKey struct{}
-type ToolOutcome struct{ value atomic.Pointer[string] }
-
-// WithToolOutcome is scoped to one actual tool execution. Adapters that return
-// a business failure as a normal result can explicitly report it without
-// changing their public return contract.
-func WithToolOutcome(ctx context.Context) (context.Context, *ToolOutcome) {
-	status := &ToolOutcome{}
-	return context.WithValue(ctx, toolOutcomeKey{}, status), status
-}
-
-func ReportToolOutcome(ctx context.Context, outcome string) {
-	if status, ok := ctx.Value(toolOutcomeKey{}).(*ToolOutcome); ok {
-		switch outcome {
-		case OutcomeError, OutcomeTimeout, OutcomeCancelled, OutcomeDenied, OutcomeInvalid:
-			status.value.CompareAndSwap(nil, &outcome)
-		}
-	}
-}
-func (s *ToolOutcome) Outcome(err error) string {
-	if err != nil {
-		return ObservationOutcome(err)
-	}
-	if value := s.value.Load(); value != nil {
-		return *value
-	}
-	return OutcomeSuccess
 }

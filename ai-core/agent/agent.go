@@ -2,10 +2,8 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
@@ -63,23 +61,16 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 
 	go func() {
 		var runErr error
-		var modelRounds, toolCalls int64
 		finished := false
 		defer close(ch)
 		defer func() {
-			core.RunObservation(ctx).Count("model.rounds", modelRounds)
-			core.RunObservation(ctx).Count("tool.calls", toolCalls)
 			a.fireMiddlewareEvent(&core.AfterAgentEvent{Ctx: ctx, History: messages, Err: runErr})
 			messages = stampMessageIDs(messages)
 			msgCh <- messages
 		}()
 
 		for iter := 0; iter < a.maxIterations; iter++ {
-			prepCtx, prepObs := core.StartObservation(ctx, core.Operation{Name: core.ObserveInput})
-			bmEv := &core.BeforeModelEvent{Ctx: prepCtx, Iteration: iter, History: messages, Input: input, InputMsgID: inputMsgID}
-			a.fireMiddlewareEvent(bmEv)
-			prepared := a.prepareModelInput(bmEv)
-			prepObs.End(core.ObservationOutcome(ctx.Err()))
+			prepared := a.prepareIteration(ctx, iter, messages, input, inputMsgID)
 			messages = prepared.History
 			req := &core.ChatRequest{
 				Model:    a.provider.Model(),
@@ -87,8 +78,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 				Tools:    a.toolSet.Definitions(),
 			}
 
-			modelRounds++
-			resp, streamed, err := a.chat(core.WithObservationPurpose(ctx, "chat"), req, ch)
+			resp, streamed, err := a.chat(ctx, req, ch)
 
 			var usage *core.UsageInfo
 			if resp != nil {
@@ -147,78 +137,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 					ToolCall: tc,
 				})
 
-				result := ""
-				entry, known := a.toolSet.Lookup(tc.Function.Name)
-				toolCalls++
-				name, toolType := "unknown", "unknown"
-				if known {
-					name = tc.Function.Name
-					switch {
-					case entry.IsHost():
-						toolType = "host"
-					case strings.HasPrefix(name, "sys_"):
-						toolType = "device"
-					case strings.HasPrefix(name, "mcp_"):
-						toolType = "mcp"
-					case strings.HasPrefix(name, "skill_"):
-						toolType = "skill"
-					default:
-						toolType = "external"
-					}
-				}
-				callOp := core.Operation{Name: core.ObserveTool, Tool: name, ToolType: toolType, CallID: tc.ID}
-				callCtx, callObs := core.StartObservation(ctx, callOp)
-				outcome := core.OutcomeInvalid
-				switch {
-				case tc.Type != "function":
-					result = fmt.Sprintf("unsupported tool call type: %s", tc.Type)
-				case !known:
-					result = fmt.Sprintf("unknown tool: %s", tc.Function.Name)
-				default:
-					var args map[string]any
-					if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-						result = fmt.Sprintf("invalid args: %v", err)
-					} else {
-						tool := entry.Definition()
-						approvalOp := callOp
-						approvalOp.Name = core.ObserveApproval
-						approvalCtx, approvalObs := core.StartObservation(callCtx, approvalOp)
-						btEv := &core.BeforeToolEvent{Ctx: approvalCtx, Iteration: iter, History: messages, Tool: &tc, ToolDef: &tool, Entry: entry, Emit: tokenEmitter{ch: ch}, Args: args}
-						originalCall := tc
-						a.fireMiddlewareEvent(btEv)
-						tc = originalCall
-						args = btEv.Args
-						if btEv.Abort != nil {
-							outcome = core.OutcomeDenied
-							if ctx.Err() != nil {
-								outcome = core.ObservationOutcome(ctx.Err())
-							}
-							approvalObs.End(outcome)
-							result = abortResult(btEv.Abort, tc.ID)
-						} else {
-							approvalObs.End(core.OutcomeSuccess)
-							execOp := callOp
-							execOp.Name = core.ObserveExecute
-							execCtx, execObs := core.StartObservation(callCtx, execOp)
-							execCtx, toolStatus := core.WithToolOutcome(execCtx)
-							toolCtx, cancel := context.WithTimeout(execCtx, 60*time.Second)
-							var execErr error
-							result, execErr = entry.Execute(toolCtx, args)
-							outcome = toolStatus.Outcome(execErr)
-							if toolCtx.Err() != nil {
-								outcome = core.ObservationOutcome(toolCtx.Err())
-							}
-							cancel()
-							execObs.End(outcome)
-							if execErr != nil {
-								result = fmt.Sprintf("error: %v", execErr)
-							}
-							a.fireMiddlewareEvent(&core.AfterToolEvent{Ctx: callCtx, Iteration: iter, History: messages, Tool: &tc, Args: args, Result: result, Err: execErr})
-						}
-					}
-				}
-
-				callObs.End(outcome)
+				result := a.executeToolCall(ctx, iter, messages, tc, ch)
 				emitToken(ctx, ch, core.Token{Type: core.TokenTypeToolResult, Content: result, ToolCallID: tc.ID})
 				messages = append(messages, core.Message{Role: "tool", Content: result, ToolCallID: tc.ID})
 			}

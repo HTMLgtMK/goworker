@@ -1692,11 +1692,13 @@ func TestStartRunEmitsRunLifecycleEvents(t *testing.T) {
 		if _, err := m.StartRun(fxA.sessionID, RunRequest{Input: "q-A"}, eventRunCallbacks()); err != nil {
 			t.Fatalf("StartRun A: %v", err)
 		}
+		// StartRun returns on acceptance, not acquisition of a global slot.
+		// Wait for A to actually enter the provider before submitting B.
+		waitStarted(t, startedA)
 		hB, err := m.StartRun(fxB.sessionID, RunRequest{Input: "q-B"}, eventRunCallbacks())
 		if err != nil {
 			t.Fatalf("StartRun B: %v", err)
 		}
-		waitStarted(t, startedA) // A 已占住唯一 runSlots 槽
 		if got := hB.State(); got != RunQueued {
 			t.Fatalf("B state = %q, want RunQueued (排队中)", got)
 		}

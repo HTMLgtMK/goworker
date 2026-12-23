@@ -14,7 +14,11 @@ Kotlin 端 TTFA 及跨 ACP 客户端 traceparent 透传为 V2，不能将 V1 首
 PC CLI / ACP client -> daemon -> ai-runtime -> ai-core
 Android Kotlin -> ACP in-process -> Go AAR -> 同一份 runtime/core
                              |
-                  core.Observer (optional, context scoped)
+             Generic Agent / Run lifecycle hooks
+                             |
+               TelemetryMiddleware + Run adapter
+                             |
+                  ai-runtime/observe.Observer
                              |
                   ai-runtime/telemetry (OTel SDK)
                              | OTLP/HTTP protobuf
@@ -25,8 +29,20 @@ Android Kotlin -> ACP in-process -> Go AAR -> 同一份 runtime/core
                           Grafana
 ```
 
-- ai-core 仅定义 Observer、Operation、Observation 和 context 辅助函数，不依赖 OTel。
-  宿主注入 SDK，默认 nil/no-op。不把观测事件写入对话 history 或 EventHub。
+- ai-core 仅保留通用 LifecycleMiddleware 合同与业务 Outcome，不引用观测 API 或 OTel。
+  Agent 主循环不包含 Span、统计计数、标签分类、purpose 标记等 Telemetry 逻辑。
+  model_input、tool_call、tool_approval、tool_execute 四个阶段通过成对 Hook 暴露；
+  BeforeTool/AfterTool 的原有策略与执行语义不变。Lifecycle hook 的返回完成函数按
+  注册逆序执行，所有拒绝、未知工具、非法参数、失败与取消路径均正确收口，不依赖
+  tool_call_id 存储中间状态。
+- ai-runtime/middlewares/telemetry.go 在 per-Run 实例中将上述 Hook 映射为观测操作和
+  次数统计。SessionDeps.AgentMiddlewareFactories 可注入自己实现的 middleware，无需
+  为新的横切需求修改核心 Agent。RunMiddleware 在 Runtime 统一接收 accepted / started /
+  finished，以及 prepare、persist 和 token 生命周期，由独立 run_telemetry.go 适配；
+  queued early-cancel 只触发 accepted/finished，终态 Hook 在 journal 后、done 前执行。
+  Hook 只允许派生与关联已有 context，原运行取消、deadline 和 authority 保持不变。
+- ai-runtime/observe 定义 Observer、Operation、Observation 和 context 辅助函数，
+  由宿主注入 SDK，默认 nil/no-op。观测事件不写入对话 history 或 EventHub。
 - ai-runtime/telemetry 创建每个宿主独立的 TracerProvider/MeterProvider，不设置全局
   provider。OTel 和 Collector 的配置由 daemon app 装配，CLI、mobile Host、stdio worker
   都使用相同实现。资源包含 service.name、进程级随机 service.instance.id、platform。
@@ -62,7 +78,7 @@ acp.prompt (同步 prompt RPC)
    └─ session.persist
 ```
 
-Run 使用 SessionManager 的独立宿主 context，显式复制 ACP 的 SpanContext 而不是请求取消
+Run 使用 SessionManager 的独立宿主 context，RunMiddleware 通过 LifecycleParent 仅复制 ACP 的 SpanContext 而不是请求取消
 或授权值。同步 Prompt 可以关联父 span；独立 run/start、CLI 或直接 Session.Run 是独立
 run 根。V1 不从外部未验证 metadata 接受 Trace Context。Run 指标适用于被接纳的 Run，
 不是全部 admission 请求；ACP span 描述 RPC 成功与否，与 Run 业务结果分开。
@@ -78,7 +94,7 @@ memory consolidation 等直接调用也经 Provider 记录，各自 purpose 分�
 工具调用分三层：一次模型请求的逻辑调用 tool.call（未知工具、无效参数也记账）、审批
 tool.approval（包括策略与人等）、实际执行 tool.execute（只在真正执行时记账）。
 Outcome 使用 success/error/timeout/cancelled/denied/invalid。设备绑定等待的超时仍按
-既有契约返回失败文本，同时通过独立观测状态标记 timeout/cancelled，避免误统计为成功。
+既有契约返回失败文本，同时通过通用 ToolOutcome 状态标记 timeout/cancelled，避免误统计为成功。
 对于尚无结构化业务错误状态的设备 RPC result 字符串，RPC 成功只代表传输/适配层成功；
 不通过猜测文本判断业务成功率，后续若协议有明确 status 可接入。Execute 记录 Go error
 及适配器明确报告的失败，不改变任何 tool result。
@@ -163,6 +179,6 @@ PC 和 Android 均配置该 LAN 地址、Android platform=android。只在受信
   实测验证该等待间隔，再考虑流式播报且保留审批、tool/thinking/error 过滤。
 - V1 验收：默认关闭；真实 OTLP HTTP receiver 可接收同一 Trace ID 的 Run/LLM/Tool，
   包括首 chunk、token 指标与结果分类；无 prompt/参数/正文泄漏；慢/不可用 exporter
-  不阻塞调用；完整 Go CI（格式、vet、race、构建、daemon 四变体及版本脚本）。
+  不阻塞调用；独立的生命周期 Hook 验证拒绝、未知、非法参数、取消、重复收口、上下文保存及排队取消；完整 Go CI（格式、vet、race、构建、daemon 四变体及版本脚本）。
   在有 Docker 的机器上运行 Dashboard smoke test，并在 Android 实机验证上报；仅
   凭 Go 端测试不能声称实机 TTFA 已达标。

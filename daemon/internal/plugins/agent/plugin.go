@@ -25,6 +25,7 @@ import (
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/mcp"
 	"github.com/tinguo/goworker/ai-runtime/middlewares"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	runtimereviewer "github.com/tinguo/goworker/ai-runtime/reviewer"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-runtime/skills"
@@ -45,7 +46,7 @@ const defaultHTTPTimeout = 2 * time.Minute
 // AgentPlugin 是 /agent 插件入口，只负责三件事：持有会话状态、注册命令、管理生命周期。
 // 配置与路径由 NewPlugin 构造函数注入（model.Hub.Config 已 any 化，插件不再从 hub 读配置）。
 type AgentPlugin struct {
-	observer core.Observer
+	observer observe.Observer
 	cfg      *runtimeconfig.Config
 	paths    runtimeconfig.Paths
 	hub      *model.Hub
@@ -127,7 +128,7 @@ type AgentPlugin struct {
 // NewPlugin builds the agent from injected runtime configuration and host paths. Init prepares
 // shared resources but does not create a session; sessions are created only at explicit
 // session boundaries (ACP session/new, CLI first prompt, or /new after a selected session).
-func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths, observers ...core.Observer) *AgentPlugin {
+func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths, observers ...observe.Observer) *AgentPlugin {
 	// Manager options apply configured run quotas, publish the gate reentry marker into
 	// run contexts, and register the terminal-run hook. The reentry marker lets a run invoke
 	// same-session commands without requeuing on its own gate.

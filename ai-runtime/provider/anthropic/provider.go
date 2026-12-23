@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/ai-runtime/provider"
 )
 
@@ -229,7 +230,7 @@ type anthropicStreamBlockState struct {
 // readSSE 解析 Anthropic Messages SSE：按 data.type 分派（event: 行不参与判别，
 // 部分兼容代理只发 data:），thinking/text 增量即时投递，tool_use 分片重组，
 // 流结束组装完整 ChatResponse 随收尾 token 交付。
-func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan<- core.Token, obs core.Observation) {
+func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan<- core.Token, obs observe.Observation) {
 	defer body.Close()
 	defer close(tokenCh)
 	var final *core.ChatResponse
@@ -248,7 +249,7 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 	send := func(tok core.Token) bool {
 		if !firstText && tok.Type == core.TokenTypeText && strings.TrimSpace(tok.Content) != "" {
 			firstText = true
-			obs.Mark(core.FirstText)
+			obs.Mark(observe.FirstText)
 		}
 		select {
 		case tokenCh <- tok:
@@ -298,7 +299,7 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 				if json.Unmarshal([]byte(data), &ev) == nil {
 					if !firstChunk {
 						firstChunk = true
-						obs.Mark(core.FirstChunk)
+						obs.Mark(observe.FirstChunk)
 					}
 					switch ev.Type {
 					case "message_start":

@@ -14,6 +14,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/ai-sandbox"
 )
 
@@ -150,9 +151,9 @@ func CallDeviceTool(ctx context.Context, caller DeviceCaller, toolName string, a
 		Name:      name,
 		Arguments: argsJSON,
 	}
-	rpcCtx, obs := core.StartObservation(ctx, core.Operation{Name: core.ObserveDeviceRPC, Tool: sysToolPrefix + name, ToolType: "device"})
+	rpcCtx, obs := observe.StartObservation(ctx, observe.Operation{Name: observe.ObserveDeviceRPC, Tool: sysToolPrefix + name, ToolType: "device"})
 	err := caller.Call(rpcCtx, MethodDeviceCall, request, &resp)
-	obs.End(core.ObservationOutcome(err))
+	obs.End(core.OutcomeFromError(err))
 	if err != nil {
 		return "", fmt.Errorf("device call %s: %w", name, err)
 	}

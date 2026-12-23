@@ -12,6 +12,7 @@ import (
 	aiacp "github.com/tinguo/goworker/ai-acp"
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	aisession "github.com/tinguo/goworker/ai-session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
@@ -47,7 +48,7 @@ type legacyRulesImportSource interface {
 // SessionGate 由装配层创建并由所有 handler 共享，只保护会话管理操作；prompt
 // 的同会话串行化由 runtime gate 负责。
 type FrontendHandler struct {
-	observer core.Observer
+	observer observe.Observer
 	evaluate Evaluator
 	commands func() []model.Command
 	sessions model.SessionSource
@@ -170,7 +171,7 @@ func NewFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Comma
 
 // NewObservedFrontendHandlerFactory adds optional observation without changing
 // existing callers or the ACP transport contract.
-func NewObservedFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Command, sessions model.SessionSource, gate *SessionGate, observer core.Observer, authorizers ...ProviderWriteAuthorizer) HandlerFactory {
+func NewObservedFrontendHandlerFactory(evaluate Evaluator, commands func() []model.Command, sessions model.SessionSource, gate *SessionGate, observer observe.Observer, authorizers ...ProviderWriteAuthorizer) HandlerFactory {
 	var authorizeProviderWrites ProviderWriteAuthorizer
 	if len(authorizers) > 1 {
 		panic("acp: at most one provider write authorizer may be supplied")
@@ -701,8 +702,8 @@ func (h *FrontendHandler) deviceToolSource(sessionID string) func(ctx context.Co
 // Prompt validates the transport session and snapshots its runtime identity before
 // evaluation. A later load/new on another transport cannot redirect this request.
 func (h *FrontendHandler) Prompt(ctx context.Context, sessionID string, prompt []protocol.ContentBlock, reporter aiacp.Reporter) (stop string, retErr error) {
-	ctx, obs := core.StartObservation(core.WithObserver(ctx, h.observer), core.Operation{Name: core.ObserveACP, SessionID: sessionID})
-	defer func() { obs.End(core.ObservationOutcome(retErr)) }()
+	ctx, obs := observe.StartObservation(observe.WithObserver(ctx, h.observer), observe.Operation{Name: observe.ObserveACP, SessionID: sessionID})
+	defer func() { obs.End(core.OutcomeFromError(retErr)) }()
 	route, promptable, readOnly := h.routeFor(sessionID)
 	if readOnly {
 		return "", &protocol.RPCError{Code: -32000, Message: fmt.Sprintf("acp frontend: archived session %q is read-only", sessionID)}
@@ -745,7 +746,7 @@ func (h *FrontendHandler) Prompt(ctx context.Context, sessionID string, prompt [
 			Writer: output.Write,
 			EmitToken: func(token core.Token) {
 				if token.Type == core.TokenTypeText && strings.TrimSpace(token.Content) != "" && !strings.HasPrefix(strings.TrimSpace(token.Content), "⚠ [harness]") {
-					obs.Mark(core.FirstText)
+					obs.Mark(observe.FirstText)
 				}
 				reporter.Update(sessionID, acpmapping.TokenToUpdate(token))
 			},

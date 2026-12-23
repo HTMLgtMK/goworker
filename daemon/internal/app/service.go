@@ -9,7 +9,8 @@ import (
 	"log/slog"
 
 	aiacp "github.com/tinguo/goworker/ai-acp"
-	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/observe"
+
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	acpservice "github.com/tinguo/goworker/daemon/internal/core/service/acp"
 	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
@@ -95,7 +96,7 @@ func resolveACPSessions(a *Application) (model.SessionSource, error) {
 }
 
 type acpServiceOptions struct {
-	observer                core.Observer
+	observer                observe.Observer
 	socketPath              string
 	connection              io.ReadWriteCloser
 	providerWriteAuthorizer acpservice.ProviderWriteAuthorizer

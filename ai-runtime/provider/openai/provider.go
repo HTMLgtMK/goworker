@@ -13,6 +13,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/ai-runtime/provider"
 )
 
@@ -359,7 +360,7 @@ func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (strea
 // done 语义保持与旧契约一致：finish_reason 所在 chunk 打 Done=true，代表
 // "本轮模型响应结束"——不等于整个 agent 运行结束，也不代表会话结束。
 // finish chunk 之后继续读到 [DONE]/EOF：include_usage 的 usage chunk 落在它后面。
-func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan<- core.Token, obs core.Observation) {
+func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan<- core.Token, obs observe.Observation) {
 	defer body.Close()
 	defer close(tokenCh)
 	var final *core.ChatResponse
@@ -379,7 +380,7 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 	send := func(tok core.Token) bool {
 		if !firstText && tok.Type == core.TokenTypeText && strings.TrimSpace(tok.Content) != "" {
 			firstText = true
-			obs.Mark(core.FirstText)
+			obs.Mark(observe.FirstText)
 		}
 		select {
 		case tokenCh <- tok:
@@ -418,7 +419,7 @@ func (p *Provider) readSSE(ctx context.Context, body io.ReadCloser, tokenCh chan
 			if jsonErr := json.Unmarshal([]byte(data), &chunk); jsonErr == nil {
 				if !firstChunk {
 					firstChunk = true
-					obs.Mark(core.FirstChunk)
+					obs.Mark(observe.FirstChunk)
 				}
 				if chunk.Usage != nil {
 					usage = chunk.Usage

@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"github.com/tinguo/goworker/ai-core/core"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -171,18 +170,4 @@ var runSeq atomic.Uint64
 // newRunID 返回新的 run id(run-<unixnano>-<seq>,跨重启唯一)。
 func newRunID() string {
 	return fmt.Sprintf("run-%d-%d", time.Now().UnixNano(), runSeq.Add(1))
-}
-
-// runOutcome follows the runtime's authoritative terminal result, not RPC status.
-func runOutcome(result RunResult) string {
-	if result.State == RunCompleted {
-		return core.OutcomeSuccess
-	}
-	if result.State == RunCancelled {
-		if core.ObservationOutcome(result.Err) == core.OutcomeTimeout {
-			return core.OutcomeTimeout
-		}
-		return core.OutcomeCancelled
-	}
-	return core.OutcomeError
 }

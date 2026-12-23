@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 )
 
 // CapabilityRegistry 按 sessionID/connectionID 管理客户端工具通道；无绑定时等待重绑，
@@ -493,7 +494,7 @@ func executeCapabilityToolForSpec(ctx context.Context, reg *CapabilityRegistry, 
 		timerC    <-chan time.Time
 		waitStart time.Time
 		waiting   bool
-		waitObs   core.Observation
+		waitObs   observe.Observation
 	)
 	leaveWait := func(outcome string) {
 		if waiting {
@@ -527,7 +528,7 @@ func executeCapabilityToolForSpec(ctx context.Context, reg *CapabilityRegistry, 
 		}
 		if !waiting {
 			waiting = true
-			_, waitObs = core.StartObservation(ctx, core.Operation{Name: core.ObserveDeviceWait, Tool: toolName, ToolType: "device"})
+			_, waitObs = observe.StartObservation(ctx, observe.Operation{Name: observe.ObserveDeviceWait, Tool: toolName, ToolType: "device"})
 			onWait(true)
 			if timer == nil {
 				timer = time.NewTimer(wait)
@@ -540,7 +541,7 @@ func executeCapabilityToolForSpec(ctx context.Context, reg *CapabilityRegistry, 
 			// 唤醒:回顶部重查 registry(通知可能来自不含本工具的重绑/TTL
 			// 刷新,事实源是 registry 的 Bind;不匹配继续等)。
 		case <-ctx.Done():
-			outcome := core.ObservationOutcome(ctx.Err())
+			outcome := core.OutcomeFromError(ctx.Err())
 			leaveWait(outcome)
 			core.ReportToolOutcome(ctx, outcome)
 			return capabilityFailureText(toolName, time.Since(waitStart)), nil

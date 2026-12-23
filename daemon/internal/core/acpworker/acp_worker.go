@@ -20,6 +20,7 @@ import (
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/middlewares"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/ai-runtime/reviewer"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-sandbox"
@@ -29,7 +30,7 @@ import (
 
 // ACPWorkerDeps 是 worker 模式的最小装配输入。
 type ACPWorkerDeps struct {
-	Observer core.Observer
+	Observer observe.Observer
 	Config   *runtimeconfig.Config
 	AuditDir string // sandbox 审计目录（可空）
 	// Nil disables persistent Allow always for worker sessions.
@@ -147,7 +148,7 @@ func (w *acpWorker) setSession(sessionID, cwd string) {
 }
 
 // workerReviewerFactory keeps a shared limit even when a timed-out provider is still running.
-func workerReviewerFactory(client *http.Client, limiter *reviewer.Limiter, observers ...core.Observer) func(*runtimeconfig.Config) (middlewares.AutoReviewer, error) {
+func workerReviewerFactory(client *http.Client, limiter *reviewer.Limiter, observers ...observe.Observer) func(*runtimeconfig.Config) (middlewares.AutoReviewer, error) {
 	providerFactory := ReviewerProviderFactory(client, observers...)
 	return func(cfg *runtimeconfig.Config) (middlewares.AutoReviewer, error) {
 		provider, err := providerFactory(cfg)
@@ -166,8 +167,8 @@ func workerReviewerFactory(client *http.Client, limiter *reviewer.Limiter, obser
 
 // Run 执行一回合：session/prompt 文本进 Session.Run，token 流映射为 session/update。
 func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispatch.Reporter) (stop string, retErr error) {
-	ctx, obs := core.StartObservation(core.WithObserver(ctx, w.deps.Observer), core.Operation{Name: core.ObserveACP, SessionID: sessionID})
-	defer func() { obs.End(core.ObservationOutcome(retErr)) }()
+	ctx, obs := observe.StartObservation(observe.WithObserver(ctx, w.deps.Observer), observe.Operation{Name: observe.ObserveACP, SessionID: sessionID})
+	defer func() { obs.End(core.OutcomeFromError(retErr)) }()
 	w.mu.Lock()
 	session, ok := w.sessions[sessionID]
 	w.mu.Unlock()
@@ -183,7 +184,7 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 		},
 		EmitToken: func(token core.Token) {
 			if token.Type == core.TokenTypeText && strings.TrimSpace(token.Content) != "" && !strings.HasPrefix(strings.TrimSpace(token.Content), "⚠ [harness]") {
-				obs.Mark(core.FirstText)
+				obs.Mark(observe.FirstText)
 			}
 			rep.Update(sessionID, acpmapping.TokenToUpdate(token))
 		},
@@ -199,7 +200,7 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 	if err := manager.Register(runtimeagent.NewSessionRuntime(sessionID, session)); err != nil {
 		return "", fmt.Errorf("register worker session: %w", err)
 	}
-	handle, err := manager.StartRun(sessionID, runtimeagent.RunRequest{Input: prompt, ObservationParent: ctx}, cb)
+	handle, err := manager.StartRun(sessionID, runtimeagent.RunRequest{Input: prompt, LifecycleParent: ctx}, cb)
 	if err != nil {
 		return "", fmt.Errorf("start worker run: %w", err)
 	}

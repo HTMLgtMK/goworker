@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/tinguo/goworker/ai-core/core"
 	"log/slog"
 	"sync"
 	"time"
@@ -404,7 +403,7 @@ func journalRunState(s *Session, rec session.RunStateRecord) {
 // active only if still ours, then close done. Journal before done and active before done are
 // invariants; journal I/O runs outside rt.mu. Cancellation maps to cancelled, other errors
 // to failed, and a non-terminal success to completed.
-func finalizeRun(r *SessionRuntime, run *AgentRun, res RunResult, observations ...core.Observation) RunResult {
+func finalizeRun(r *SessionRuntime, run *AgentRun, res RunResult, lifecycles ...*runLifecycle) RunResult {
 	switch {
 	case res.Err != nil:
 		state := RunFailed
@@ -435,9 +434,9 @@ func finalizeRun(r *SessionRuntime, run *AgentRun, res RunResult, observations .
 		At:        time.Now(),
 	})
 
-	// End telemetry before publishing the terminal state, so shutdown can flush it.
-	for _, obs := range observations {
-		obs.End(runOutcome(res))
+	// Finish accepted-run hooks before publishing the terminal state.
+	for _, lifecycle := range lifecycles {
+		lifecycle.Finished(res)
 	}
 	r.mu.Lock()
 	if r.active == run { // 防御:不覆盖后续记账(当前 gate 独占下不会发生)

@@ -17,6 +17,7 @@ import (
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/ai-runtime/provider/openai"
 	"github.com/tinguo/goworker/ai-sandbox"
 	"go.opentelemetry.io/otel/attribute"
@@ -54,12 +55,12 @@ func TestObservationNoDoubleRecordAndSamplingIndependent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := core.WithObserver(t.Context(), o)
-	_, obs := core.StartObservation(ctx, core.Operation{Name: core.ObserveInference, Provider: "fixture", Model: "model", RunID: "private-run", SessionID: "private-session"})
-	obs.Mark(core.FirstChunk)
-	obs.Mark(core.FirstChunk)
-	obs.Mark(core.FirstText)
-	obs.Mark(core.FirstText)
+	ctx := observe.WithObserver(t.Context(), o)
+	_, obs := observe.StartObservation(ctx, observe.Operation{Name: observe.ObserveInference, Provider: "fixture", Model: "model", RunID: "private-run", SessionID: "private-session"})
+	obs.Mark(observe.FirstChunk)
+	obs.Mark(observe.FirstChunk)
+	obs.Mark(observe.FirstText)
+	obs.Mark(observe.FirstText)
 	obs.End(core.OutcomeSuccess)
 	obs.End(core.OutcomeError)
 	var rm metricdata.ResourceMetrics
@@ -166,8 +167,8 @@ func TestManagedRunExportsOTLPThroughHTTP(t *testing.T) {
 	if err := m.Register(runtimeagent.NewSessionRuntime("session-fixture", s)); err != nil {
 		t.Fatal(err)
 	}
-	parent, acp := core.StartObservation(core.WithObserver(t.Context(), rt.Observer()), core.Operation{Name: core.ObserveACP, SessionID: "session-fixture"})
-	h, err := m.StartRun("session-fixture", runtimeagent.RunRequest{Input: "PRIVATE_PROMPT", ObservationParent: parent}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
+	parent, acp := observe.StartObservation(observe.WithObserver(t.Context(), rt.Observer()), observe.Operation{Name: observe.ObserveACP, SessionID: "session-fixture"})
+	h, err := m.StartRun("session-fixture", runtimeagent.RunRequest{Input: "PRIVATE_PROMPT", LifecycleParent: parent}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
 		return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionApprove}
 	}})
 	if err != nil {
@@ -202,20 +203,26 @@ func TestManagedRunExportsOTLPThroughHTTP(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{core.ObserveACP, core.ObserveRun, core.ObserveQueue, core.ObserveInput, core.ObserveInference, core.ObserveTool, core.ObserveApproval, core.ObserveExecute, core.ObservePersist} {
+	for _, name := range []string{observe.ObserveACP, observe.ObserveRun, observe.ObserveQueue, observe.ObserveInput, observe.ObserveInference, observe.ObserveTool, observe.ObserveApproval, observe.ObserveExecute, observe.ObservePersist} {
 		if names[name] == 0 {
 			t.Errorf("missing span %s; names=%v", name, names)
 		}
 	}
-	if names[core.ObserveInference] != 2 {
+	if names[observe.ObserveInference] != 2 {
 		t.Errorf("inference count: %v", names)
 	}
 	var metricNames = map[string]bool{}
+	latestSums := map[string]float64{}
 	for _, req := range metrics {
 		for _, rs := range req.ResourceMetrics {
 			for _, sm := range rs.ScopeMetrics {
 				for _, m := range sm.Metrics {
 					metricNames[m.Name] = true
+					if h := m.GetHistogram(); h != nil {
+						for _, dp := range h.DataPoints {
+							latestSums[m.Name] = dp.GetSum()
+						}
+					}
 				}
 			}
 		}
@@ -224,6 +231,9 @@ func TestManagedRunExportsOTLPThroughHTTP(t *testing.T) {
 		if !metricNames[name] {
 			t.Errorf("missing metric %s; have %v", name, metricNames)
 		}
+	}
+	if latestSums["goworker.run.model.rounds"] != 2 || latestSums["goworker.run.tool.calls"] != 1 {
+		t.Fatalf("per-run middleware counts lost: %+v", latestSums)
 	}
 	data, _ := json.Marshal([]any{traces, metrics})
 	if strings.Contains(string(data), "PRIVATE_") {
@@ -241,15 +251,15 @@ func TestCancelledParentDoesNotCancelRunContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parent, cancel := context.WithCancel(core.WithObserver(t.Context(), o))
-	parent, root := core.StartObservation(parent, core.Operation{Name: core.ObserveACP})
+	parent, cancel := context.WithCancel(observe.WithObserver(t.Context(), o))
+	parent, root := observe.StartObservation(parent, observe.Operation{Name: observe.ObserveACP})
 	cancel()
-	host := core.WithObserver(context.Background(), o)
-	runCtx := core.WithObservationParent(host, parent)
+	host := observe.WithObserver(context.Background(), o)
+	runCtx := observe.WithObservationParent(host, parent)
 	if runCtx.Err() != nil {
 		t.Fatal("request cancellation leaked into run context")
 	}
-	_, child := core.StartObservation(runCtx, core.Operation{Name: core.ObserveRun})
+	_, child := observe.StartObservation(runCtx, observe.Operation{Name: observe.ObserveRun})
 	child.End(core.OutcomeSuccess)
 	root.End(core.OutcomeCancelled)
 	spans := exp.GetSpans()
@@ -275,8 +285,8 @@ func TestExporterBlockedDoesNotBlockRecording(t *testing.T) {
 	}
 	defer r.Shutdown(context.Background())
 	defer close(release)
-	ctx := core.WithObserver(t.Context(), r.Observer())
-	_, first := core.StartObservation(ctx, core.Operation{Name: core.ObserveRun})
+	ctx := observe.WithObserver(t.Context(), r.Observer())
+	_, first := observe.StartObservation(ctx, observe.Operation{Name: observe.ObserveRun})
 	first.End(core.OutcomeSuccess)
 	flushed := make(chan error, 1)
 	go func() { flushed <- r.traces.ForceFlush(t.Context()) }()
@@ -287,7 +297,7 @@ func TestExporterBlockedDoesNotBlockRecording(t *testing.T) {
 	}
 	recorded := make(chan struct{})
 	go func() {
-		_, obs := core.StartObservation(ctx, core.Operation{Name: core.ObserveRun})
+		_, obs := observe.StartObservation(ctx, observe.Operation{Name: observe.ObserveRun})
 		obs.End(core.OutcomeSuccess)
 		close(recorded)
 	}()

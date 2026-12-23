@@ -8,6 +8,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/config"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 )
 
 const MemoryBlockPrefix = "[记忆]"
@@ -58,9 +59,9 @@ func (m *MemoryMiddleware) SearchOnce(ctx context.Context, query string) string 
 	if !m.cfg.Enabled || m.client == nil {
 		return ""
 	}
-	searchCtx, obs := core.StartObservation(ctx, core.Operation{Name: core.ObserveMemory})
+	searchCtx, obs := observe.StartObservation(ctx, observe.Operation{Name: observe.ObserveMemory})
 	results, err := m.client.Search(searchCtx, query, m.cfg.TaskInjectN, m.cfg.LtmInjectTopK)
-	obs.End(core.ObservationOutcome(err))
+	obs.End(core.OutcomeFromError(err))
 	if err != nil {
 		slog.Warn("memory: search failed, skipping injection", "err", err)
 		return ""

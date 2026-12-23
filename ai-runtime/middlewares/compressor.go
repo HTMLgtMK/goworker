@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 )
 
 type CompressReport struct {
@@ -118,7 +119,7 @@ func (c *Compressor) summarize(ctx context.Context, old []core.Message) (string,
 			old...,
 		),
 	}
-	resp, err := c.provider.Chat(core.WithObservationPurpose(ctx, "compression"), req)
+	resp, err := c.provider.Chat(observe.WithObservationPurpose(ctx, "compression"), req)
 	if err != nil {
 		return "", nil, fmt.Errorf("summarize history: %w", err)
 	}

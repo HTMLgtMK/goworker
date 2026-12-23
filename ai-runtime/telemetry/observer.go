@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
@@ -58,7 +59,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	return &Runtime{traces: tp, metrics: mp, observer: o}, nil
 }
 
-func (r *Runtime) Observer() core.Observer {
+func (r *Runtime) Observer() observe.Observer {
 	if r == nil {
 		return nil
 	}
@@ -83,12 +84,12 @@ type observer struct {
 }
 
 var durationNames = map[string]string{
-	core.ObserveACP: "goworker.acp.prompt.duration", core.ObserveRun: "goworker.run.duration", core.ObserveQueue: "goworker.run.queue.duration",
-	core.ObservePrepare: "goworker.run.prepare.duration", core.ObserveInput: "goworker.model.input.prepare.duration",
-	core.ObserveMemory: "goworker.memory.retrieve.duration", core.ObserveCompress: "goworker.context.compress.duration",
-	core.ObserveInference: "gen_ai.client.inference.duration", core.ObserveTool: "goworker.tool.call.duration",
-	core.ObserveApproval: "goworker.tool.approval.duration", core.ObserveExecute: "goworker.tool.execute.duration",
-	core.ObservePersist: "goworker.session.persist.duration", core.ObserveDeviceWait: "goworker.device.wait.duration", core.ObserveDeviceRPC: "goworker.device.rpc.duration",
+	observe.ObserveACP: "goworker.acp.prompt.duration", observe.ObserveRun: "goworker.run.duration", observe.ObserveQueue: "goworker.run.queue.duration",
+	observe.ObservePrepare: "goworker.run.prepare.duration", observe.ObserveInput: "goworker.model.input.prepare.duration",
+	observe.ObserveMemory: "goworker.memory.retrieve.duration", observe.ObserveCompress: "goworker.context.compress.duration",
+	observe.ObserveInference: "gen_ai.client.inference.duration", observe.ObserveTool: "goworker.tool.call.duration",
+	observe.ObserveApproval: "goworker.tool.approval.duration", observe.ObserveExecute: "goworker.tool.execute.duration",
+	observe.ObservePersist: "goworker.session.persist.duration", observe.ObserveDeviceWait: "goworker.device.wait.duration", observe.ObserveDeviceRPC: "goworker.device.rpc.duration",
 }
 
 func newObserver(tracer trace.Tracer, meter metric.Meter, platform string) (*observer, error) {
@@ -136,7 +137,7 @@ func safeLabel(s string) string {
 	return s
 }
 
-func (o *observer) Start(ctx context.Context, op core.Operation) (context.Context, core.Observation) {
+func (o *observer) Start(ctx context.Context, op observe.Operation) (context.Context, observe.Observation) {
 	h, ok := o.durations[op.Name]
 	if !ok {
 		return ctx, discarded{}
@@ -149,7 +150,7 @@ func (o *observer) Start(ctx context.Context, op core.Operation) (context.Contex
 	}
 	add("gen_ai.provider.name", op.ProviderType)
 	add("goworker.provider", op.Provider)
-	if op.Name == core.ObserveInference {
+	if op.Name == observe.ObserveInference {
 		add("gen_ai.operation.name", "chat")
 	}
 	add("gen_ai.request.model", op.Model)
@@ -165,7 +166,7 @@ func (o *observer) Start(ctx context.Context, op core.Operation) (context.Contex
 		}
 	}
 	kind := trace.SpanKindInternal
-	if op.Name == core.ObserveInference {
+	if op.Name == observe.ObserveInference {
 		kind = trace.SpanKindClient
 	}
 	ctx, span := o.tracer.Start(ctx, op.Name, trace.WithAttributes(traceAttrs...), trace.WithSpanKind(kind))
@@ -221,20 +222,20 @@ func (s *observation) Mark(name string) {
 	var bit uint8
 	var h metric.Float64Histogram
 	switch name {
-	case core.FirstChunk:
-		if s.kind != core.ObserveInference {
+	case observe.FirstChunk:
+		if s.kind != observe.ObserveInference {
 			return
 		}
 		bit = 1
 		h = s.o.firstChunk
-	case core.FirstText:
+	case observe.FirstText:
 		bit = 2
 		switch s.kind {
-		case core.ObserveInference:
+		case observe.ObserveInference:
 			h = s.o.firstModelText
-		case core.ObserveRun:
+		case observe.ObserveRun:
 			h = s.o.firstRunText
-		case core.ObserveACP:
+		case observe.ObserveACP:
 			h = s.o.firstACPText
 		default:
 			return
@@ -250,7 +251,7 @@ func (s *observation) Mark(name string) {
 	h.Record(s.ctx, time.Since(s.start).Seconds(), metric.WithAttributes(s.attrs...))
 }
 func (s *observation) Usage(u *core.UsageInfo) {
-	if u == nil || s.kind != core.ObserveInference {
+	if u == nil || s.kind != observe.ObserveInference {
 		return
 	}
 	s.mu.Lock()
@@ -272,7 +273,7 @@ func (s *observation) Usage(u *core.UsageInfo) {
 func (s *observation) Count(name string, value int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ended || s.kind != core.ObserveRun {
+	if s.ended || s.kind != observe.ObserveRun {
 		return
 	}
 	switch strings.TrimSpace(name) {
@@ -283,7 +284,7 @@ func (s *observation) Count(name string, value int64) {
 	}
 }
 
-var _ core.Observer = (*observer)(nil)
+var _ observe.Observer = (*observer)(nil)
 
 func (o *observer) WithParent(ctx, parent context.Context) context.Context {
 	sc := trace.SpanContextFromContext(parent)

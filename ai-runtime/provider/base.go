@@ -1,7 +1,7 @@
 package provider
 
 import (
-	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"net/http"
 )
 
@@ -11,7 +11,7 @@ type BaseProvider struct {
 	apiKey   string
 	model    string
 	client   *http.Client
-	observer core.Observer
+	observer observe.Observer
 }
 
 func NewBaseProvider(name, endpoint, apiKey, model string, client *http.Client) *BaseProvider {
@@ -40,4 +40,4 @@ func (p *BaseProvider) Client() *http.Client {
 }
 
 // SetObserver is called only during provider construction, before publication.
-func (p *BaseProvider) SetObserver(observer core.Observer) { p.observer = observer }
+func (p *BaseProvider) SetObserver(observer observe.Observer) { p.observer = observer }

@@ -1,4 +1,4 @@
-// Package telemetry is the optional OpenTelemetry implementation of core.Observer.
+// Package telemetry is the optional OpenTelemetry implementation of observe.Observer.
 package telemetry
 
 import (
