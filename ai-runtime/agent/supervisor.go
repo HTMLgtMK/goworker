@@ -65,8 +65,14 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// Freeze the complete input before asynchronous admission and validate
 	// its current content projection, independent of its origin.
 	req.Input = req.Input.Snapshot()
-	if _, err := req.Input.PlainText(); err != nil {
+	inputText, err := req.Input.PlainText()
+	if err != nil {
 		return RunHandle{}, err
+	}
+	// Only externally displayed inputs need the validated projection in the
+	// event stream; the managed Run still owns the typed AgentInput.
+	if !req.PublishInputOnStart {
+		inputText = ""
 	}
 
 	// ① manager 查找:m.mu 内快照 closed 与 runtime 后立即释放(锁内不做等待)。
@@ -106,7 +112,7 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	if req.RequirePersistentJournal && sess.deps.RunJournal == nil {
 		rt.releaseRunReservation(run)
 		<-m.pending
-		return RunHandle{}, fmt.Errorf("agent: run requires persistent journal")
+		return RunHandle{}, ErrRunJournalRequired
 	}
 	// Capture one immutable global config generation before acceptance. A later /model
 	// update affects new runs only; this request carries its snapshot through execute.
@@ -176,14 +182,14 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// accepted state is captured in the synchronous section, where it is deterministically queued.
 	submitState := run.snapshot().State
 
-	go m.execute(rt, run, runCtx, cancel, req, cb, hub, runHooks)
+	go m.execute(rt, run, runCtx, cancel, req, inputText, cb, hub, runHooks)
 	return RunHandle{SessionID: sessionID, RunID: run.ID, run: run, submitState: submitState}, nil
 }
 
 // execute runs one background Run on a dedicated goroutine: acquire gate, then runSlots,
 // dequeue, mark running, run the session, close events, and finalize. Every exit releases
 // pending/gate/runSlots/active exactly once; a nil hub disables all event work.
-func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx context.Context, cancel context.CancelFunc, req RunRequest, cb RunCallbacks, hub *EventHub, runHooks *runLifecycle) {
+func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx context.Context, cancel context.CancelFunc, req RunRequest, inputText string, cb RunCallbacks, hub *EventHub, runHooks *runLifecycle) {
 	defer cancel()
 
 	// 事件收口兜底:早退路径(①/② 失败)从未产生事件,EndRun 是幂等
@@ -250,7 +256,7 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 		"input_metadata": req.Input.Metadata,
 	}
 	if req.PublishInputOnStart {
-		started["input"], _ = req.Input.PlainText() // validated during admission
+		started["input"] = inputText
 	}
 	emitRunEvent(hub, run.ID, session.EventRunStarted, started)
 	journalRunState(rt.Session(), session.RunStateRecord{

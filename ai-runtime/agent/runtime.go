@@ -249,6 +249,10 @@ func (r *SessionRuntime) AcquireRun(ctx context.Context) (func(), error) {
 	}
 }
 
+// ErrHistoryBoundaryUnavailable means the runtime cannot pair durable history
+// and an event cursor. Callers must not wait for a Run on an unjournaled runtime.
+var ErrHistoryBoundaryUnavailable = errors.New("session: history boundary unavailable")
+
 // HistoryBoundary pairs the committed pre-run history with the event cursor
 // immediately before that Run. The view is immutable and materialized on demand.
 type HistoryBoundary struct {
@@ -286,18 +290,28 @@ func (r *SessionRuntime) beginHistoryBoundary(hub *EventHub) func() {
 
 // AcquireHistoryBoundary either returns the immutable active Run boundary, or
 // claims the idle gate for a consistent current history/live cursor capture.
-// Non-Run gate owners (compact/rewind) are waited out, not raced. A queued or
-// waiting-for-approval Run never forces a reader to wait for its completion.
+// The release function is always non-nil on success: active boundaries have
+// nothing to unlock. Maintenance gate owners (compact/rewind) are waited out.
+// Managed Runs on a persisted, event-enabled runtime expose a boundary without
+// waiting for completion. Missing persistence fails immediately, not at Run end.
 func (r *SessionRuntime) AcquireHistoryBoundary(ctx context.Context) (HistoryBoundary, func(), error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return HistoryBoundary{}, nil, err
 		}
+		// The publisher intentionally does not signal historyReady without a
+		// valid store and event journal. Detect that capability at entry rather
+		// than waiting for a boundary which cannot exist (or spinning on a
+		// closed readiness channel). A lazily constructed hub is supported.
+		sess := r.Session()
+		if sess == nil || sess.deps.Store == nil || sess.deps.RunEvents == nil {
+			return HistoryBoundary{}, nil, ErrHistoryBoundaryUnavailable
+		}
 		r.historyMu.Lock()
 		if current := r.historyBoundary; current != nil {
 			boundary := *current
 			r.historyMu.Unlock()
-			return boundary, nil, nil
+			return boundary, func() {}, nil
 		}
 		ready := r.historyReady
 		r.historyMu.Unlock()

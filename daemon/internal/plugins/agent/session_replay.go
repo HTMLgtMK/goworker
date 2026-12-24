@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 )
 
@@ -22,13 +24,19 @@ func (p *AgentPlugin) SubscribeSessionHistory(ctx context.Context, sessionID str
 	if rt == nil {
 		return nil, agentcontrol.AttachResult{}, boundSessionUnknownErr(sessionID)
 	}
+	// Reject missing persisted history before waiting on the runtime. The
+	// post-acquire lookup below still protects against runtime replacement.
+	if p.storeFor(rt) == nil {
+		return nil, agentcontrol.AttachResult{}, fmt.Errorf("resume: persisted history unavailable")
+	}
 	boundary, release, err := rt.AcquireHistoryBoundary(ctx)
+	if errors.Is(err, runtimeagent.ErrHistoryBoundaryUnavailable) {
+		return nil, agentcontrol.AttachResult{}, fmt.Errorf("resume: %w: %w", agentcontrol.ErrEventStreamUnavailable, err)
+	}
 	if err != nil {
 		return nil, agentcontrol.AttachResult{}, err
 	}
-	if release != nil {
-		defer release()
-	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return nil, agentcontrol.AttachResult{}, err
 	}

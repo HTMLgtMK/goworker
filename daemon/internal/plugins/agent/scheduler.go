@@ -157,7 +157,7 @@ func (p *AgentPlugin) Submit(ctx context.Context, e scheduler.Execution) (schedu
 		if errors.Is(err, runtimeagent.ErrSessionArchived) || errors.Is(err, runtimeagent.ErrSessionNotFound) {
 			return nil, scheduler.ErrTargetUnavailable
 		}
-		return nil, fmt.Errorf("%w: %v", scheduler.ErrRejected, err)
+		return nil, fmt.Errorf("%w: %w", scheduler.ErrRejected, err)
 	}
 	return &scheduledHandle{p: p, h: h, release: release}, nil
 }
