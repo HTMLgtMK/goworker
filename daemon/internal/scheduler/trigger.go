@@ -130,8 +130,8 @@ func (s *Service) tick(ctx context.Context) {
 		if err == nil {
 			v.NextRunAt = nextAt
 		}
-		// A once schedule has no future trigger, but stays enabled until its pending
-		// occurrence is dispatched; list displays its zero next_run_at.
+		// A once schedule has no future trigger. Keep it available until its
+		// executions settle; commit retires exhausted definitions atomically.
 		v.UpdatedAt = now
 		next.Schedules[k] = v
 		if _, duplicate := next.Executions[e.ID]; !duplicate {

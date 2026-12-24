@@ -166,15 +166,13 @@ func TestOncePersistenceAndRecovery(t *testing.T) {
 	if e.ID != occurrenceID(v.ID, v.NextRunAt, "") {
 		t.Fatal("unstable occurrence identity")
 	}
+	assertRetiredOnce(t, s, v)
 	if err = s.Stop(); err != nil {
 		t.Fatal(err)
 	}
 	f2 := &fakeExecutor{}
 	reopened := startTestService(t, dir, f2, c)
-	got, err := reopened.Get(v.SessionID, v.ID)
-	if err != nil || !got.NextRunAt.IsZero() {
-		t.Fatalf("schedule = %+v %v", got, err)
-	}
+	assertRetiredOnce(t, reopened, v)
 	expectState(t, reopened, v, Completed)
 	c.advance(time.Hour)
 	reopened.tick(reopened.ctx)
@@ -337,8 +335,24 @@ func TestTargetInvalidation(t *testing.T) {
 	c.advance(time.Minute)
 	s.signal()
 	expectState(t, s, v, Failed)
+	assertRetiredOnce(t, s, v)
+}
+
+func TestManualTargetInvalidationPreservesFutureOnce(t *testing.T) {
+	c := newClock()
+	f := &fakeExecutor{}
+	s := startTestService(t, t.TempDir(), f, c)
+	v, err := s.Create(context.Background(), define(c, "A"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.setInvalid(true)
+	if _, err := s.RunNow("A", v.ID, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	expectState(t, s, v, Failed)
 	got, err := s.Get("A", v.ID)
-	if err != nil || got.Enabled || got.PauseReason != "target unavailable" {
+	if err != nil || got.Enabled || got.PauseReason != "target unavailable" || !got.NextRunAt.Equal(v.NextRunAt) {
 		t.Fatal(got, err)
 	}
 }

@@ -21,5 +21,8 @@ func (s *Service) recover(ctx context.Context, data snapshot) snapshot {
 		recovered.Executions[k] = e
 	}
 
+	// Also retire legacy exhausted once definitions (even when terminal history
+	// was already pruned). Pending/claimed executions still protect the target.
+	retireExhaustedOnce(&recovered, now)
 	return recovered
 }

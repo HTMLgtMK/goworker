@@ -189,6 +189,43 @@ func TestActiveViewRoundtrip(t *testing.T) {
 	}
 }
 
+// The managed Run captures the view without replaying all history on every
+// submission. Its reader sees the pre-run view even through concurrent writes.
+func TestSnapshotActiveViewAcrossCommitCompactRewind(t *testing.T) {
+	s := openStore(t)
+	if _, err := s.Commit(commMsgs([]string{"m0", "m1", "m2"}, "user")); err != nil {
+		t.Fatal(err)
+	}
+	view := s.SnapshotActiveView()
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for range 50 {
+				if got := viewIDs(view()); !reflect.DeepEqual(got, []string{"m0", "m1", "m2"}) {
+					t.Errorf("snapshot changed: %v", got)
+					return
+				}
+			}
+		})
+	}
+	if _, err := s.Commit(commMsgs([]string{"m3", "m4"}, "assistant")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact("m1", "m3", "summary"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetHead("m0"); err != nil {
+		t.Fatal(err)
+	}
+	readers.Wait()
+	if got := viewIDs(view()); !reflect.DeepEqual(got, []string{"m0", "m1", "m2"}) {
+		t.Fatal(got)
+	}
+	if got := viewIDs(s.ActiveView()); !reflect.DeepEqual(got, []string{"m0"}) {
+		t.Fatal(got)
+	}
+}
+
 // TestCompactBasic 验证 compact 后 ActiveView = [摘要 + 副本]，原链保留在文件里。
 func TestCompactBasic(t *testing.T) {
 	s := openStore(t)

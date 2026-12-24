@@ -217,9 +217,23 @@ func registerSchedulerService(a *Application, _ applicationOptions) error {
 		return nil
 	}
 	service := scheduler.New(filepath.Join(config.DefaultDir(), "scheduler"), host, host.SchedulerUpdated)
-	if err := a.Services.Register(service); err != nil {
+	if err := a.Services.Register(&isolatedSchedulerService{Service: service}); err != nil {
 		return err
 	}
+	// Keep the reference even on startup failure: without an authoritative
+	// scheduler snapshot the Agent must not garbage-collect potential targets.
 	host.SetScheduler(service)
+	return nil
+}
+
+// Cron is durable but optional to ordinary Agent execution. Keep failure
+// isolation at the application composition boundary, not in the registry or
+// in scheduler.Service.Start (whose standalone callers still get the error).
+type isolatedSchedulerService struct{ *scheduler.Service }
+
+func (s *isolatedSchedulerService) Start() error {
+	if err := s.Service.Start(); err != nil {
+		slog.Error("scheduler unavailable: startup failed; ordinary Agent remains available", "err", err)
+	}
 	return nil
 }

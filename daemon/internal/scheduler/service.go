@@ -58,8 +58,8 @@ func (s *Service) Start() error {
 		return err
 	}
 	s.data = recovered
-	s.publishProtected(recovered)
 	s.running = true
+	s.publishProtected(recovered)
 	s.wg.Add(1)
 	go s.loop(ctx)
 	return nil
@@ -75,6 +75,7 @@ func (s *Service) Stop() error {
 	s.stopped = true
 	defer close(s.stopDone)
 	s.running = false
+	s.protected.Store(nil)
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -88,6 +89,17 @@ func (s *Service) Stop() error {
 		return err
 	}
 	return nil
+}
+
+// Available is lock-free: a non-nil published protection snapshot means
+// the service is running with authoritative durable state. Host callers may
+// check this while holding session lifecycle locks.
+func (s *Service) Available() bool { return s != nil && s.protected.Load() != nil }
+
+func (s *Service) poisonStore() {
+	// Called under mu after a failed write makes the store unsafe to use.
+	s.st.poisoned = true
+	s.protected.Store(nil)
 }
 
 func (s *Service) available() bool { return s.running && s.st != nil && !s.st.poisoned }
@@ -104,11 +116,17 @@ func (s *Service) commit(next snapshot, changed ...string) error {
 	if s.st == nil {
 		return ErrUnavailable
 	}
+	changed = append(changed, retireExhaustedOnce(&next, s.now().UTC())...)
 	if err := s.st.save(next); err != nil {
+		if s.st.poisoned {
+			s.poisonStore()
+		}
 		return err
 	}
 	s.data = next
-	s.publishProtected(next)
+	if s.running { // a finishing Run may still persist state during Stop
+		s.publishProtected(next)
+	}
 	if s.notify != nil {
 		seen := map[string]bool{}
 		for _, sid := range changed {

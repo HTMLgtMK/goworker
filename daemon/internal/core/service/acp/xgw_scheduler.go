@@ -13,7 +13,7 @@ import (
 )
 
 func (h *FrontendHandler) registerScheduleMethods(server *aiacp.Server) {
-	if h.scheduler == nil {
+	if !h.scheduler.Available() {
 		return
 	}
 	for _, registration := range []struct {
@@ -39,7 +39,7 @@ func (h *FrontendHandler) registerScheduleMethods(server *aiacp.Server) {
 // knowing an ID or selecting some other session is not sufficient. This follows
 // ACP's scoped session routing; the Agent tools use trusted Run identity instead.
 func (h *FrontendHandler) scheduleAccess(sessionID string, write bool) error {
-	if h.scheduler == nil {
+	if !h.scheduler.Available() {
 		return errors.New("scheduler unavailable")
 	}
 	if sessionID == "" || h.closedForBinding.Load() {

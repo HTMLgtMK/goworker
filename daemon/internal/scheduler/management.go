@@ -113,7 +113,7 @@ func (s *Service) mutate(sessionID, scheduleID string, revision uint64, fn func(
 	if err = s.commit(next, v.SessionID); err != nil {
 		return Schedule{}, err
 	}
-	return v, nil
+	return s.data.Schedules[v.ID], nil
 }
 
 func (s *Service) Update(ctx context.Context, sessionID, scheduleID string, revision uint64, d Definition) (Schedule, error) {
@@ -210,15 +210,19 @@ func (s *Service) RunNow(sessionID, scheduleID, requestID string) (Execution, er
 	if strings.TrimSpace(requestID) == "" || len(requestID) > 256 {
 		return Execution{}, errors.New("scheduler: request_id is required")
 	}
-	v, err := s.getLocked(sessionID, scheduleID)
-	if err != nil {
-		return Execution{}, err
+	// Authorize the tombstoned definition too: a Run can delete its own
+	// schedule, but a retry must still return the same retained execution.
+	v, ok := s.data.Schedules[scheduleID]
+	if !ok || v.SessionID != sessionID {
+		return Execution{}, ErrNotFound
 	}
-	for _, e := range s.data.Executions {
-		if e.ScheduleID == v.ID && e.ManualRequestID == requestID {
-			e.Prompt = ""
-			return e, nil
-		}
+	executionID := occurrenceID(v.ID, time.Time{}, requestID)
+	if e, ok := s.data.Executions[executionID]; ok && e.SessionID == sessionID && e.ScheduleID == v.ID && e.ManualRequestID == requestID {
+		e.Prompt = ""
+		return e, nil
+	}
+	if v.Deleted {
+		return Execution{}, ErrNotFound
 	}
 	if !v.Enabled {
 		return Execution{}, errors.New("scheduler: schedule is paused")
@@ -232,7 +236,7 @@ func (s *Service) RunNow(sessionID, scheduleID, requestID string) (Execution, er
 	}
 	e := newExecution(v, s.now().UTC(), requestID)
 	next.Executions[e.ID] = e
-	if err = s.commit(next, v.SessionID); err != nil {
+	if err := s.commit(next, v.SessionID); err != nil {
 		return Execution{}, err
 	}
 	e.Prompt = ""

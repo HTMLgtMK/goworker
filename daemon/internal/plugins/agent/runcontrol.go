@@ -251,13 +251,14 @@ func flattenPendingApprovals(pending []runtimeagent.PendingApproval) []model.Pen
 	out := make([]model.PendingApprovalInfo, 0, len(pending))
 	for _, pa := range pending {
 		out = append(out, model.PendingApprovalInfo{
-			RequestID: pa.RequestID,
-			SessionID: pa.SessionID,
-			RunID:     pa.RunID,
-			ToolName:  pa.Request.ToolName,
-			Command:   pa.Request.Command,
-			RiskLevel: pa.Request.RiskLevel,
-			ExpiresAt: pa.Request.ExpiresAt,
+			RequestID:  pa.RequestID,
+			SessionID:  pa.SessionID,
+			RunID:      pa.RunID,
+			ToolName:   pa.Request.ToolName,
+			Command:    pa.Request.Command,
+			RiskLevel:  pa.Request.RiskLevel,
+			RiskReason: pa.Request.RiskReason,
+			ExpiresAt:  pa.Request.ExpiresAt,
 		})
 	}
 	return out

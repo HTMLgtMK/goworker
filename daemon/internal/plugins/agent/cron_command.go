@@ -9,6 +9,7 @@ import (
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
+	"github.com/tinguo/goworker/daemon/internal/scheduler"
 )
 
 const cronUsage = `Usage:
@@ -41,6 +42,9 @@ func (p *AgentPlugin) handleCron(ctx *model.Context) error {
 	s := p.Scheduler()
 	if s == nil {
 		return fmt.Errorf("cron: unavailable (persistent Agent required)")
+	}
+	if !s.Available() {
+		return scheduler.ErrUnavailable
 	}
 	id := binding.Get()
 	if id == "" {

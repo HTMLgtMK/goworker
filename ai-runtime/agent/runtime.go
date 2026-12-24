@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-runtime/session"
 )
 
@@ -35,6 +36,10 @@ type SessionRuntime struct {
 	session *Session
 	gate    chan struct{}
 	active  *AgentRun
+	// A managed Run publishes its pre-run history boundary while holding gate.
+	historyMu       sync.Mutex
+	historyBoundary *HistoryBoundary
+	historyReady    chan struct{}
 	// admissionMu serializes run reservation with the archived transition.
 	admissionMu sync.Mutex
 	archived    bool
@@ -68,9 +73,10 @@ type SessionRuntime struct {
 // NewSessionRuntime 创建运行时。s 允许 nil,由 BindSession 后置绑定。
 func NewSessionRuntime(id string, s *Session) *SessionRuntime {
 	return &SessionRuntime{
-		ID:      id,
-		session: s,
-		gate:    make(chan struct{}, 1),
+		ID:           id,
+		session:      s,
+		gate:         make(chan struct{}, 1),
+		historyReady: make(chan struct{}),
 	}
 }
 
@@ -240,6 +246,68 @@ func (r *SessionRuntime) AcquireRun(ctx context.Context) (func(), error) {
 		return func() { <-r.gate }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+}
+
+// HistoryBoundary pairs the committed pre-run history with the event cursor
+// immediately before that Run. The view is immutable and materialized on demand.
+type HistoryBoundary struct {
+	View     func() []core.Message
+	AfterSeq uint64
+}
+
+// beginHistoryBoundary is called under gate before publishing run.started.
+// Capturing the Store's append-only view is cheap even for long sessions.
+func (r *SessionRuntime) beginHistoryBoundary(hub *EventHub) func() {
+	sess := r.Session()
+	if hub == nil || sess == nil || sess.deps.Store == nil {
+		return func() {}
+	}
+	store := sess.deps.Store
+	var view func() []core.Message
+	if snapshot, ok := store.(interface{ SnapshotActiveView() func() []core.Message }); ok {
+		view = snapshot.SnapshotActiveView()
+	} else {
+		messages := store.ActiveView()
+		view = func() []core.Message { return append([]core.Message(nil), messages...) }
+	}
+	boundary := &HistoryBoundary{View: view, AfterSeq: hub.LatestSeq()}
+	r.historyMu.Lock()
+	r.historyBoundary = boundary
+	close(r.historyReady)
+	r.historyMu.Unlock()
+	return func() {
+		r.historyMu.Lock()
+		r.historyBoundary = nil
+		r.historyReady = make(chan struct{})
+		r.historyMu.Unlock()
+	}
+}
+
+// AcquireHistoryBoundary either returns the immutable active Run boundary, or
+// claims the idle gate for a consistent current history/live cursor capture.
+// Non-Run gate owners (compact/rewind) are waited out, not raced. A queued or
+// waiting-for-approval Run never forces a reader to wait for its completion.
+func (r *SessionRuntime) AcquireHistoryBoundary(ctx context.Context) (HistoryBoundary, func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return HistoryBoundary{}, nil, err
+		}
+		r.historyMu.Lock()
+		if current := r.historyBoundary; current != nil {
+			boundary := *current
+			r.historyMu.Unlock()
+			return boundary, nil, nil
+		}
+		ready := r.historyReady
+		r.historyMu.Unlock()
+		select {
+		case r.gate <- struct{}{}:
+			return HistoryBoundary{}, func() { <-r.gate }, nil
+		case <-ready:
+		case <-ctx.Done():
+			return HistoryBoundary{}, nil, ctx.Err()
+		}
 	}
 }
 

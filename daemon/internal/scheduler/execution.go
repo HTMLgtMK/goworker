@@ -25,6 +25,37 @@ func hasActive(data snapshot, scheduleID string) bool {
 	}
 	return false
 }
+
+// retireExhaustedOnce applies the lifecycle invariant to an entire transactional
+// snapshot. The durable cursor, not retained execution history, proves that the
+// natural once trigger has been consumed. Create, update and resume always set
+// a nonzero future cursor; manual RunNow never clears it. Thus an old execution
+// cannot exhaust a rearmed definition, even if its terminal transition arrives
+// after an edit. Keep any claimed or pending execution until it settles.
+func retireExhaustedOnce(data *snapshot, now time.Time) []string {
+	active := make(map[string]bool)
+	for _, e := range data.Executions {
+		if !e.State.Terminal() {
+			active[e.ScheduleID] = true
+		}
+	}
+	var changed []string
+	for k, v := range data.Schedules {
+		if v.Deleted || v.Trigger.Type != "once" || !v.NextRunAt.IsZero() || active[v.ID] {
+			continue
+		}
+		v.Enabled = false
+		v.Deleted = true
+		v.Prompt = ""
+		v.PauseReason = "exhausted"
+		v.Revision++
+		v.UpdatedAt = now
+		data.Schedules[k] = v
+		changed = append(changed, v.SessionID)
+	}
+	return changed
+}
+
 func makeRoom(data *snapshot) bool {
 	if len(data.Executions) < maxExecutions {
 		return true
@@ -74,7 +105,7 @@ func (s *Service) execute(ctx context.Context, e Execution) {
 			}
 			next.Executions[e.ID] = cur
 			if saveErr := s.commit(next, e.SessionID); saveErr != nil {
-				s.st.poisoned = true
+				s.poisonStore()
 				slog.Error("scheduler: retry persistence failed; admission stopped", "err", saveErr)
 			}
 			return
@@ -93,7 +124,7 @@ func (s *Service) execute(ctx context.Context, e Execution) {
 			cur.finish(s.now().UTC(), Failed, "target unavailable")
 			next.Executions[e.ID] = cur
 			if saveErr := s.commit(next, e.SessionID); saveErr != nil {
-				s.st.poisoned = true
+				s.poisonStore()
 				slog.Error("scheduler: target pause failed; admission stopped", "err", saveErr)
 			}
 			s.mu.Unlock()
@@ -162,7 +193,7 @@ func (s *Service) finish(e Execution, res RunResult, runID string) {
 	cur.finish(s.now().UTC(), res.State, res.Reason)
 	next.Executions[e.ID] = cur
 	if err := s.commit(next, cur.SessionID); err != nil {
-		s.st.poisoned = true
+		s.poisonStore()
 		slog.Error("scheduler: terminal persistence failed; admission stopped until restart", "execution", e.ID, "err", err)
 	}
 }

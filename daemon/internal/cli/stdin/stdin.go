@@ -114,7 +114,7 @@ func (f *StdinFrontend) dispatchStdin() {
 // isHITL 返回当前是否处于 HITL 会话中（栈顶为 HITL 消费者）。
 // HITL 期间的输出独占一行，不重绘状态栏。
 func (f *StdinFrontend) isHITL() bool {
-	return f.stack.Top() == f.hitlConsumer
+	return f.hitlConsumer != nil && f.stack.Top() == f.hitlConsumer
 }
 
 // Write 实现 model.Context 的 Writer 回调。
@@ -293,7 +293,9 @@ func (f *StdinFrontend) Run() error {
 	}()
 
 	// 命令补全候选：Commands() 在运行期不变（全部 Init 时注册），启动时缓存一次
-	editor.SetCompleter(newCompleter(f.engine.Commands()))
+	commands := append([]model.Command(nil), f.engine.Commands()...)
+	commands = append(commands, model.Command{Name: "/approval", Description: "List or resolve pending session approvals"})
+	editor.SetCompleter(newCompleter(commands))
 
 	f.hitlConsumer = NewHITLConsumer(f.cancelCh, f.Write)
 	f.keyWatcher = &keyWatcher{cancelCh: f.cancelCh}
@@ -366,6 +368,11 @@ func (f *StdinFrontend) Run() error {
 				f.editor.PreserveInput(line)
 				continue
 			}
+		}
+		// Approval decisions come only from a local user input, never through
+		// Engine.Eval (which Agents can invoke as a tool).
+		if f.handleApprovalCommand(line) {
+			continue
 		}
 		commandCtx := agentcontrol.WithBinding(context.Background(), f.binding)
 		commandCtx = agentcontrol.WithCLISecurityClientID(commandCtx, f.connectionID)
@@ -522,6 +529,9 @@ func (f *StdinFrontend) runWithCancel(ctx *model.Context, line string) {
 	defer func() {
 		if f.events != nil {
 			f.events.waitLatest()
+			if f.events.integrity != nil {
+				f.reportReplayIntegrity(f.events, f.events.integrity())
+			}
 		}
 		f.withTerminal(func() {
 			f.stream.finish()
@@ -549,7 +559,12 @@ func (f *StdinFrontend) runWithCancel(ctx *model.Context, line string) {
 	boundSessionID := f.binding.Get()
 
 	err := f.engine.Eval(ctx, line)
-	if next := f.binding.Get(); boundSessionID != next {
+	next := f.binding.Get()
+	fields := strings.Fields(line)
+	// Re-selecting the current persisted session explicitly is also a recovery
+	// operation: repaint durable history instead of relying on a damaged stream.
+	replayCurrent := err == nil && next != "" && len(fields) == 2 && fields[0] == "/resume" && fields[1] == next
+	if boundSessionID != next || replayCurrent {
 		f.stopSessionEvents()
 		f.liveSessionID = next
 		if next != "" {

@@ -146,4 +146,20 @@ func TestScheduleACPWireLifecycle(t *testing.T) {
 	if err = client.Call(ctx, xgw.MethodCronExecutions, ref, &es); err != nil || len(es.Executions) != 1 {
 		t.Fatal(es, err)
 	}
+	// A previously registered connection must discover loss of availability
+	// and stale clients must receive an explicit error (no new admission).
+	if err := s.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err = client.Call(ctx, xgw.MethodCapabilities, nil, &caps); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range caps.Methods {
+		if strings.HasPrefix(method, "x-goworker/cron/") {
+			t.Fatalf("Cron incorrectly advertised after stop: %s", method)
+		}
+	}
+	if err = client.Call(ctx, xgw.MethodCronList, xgw.ScheduleListParams{SessionID: sid}, &list); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("stale Cron client did not receive unavailable: %v", err)
+	}
 }

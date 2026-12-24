@@ -20,7 +20,11 @@ closes the scheduler, then shuts down the existing Agent manager. No-agent
 builds and in-memory sessions do not register Cron or advertise its methods.
 If the session repository cannot be opened, Cron is unavailable rather than
 admitting non-durable tasks. An exclusively locked or corrupt scheduler store
-fails startup rather than risking duplicate execution or silent data loss.
+disables Cron and logs the cause without preventing ordinary Agent/ACP startup.
+The store is not reset or replaced; Cron methods and tools are unavailable, and
+`/cron` reports the error. Empty-session cleanup conservatively preserves
+possible targets until a subsequent restart restores authoritative scheduler
+state.
 
 ## Module boundaries
 
@@ -97,6 +101,19 @@ Accepted may represent queued, running, waiting_input or waiting_capability;
 use the existing Run API/EventHub for detailed live states. Completion and
 success come from the existing RunResult, not from ACP transport success.
 
+The TUI attaches to the selected session's EventHub, including when a Run is
+already active. The runtime pairs its pre-run durable history with the event
+cursor at Run start, so `/resume <session_id>` can render prior history and
+in-flight events without waiting for the Run or duplicating committed messages.
+A detached Run requiring HITL appears as a pending approval in that session;
+use `/approval` to list requests and `/approval approve <request_id>` or
+`/approval reject <request_id>` to resolve one. These are local frontend
+commands routed through the same session-scoped approval manager as ACP, not
+Agent-callable tools. The synchronous TUI approval dialog remains unchanged.
+The TUI warns on known incomplete event integrity even if the cursor is caught
+up; after Run completion, explicitly reselect the session to reload durable
+history.
+
 - Once and cron defaults: 300s and 60s grace respectively, 300s timeout;
   configurable grace 1–86400s, timeout 1–3600s. Cron timer uses the existing
   robfig/cron/v3 parser (five fields, IANA zone, embedded timezone data for mobile).
@@ -112,9 +129,14 @@ success come from the existing RunResult, not from ACP transport success.
 - Pause/delete/update drop not-yet-claimed pending executions. Dispatching or
   accepted executions already own their admission attempt and are not silently
   cancelled by edits. Cancel an accepted Run via the existing run/cancel API.
-  Run-now requires enabled schedule + stable requestId and is idempotent within
-  bounded execution retention. Once schedule has no next recurrence after
-  triggering; enabled allows explicit run-now until paused/deleted.
+  A new run-now requires an enabled, nondeleted schedule + stable requestId.
+  Retrying the same requestId returns its retained execution, even if the
+  schedule was subsequently deleted. Once definitions are automatically retired
+  (soft-deleted, prompt cleared) once their natural trigger is consumed and all
+  active occurrences have settled. They then release schedule capacity and
+  session protection; retained execution history remains queryable by ID.
+  A manual run-now before the natural trigger does not consume it, and edits
+  that install a new future trigger are not retired by an older execution.
 - Explicit archive pauses target schedules; invalid/deleted/workspace-invalid
   sessions pause on admission. The cleanup service preserves empty sessions
   referenced by nondeleted schedules; there is no implicit session creation.

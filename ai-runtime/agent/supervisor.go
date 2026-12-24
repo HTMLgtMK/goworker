@@ -211,13 +211,21 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 		return
 	}
 
+	// Publish the read-only history boundary as soon as this Run owns the
+	// gate, even if it is still queued for a global slot. Keep it until all
+	// Run events and terminal state have been published.
+	endHistory := rt.beginHistoryBoundary(hub)
+	defer func() {
+		endHistory()
+		releaseGate()
+	}()
+
 	// ② 全局 runSlots:获取次序固定 gate → runSlots(全序无环)。失败(runCtx
-	// 取消,如并发槽被占满时宿主停机)→ 释放 gate → 归还 pending → 终态化取消
-	// → return(pending 归还恰一次,gate 内联释放恰一次,runSlots 未获取)。
+	// 取消,如并发槽被占满时宿主停机)→ 归还 pending → 终态化取消
+	// → defer 清理 history boundary 并释放 gate(runSlots 未获取)。
 	select {
 	case m.runSlots <- struct{}{}:
 	case <-runCtx.Done():
-		releaseGate()
 		<-m.pending
 		// run.finished{cancelled}(同 ① 早退出口的次序铁律)。
 		emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{"state": string(RunCancelled)})
@@ -227,7 +235,6 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 	}
 	// 注册次序即释放次序(defer LIFO):runSlots 先于 gate 释放——两把「锁」
 	// 释放逆序(runSlots → gate,与获取次序互为逆),无环。
-	defer releaseGate() // gate 由 defer 释放(⑦)
 	defer func() { <-m.runSlots }()
 
 	// ③ 离开排队:归还 pending 预留令牌(此后不再占用排队面)。

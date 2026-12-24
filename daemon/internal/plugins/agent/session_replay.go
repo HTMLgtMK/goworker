@@ -9,10 +9,10 @@ import (
 )
 
 // SubscribeSessionHistory pairs the same persisted active message view used
-// by session/load with a live subscription. Holding the existing session gate
-// across the snapshot and cursor capture prevents a Run from both committing
-// messages into history and replaying their deltas (or appearing in neither).
-// No terminal rendering occurs under the gate. A bound client retains the runtime.
+// by session/load with the matching event cursor. Idle sessions use their gate;
+// active managed Runs expose their pre-run boundary and replay in-flight events
+// without waiting for completion (including a Run waiting for client approval).
+// A message is therefore displayed from history or from events, never both.
 func (p *AgentPlugin) SubscribeSessionHistory(ctx context.Context, sessionID string) ([]core.Message, agentcontrol.AttachResult, error) {
 	if !p.inFlight.enter() {
 		return nil, agentcontrol.AttachResult{}, errAgentStopping
@@ -22,11 +22,13 @@ func (p *AgentPlugin) SubscribeSessionHistory(ctx context.Context, sessionID str
 	if rt == nil {
 		return nil, agentcontrol.AttachResult{}, boundSessionUnknownErr(sessionID)
 	}
-	release, err := rt.AcquireRun(ctx)
+	boundary, release, err := rt.AcquireHistoryBoundary(ctx)
 	if err != nil {
 		return nil, agentcontrol.AttachResult{}, err
 	}
-	defer release()
+	if release != nil {
+		defer release()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, agentcontrol.AttachResult{}, err
 	}
@@ -37,8 +39,15 @@ func (p *AgentPlugin) SubscribeSessionHistory(ctx context.Context, sessionID str
 	if store == nil {
 		return nil, agentcontrol.AttachResult{}, fmt.Errorf("resume: persisted history unavailable")
 	}
-	history := store.ActiveView()
-	res, err := p.SubscribeLiveEvents(sessionID)
+	var history []core.Message
+	var res agentcontrol.AttachResult
+	if boundary.View != nil {
+		history = boundary.View()
+		res, err = p.SubscribeEvents(sessionID, boundary.AfterSeq)
+	} else {
+		history = store.ActiveView()
+		res, err = p.SubscribeLiveEvents(sessionID)
+	}
 	if err != nil {
 		return nil, agentcontrol.AttachResult{}, err
 	}

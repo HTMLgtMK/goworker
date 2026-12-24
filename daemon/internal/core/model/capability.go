@@ -106,13 +106,14 @@ type CurrentSessionHistoryLoader interface {
 
 // PendingApprovalInfo is a protocol-neutral summary of a pending approval.
 type PendingApprovalInfo struct {
-	RequestID string
-	SessionID string
-	RunID     string
-	ToolName  string
-	Command   string
-	RiskLevel string
-	ExpiresAt time.Time
+	RequestID  string
+	SessionID  string
+	RunID      string
+	ToolName   string
+	Command    string
+	RiskLevel  string
+	RiskReason string
+	ExpiresAt  time.Time
 }
 
 // ToolCollectionOptions is shared with the runtime so frontend, protocol, and run requests

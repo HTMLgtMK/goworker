@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
@@ -19,12 +20,15 @@ import (
 // sessionEventStream is a frontend-owned subscription, not a Run callback.
 // The selected session reference is retained by the CLI binding until stop.
 type sessionEventStream struct {
-	sessionID string
-	cancel    context.CancelFunc
-	done      chan struct{}
-	advanced  chan struct{}
-	cursor    atomic.Uint64
-	latest    func() uint64
+	sessionID        string
+	cancel           context.CancelFunc
+	done             chan struct{}
+	advanced         chan struct{}
+	cursor           atomic.Uint64
+	latest           func() uint64
+	integrity        func() string
+	warnedIncomplete atomic.Bool
+	announced        map[string]bool // currently pending requests announced to the user
 }
 
 type sessionEventSource interface {
@@ -81,6 +85,8 @@ func (f *StdinFrontend) ensureSessionEventsContext(requestCtx context.Context) e
 	s := &sessionEventStream{
 		sessionID: id, cancel: cancel, done: make(chan struct{}),
 		advanced: make(chan struct{}, 1), latest: res.Runtime.Hub().LatestSeq,
+		integrity: res.Runtime.Hub().ReplayIntegrity,
+		announced: make(map[string]bool),
 	}
 	s.cursor.Store(res.StartSeq)
 	f.events = s
@@ -90,6 +96,8 @@ func (f *StdinFrontend) ensureSessionEventsContext(requestCtx context.Context) e
 	if id == f.liveSessionID && res.CurrentRun != nil {
 		f.Write(fmt.Sprintf("Run %s is %s; observing live output.\n", terminalText(res.CurrentRun.RunID), terminalText(res.CurrentRun.State)))
 	}
+	// Snapshot integrity matters even if no additional events are delivered.
+	f.reportReplayIntegrity(s, res.ReplayIntegrity)
 	go f.consumeSessionEvents(ctx, s, source, res.Subscription)
 	return nil
 }
@@ -128,14 +136,22 @@ func (s *sessionEventStream) waitLatest() bool {
 
 func (f *StdinFrontend) consumeSessionEvents(ctx context.Context, s *sessionEventStream, source sessionEventSource, sub agentcontrol.EventSubscription) {
 	defer close(s.done)
+	// Manager approvals are registered just after permission.requested is
+	// emitted; poll the authoritative pending set independently of the event
+	// journal, including after attach, timeout or missing permission events.
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		events := sub.Events()
+		f.checkSessionSignals(s, true)
 	loop:
 		for {
 			select {
 			case <-ctx.Done():
 				_ = sub.Close()
 				return
+			case <-tick.C:
+				f.checkSessionSignals(s, true)
 			case ev, ok := <-events:
 				if !ok {
 					break loop
@@ -171,16 +187,62 @@ func (f *StdinFrontend) consumeSessionEvents(ctx context.Context, s *sessionEven
 			if f.binding.Get() != s.sessionID {
 				return
 			}
+			f.checkSessionSignals(s, false)
 			res, err := source.SubscribeEvents(s.sessionID, s.cursor.Load())
 			if err != nil {
 				continue
 			}
 			if res.Subscription != nil {
+				f.reportReplayIntegrity(s, res.ReplayIntegrity)
 				sub = res.Subscription
 				break
 			}
 		}
 	}
+}
+
+// The watermark only describes successfully published events. It cannot prove
+// completeness: failed key events never advance it. Surface a definite failure
+// once per attachment, including a failed final key with no later events.
+func (f *StdinFrontend) reportReplayIntegrity(s *sessionEventStream, integrity string) {
+	if integrity == runtimeagent.ReplayIntegrityIncomplete && s.warnedIncomplete.CompareAndSwap(false, true) {
+		f.Write("\n[session event history incomplete; some output may be missing. Use /resume <session_id> after the Run finishes to reload persisted messages.]\n")
+	}
+}
+
+func (f *StdinFrontend) checkSessionSignals(s *sessionEventStream, waitForReplay bool) {
+	if f.binding.Get() != s.sessionID {
+		return
+	}
+	if s.integrity != nil && !f.isHITL() {
+		f.reportReplayIntegrity(s, s.integrity())
+	}
+	// Present an approval after replaying its prompt/tool call, not above it.
+	// During transport failure the manager remains usable independently.
+	if waitForReplay && s.latest != nil && s.cursor.Load() < s.latest() {
+		return
+	}
+	source := f.approvalSource()
+	if source == nil {
+		return
+	}
+	pending, err := source.PendingApprovals(s.sessionID)
+	if err != nil || f.binding.Get() != s.sessionID {
+		return
+	}
+	// The manager's pending set excludes the synchronous TUI Decide callback,
+	// so that existing modal approval is never announced a second time.
+	current := make(map[string]bool, len(pending))
+	for _, request := range pending {
+		if request.SessionID != s.sessionID {
+			continue
+		}
+		current[request.RequestID] = true
+		if !s.announced[request.RequestID] {
+			f.Write(formatPendingApproval(request))
+		}
+	}
+	s.announced = current
 }
 
 // renderSessionEvent is shared for interactive and externally submitted Runs.

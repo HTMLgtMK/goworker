@@ -122,6 +122,17 @@ func (h *FrontendHandler) xgwCapabilities(context.Context, json.RawMessage) (any
 	methods := append([]string{}, registry.methods...)
 	notifications := append([]string{}, registry.notifications...)
 	registry.mu.RUnlock()
+	// Registered handlers continue to fail closed if the store becomes
+	// unavailable after connection setup; discovery reflects this too.
+	if !h.scheduler.Available() {
+		filtered := methods[:0]
+		for _, method := range methods {
+			if !strings.HasPrefix(method, "x-goworker/cron/") {
+				filtered = append(filtered, method)
+			}
+		}
+		methods = filtered
+	}
 	if !clientSupportsNotifications {
 		filtered := notifications[:0]
 		for _, notification := range notifications {

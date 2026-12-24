@@ -230,3 +230,91 @@ func TestResumeSessionHistoryAndEvents(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// A final key event can fail without advancing latest or producing any more
+// events. The TUI must warn from the integrity state, not just cursor gaps.
+type finalEventFailureJournal struct {
+	*session.RunJournalStore
+}
+
+func (j finalEventFailureJournal) AppendEvent(rec session.EventRecord) error {
+	if rec.Type == session.EventRunFinished {
+		return errors.New("injected final event write error")
+	}
+	return j.RunJournalStore.AppendEvent(rec)
+}
+
+func TestSessionEventIntegrityWarningWithoutFurtherEvents(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	repo, err := session.OpenRepository(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	st, err := repo.Create(ctx, session.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := session.NewRunJournalStore(repo, st)
+	manager := runtimeagent.NewSessionManager()
+	defer manager.Close()
+	rt := runtimeagent.NewSessionRuntime(st.SessionID(), runtimeagent.NewSession(runtimeagent.SessionDeps{
+		Config:       runtimeconfig.Default(),
+		CollectTools: func(*sandbox.Config, runtimeagent.ToolCollectionOptions) []core.Tool { return nil },
+		NewProvider:  func(*runtimeconfig.Config) (core.Provider, error) { return eventTestProvider{"durable-reply"}, nil },
+		Store:        st, RunJournal: journal, RunEvents: finalEventFailureJournal{journal},
+	}))
+	if err := manager.Register(rt); err != nil {
+		t.Fatal(err)
+	}
+	control := agentcontrol.NewService(manager, eventTestRouter{manager}, nil)
+	cfg := config.Default()
+	eng := engine.NewEngine(cfg, cfg.ToRuntime(), nil)
+	if err := eng.RegisterCapability(model.SessionSourceCapability, control); err != nil {
+		t.Fatal(err)
+	}
+	f := NewStdinFrontend(eng, &cfg.Frontend.Stdin)
+	f.termWidth.Store(80)
+	var out bytes.Buffer
+	f.stream.out, f.stream.errOut = &out, &out
+	f.binding.Set(rt.ID)
+	if err := f.ensureSessionEvents(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.stopSessionEvents()
+	handle, err := control.SubmitRun(rt.ID, runtimeagent.RunRequest{Input: core.TextInput("prompt")}, runtimeagent.RunCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := handle.Wait(ctx); err != nil || res.State != runtimeagent.RunCompleted {
+		t.Fatal(res, err)
+	}
+	if rt.Hub().ReplayIntegrity() != runtimeagent.ReplayIntegrityIncomplete || !f.events.waitLatest() {
+		t.Fatal("expected incomplete history with a caught-up cursor")
+	}
+	for {
+		f.uiMu.Lock()
+		rendered := stripANSI(out.String())
+		f.uiMu.Unlock()
+		if strings.Contains(rendered, "session event history incomplete") {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("missing integrity warning")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	// Warning is sticky but not spammed, and durable history remains usable.
+	f.reportReplayIntegrity(f.events, runtimeagent.ReplayIntegrityIncomplete)
+	f.uiMu.Lock()
+	rendered := stripANSI(out.String())
+	f.uiMu.Unlock()
+	if strings.Count(rendered, "session event history incomplete") != 1 {
+		t.Fatalf("warning duplicated: %s", rendered)
+	}
+	if got := st.ActiveView(); len(got) < 2 || got[len(got)-1].Content != "durable-reply" {
+		t.Fatalf("persisted history lost: %+v", got)
+	}
+}

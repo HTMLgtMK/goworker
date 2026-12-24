@@ -289,6 +289,16 @@ func (s *Store) ActiveView() []core.Message {
 	return buildActiveView(s.recs, s.head)
 }
 
+// SnapshotActiveView captures the current append-only history boundary without
+// materializing messages until a reader needs them. Later commits, compaction
+// or rewind cannot change the captured head or existing records.
+func (s *Store) SnapshotActiveView() func() []core.Message {
+	s.mu.Lock()
+	recs, head := s.recs[:len(s.recs):len(s.recs)], s.head
+	s.mu.Unlock()
+	return func() []core.Message { return buildActiveView(recs, head) }
+}
+
 // Commit 将一批消息追加落盘。已存在的 id 跳过（幂等）。
 // 新消息链到当前 head 后，返回实际落盘的消息（补充了 id/时间戳）。
 // OriginalMessages returns recorded messages without compact-created copies.

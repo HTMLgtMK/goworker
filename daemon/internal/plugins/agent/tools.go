@@ -56,7 +56,7 @@ func (p *AgentPlugin) collectToolsWithResources(cfg *sandbox.Config, resources *
 
 	// Scheduled management tools are host-owned and only available when the
 	// persistent Agent host has a running scheduler.
-	if scheduler := p.Scheduler(); scheduler != nil {
+	if scheduler := p.Scheduler(); scheduler.Available() {
 		for _, tool := range scheduleTools(scheduler) {
 			if options.HostTools != nil {
 				options.HostTools.Add(tool)
