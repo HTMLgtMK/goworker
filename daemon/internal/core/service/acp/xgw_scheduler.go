@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,7 +71,9 @@ func toExecution(e scheduler.Execution) xgw.ScheduleExecutionInfo {
 }
 func decodeSchedule[T any](raw json.RawMessage) (T, error) {
 	var req T
-	err := json.Unmarshal(raw, &req)
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(&req)
 	if err != nil {
 		return req, xgwError("scheduler: invalid params: %v", err)
 	}

@@ -197,8 +197,7 @@ durable data, not advancing a Run replay cursor.
 
 Agent tools: cron_create/list/update/pause/resume/delete. The tool target is
 the immutable manager-issued current Run's session; no model-supplied other
-session. Mutating tools require explicit HITL, even in auto mode; scheduled Run
-tools are prohibited from recursive schedule mutation. ACP's user-initiated
+session. Mutating tools require explicit HITL. Manual and AcceptEdits modes request approval; Auto mode denies operations that require human approval under the existing policy. Scheduled Run tools are prohibited from recursive schedule mutation. ACP's user-initiated
 management is scoped to its loaded session. Existing session approval/config
 snapshot is taken at actual Run acceptance. Scheduled Runs never manufacture
 a client connection or bypassing existing policy. A mobile input's suppression

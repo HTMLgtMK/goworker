@@ -30,7 +30,7 @@ var (
 
 type Trigger struct {
 	Type       string    `json:"type"`
-	At         time.Time `json:"at,omitempty"`
+	At         time.Time `json:"at,omitzero"`
 	Expression string    `json:"expression,omitempty"`
 	Timezone   string    `json:"timezone,omitempty"`
 }
@@ -53,7 +53,7 @@ type Schedule struct {
 	Revision    uint64    `json:"revision"`
 	Enabled     bool      `json:"enabled"`
 	Deleted     bool      `json:"deleted,omitempty"`
-	NextRunAt   time.Time `json:"next_run_at,omitempty"`
+	NextRunAt   time.Time `json:"next_run_at,omitzero"`
 	PauseReason string    `json:"pause_reason,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`

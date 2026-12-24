@@ -16,7 +16,7 @@ const (
 
 type ScheduleTrigger struct {
 	Type       string    `json:"type"`
-	At         time.Time `json:"at,omitempty"`
+	At         time.Time `json:"at,omitzero"`
 	Expression string    `json:"expression,omitempty"`
 	Timezone   string    `json:"timezone,omitempty"`
 }

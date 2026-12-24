@@ -204,6 +204,8 @@ func TestSchedulerArchivePausesAndRetainsEmptyTarget(t *testing.T) {
 type scheduleToolProvider struct {
 	calls      atomic.Int32
 	definition map[string]any
+	toolName   string
+	toolArgs   map[string]any
 	toolResult atomic.Value
 }
 
@@ -218,8 +220,16 @@ func (p *scheduleToolProvider) Chat(_ context.Context, req *core.ChatRequest) (*
 		if def == nil {
 			def = map[string]any{"name": "test", "prompt": "weather", "trigger": map[string]any{"type": "once", "at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "timezone": "Asia/Shanghai"}}
 		}
-		raw, _ := json.Marshal(map[string]any{"definition": def})
-		return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Role: "assistant", ToolCalls: []core.ToolCall{{ID: "tool_schedule", Type: "function", Function: core.ToolCallFunction{Name: "cron_create", Arguments: string(raw)}}}}}}}, nil
+		args := p.toolArgs
+		if args == nil {
+			args = map[string]any{"definition": def}
+		}
+		name := p.toolName
+		if name == "" {
+			name = "cron_create"
+		}
+		raw, _ := json.Marshal(args)
+		return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Role: "assistant", ToolCalls: []core.ToolCall{{ID: "tool_schedule", Type: "function", Function: core.ToolCallFunction{Name: name, Arguments: string(raw)}}}}}}}, nil
 	}
 	for _, msg := range req.Messages {
 		if msg.Role == "tool" {
@@ -328,6 +338,93 @@ func TestSchedulerAgentToolCronExpressionPlacement(t *testing.T) {
 				t.Fatalf("list=%+v tool result=%q", list, result)
 			}
 		})
+	}
+}
+
+func TestSchedulerAgentToolManagementLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pv := &scheduleToolProvider{}
+	p := newPersistedPlugin(t, pv)
+	s := scheduler.New(t.TempDir(), p, p.SchedulerUpdated)
+	p.SetScheduler(s)
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	sid := p.CurrentSessionID()
+	def := scheduler.Definition{SessionID: sid, Name: "probe", Prompt: "old", Trigger: scheduler.Trigger{Type: "cron", Expression: "0 3 1 1 *", Timezone: "Asia/Shanghai"}}
+	v, err := s.Create(ctx, def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(name string, args map[string]any, approve bool) string {
+		t.Helper()
+		pv.calls.Store(0)
+		pv.toolResult.Store("")
+		pv.toolName, pv.toolArgs = name, args
+		var approvals atomic.Int32
+		h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("manage cron")}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
+			approvals.Add(1)
+			if req.ToolName != name || req.ForceHITL != (name != "cron_list") {
+				t.Errorf("unexpected policy: %+v", req)
+			}
+			if approve {
+				return hitl.Decision{Type: hitl.DecisionApprove, InterruptID: req.ID}
+			}
+			return hitl.Decision{Type: hitl.DecisionReject, InterruptID: req.ID}
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := h.Wait(ctx); err != nil || res.State != runtimeagent.RunCompleted {
+			t.Fatal(res, err)
+		}
+		if name != "cron_list" && approvals.Load() != 1 {
+			t.Fatalf("%s approvals=%d", name, approvals.Load())
+		}
+		result, _ := pv.toolResult.Load().(string)
+		return result
+	}
+	ref := func(rev uint64) map[string]any { return map[string]any{"schedule_id": v.ID, "expected_revision": rev} }
+	assertState := func(rev uint64, enabled bool, prompt string) {
+		t.Helper()
+		got, err := s.Get(sid, v.ID)
+		if err != nil || got.Revision != rev || got.Enabled != enabled || got.Prompt != prompt {
+			t.Fatalf("state %+v err=%v", got, err)
+		}
+	}
+	var list []scheduler.Schedule
+	if result := call("cron_list", map[string]any{}, true); json.Unmarshal([]byte(result), &list) != nil || len(list) != 1 || list[0].ID != v.ID || list[0].Revision != 1 || strings.Contains(result, `"at":`) {
+		t.Fatalf("list: %s", result)
+	}
+	if result := call("cron_list", map[string]any{"schedule_id": v.ID}, true); !strings.Contains(result, "unknown field") {
+		t.Fatalf("unexpected list result: %s", result)
+	}
+	// Required field and stale revision must not mutate the schedule.
+	if result := call("cron_pause", map[string]any{"schedule_id": v.ID}, true); !strings.Contains(result, "expected_revision") {
+		t.Fatalf("missing revision: %s", result)
+	}
+	if result := call("cron_pause", ref(99), true); !strings.Contains(result, "revision conflict") {
+		t.Fatalf("stale revision: %s", result)
+	}
+	assertState(1, true, "old")
+	update := ref(1)
+	update["definition"] = map[string]any{"name": "probe", "prompt": "new", "trigger": map[string]any{"type": "cron", "expression": "0 4 1 1 *", "timezone": "Asia/Shanghai"}}
+	call("cron_update", update, true)
+	assertState(2, true, "new")
+	call("cron_pause", ref(2), false)
+	assertState(2, true, "new")
+	call("cron_pause", ref(2), true)
+	assertState(3, false, "new")
+	call("cron_resume", ref(3), true)
+	assertState(4, true, "new")
+	call("cron_delete", ref(4), true)
+	if _, err := s.Get(sid, v.ID); !errors.Is(err, scheduler.ErrNotFound) {
+		t.Fatal(err)
+	}
+	if result := call("cron_list", map[string]any{}, true); result != "[]" {
+		t.Fatalf("deleted list: %s", result)
 	}
 }
 

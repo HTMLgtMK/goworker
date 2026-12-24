@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,13 +98,27 @@ func TestScheduleACPWireLifecycle(t *testing.T) {
 		t.Fatal(list, err)
 	}
 	ref := xgw.ScheduleRefParams{SessionID: sid, ScheduleID: v.ID}
+	var got xgw.ScheduleInfo
+	if err = client.Call(ctx, xgw.MethodCronGet, ref, &got); err != nil || got.ID != v.ID || got.Revision != 1 {
+		t.Fatal(got, err)
+	}
+	// Misplaced expression must not silently disappear.
+	bad := map[string]any{"sessionId": sid, "definition": map[string]any{"name": "bad", "prompt": "probe", "expression": "0 3 1 1 *", "trigger": map[string]any{"type": "cron", "timezone": "Asia/Shanghai"}}}
+	if err = client.Call(ctx, xgw.MethodCronCreate, bad, &got); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("bad ACP definition accepted or opaque error: %v", err)
+	}
+	def.Prompt = "updated weather"
+	def.Trigger = xgw.ScheduleTrigger{Type: "cron", Expression: "0 3 1 1 *", Timezone: "Asia/Shanghai"}
+	if err = client.Call(ctx, xgw.MethodCronUpdate, xgw.ScheduleUpdateParams{ScheduleMutationParams: xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 1}, Definition: def}, &v); err != nil || v.Revision != 2 || v.Prompt != def.Prompt || v.Trigger.Expression != def.Trigger.Expression {
+		t.Fatal(v, err)
+	}
 	if err = client.Call(ctx, xgw.MethodCronPause, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 99}, &v); err == nil {
 		t.Fatal("stale revision accepted")
 	}
-	if err = client.Call(ctx, xgw.MethodCronPause, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 1}, &v); err != nil || v.Enabled || v.Revision != 2 {
+	if err = client.Call(ctx, xgw.MethodCronPause, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 2}, &v); err != nil || v.Enabled || v.Revision != 3 {
 		t.Fatal(v, err)
 	}
-	if err = client.Call(ctx, xgw.MethodCronResume, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 2}, &v); err != nil || !v.Enabled {
+	if err = client.Call(ctx, xgw.MethodCronResume, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 3}, &v); err != nil || !v.Enabled || v.Revision != 4 {
 		t.Fatal(v, err)
 	}
 	var e xgw.ScheduleExecutionInfo
@@ -115,6 +130,19 @@ func TestScheduleACPWireLifecycle(t *testing.T) {
 		t.Fatal(repeat, err)
 	}
 	var es xgw.ScheduleExecutionsResult
+	if err = client.Call(ctx, xgw.MethodCronExecutions, ref, &es); err != nil || len(es.Executions) != 1 {
+		t.Fatal(es, err)
+	}
+	if err = client.Call(ctx, xgw.MethodCronDelete, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 4}, &v); err != nil || !v.Deleted || v.Enabled || v.Revision != 5 {
+		t.Fatal(v, err)
+	}
+	list = xgw.ScheduleListResult{}
+	if err = client.Call(ctx, xgw.MethodCronList, xgw.ScheduleListParams{SessionID: sid}, &list); err != nil || len(list.Schedules) != 0 {
+		t.Fatal(list, err)
+	}
+	if err = client.Call(ctx, xgw.MethodCronGet, ref, &got); err == nil {
+		t.Fatal("deleted schedule still readable")
+	}
 	if err = client.Call(ctx, xgw.MethodCronExecutions, ref, &es); err != nil || len(es.Executions) != 1 {
 		t.Fatal(es, err)
 	}
