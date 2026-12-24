@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 
 	aiacp "github.com/tinguo/goworker/ai-acp"
+	"github.com/tinguo/goworker/daemon/internal/app/config"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	acpservice "github.com/tinguo/goworker/daemon/internal/core/service/acp"
+	"github.com/tinguo/goworker/daemon/internal/scheduler"
 	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
@@ -20,6 +23,7 @@ type serviceRegistration struct {
 }
 
 var serviceRegistrations = []serviceRegistration{
+	{name: "scheduler", register: registerSchedulerService},
 	{name: "acp", register: registerACPService},
 	{name: "status", register: registerStatusService},
 }
@@ -180,4 +184,35 @@ func newACPConnectionListenerFactory(conn io.ReadWriteCloser, logger *slog.Logge
 		}
 		return listener, nil
 	}
+}
+
+// The host supplies both execution and local notification adapters. Register
+// before ACP so shutdown first closes frontend admission, then the scheduler,
+// then the Agent plugin/runtime.
+func registerSchedulerService(a *Application, _ applicationOptions) error {
+	if !a.Config.Scheduler.Enabled {
+		return nil
+	}
+	if !a.Config.Session.Enabled {
+		return fmt.Errorf("scheduler requires session persistence")
+	}
+	sessions, err := resolveACPSessions(a)
+	if err != nil {
+		return err
+	}
+	host, ok := sessions.(interface {
+		scheduler.RunExecutor
+		SetScheduler(*scheduler.Service)
+		SchedulerUpdated(string)
+		SchedulerPersistenceAvailable() bool
+	})
+	if !ok || !host.SchedulerPersistenceAvailable() {
+		return fmt.Errorf("scheduler requires the persistent agent capability")
+	}
+	service := scheduler.New(filepath.Join(config.DefaultDir(), "scheduler"), host, host.SchedulerUpdated)
+	if err := a.Services.Register(service); err != nil {
+		return err
+	}
+	host.SetScheduler(service)
+	return nil
 }

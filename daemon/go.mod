@@ -8,6 +8,7 @@ require (
 	github.com/mattn/go-runewidth v0.0.19
 	github.com/muesli/termenv v0.16.0
 	github.com/rivo/uniseg v0.4.7
+	github.com/robfig/cron/v3 v3.0.1
 	github.com/tinguo/goworker/ai-core v0.0.0-00010101000000-000000000000
 	github.com/tinguo/goworker/ai-dispatch v0.0.0-00010101000000-000000000000
 	github.com/tinguo/goworker/ai-memory v0.0.0-00010101000000-000000000000

@@ -4,6 +4,7 @@
 package service
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -405,10 +406,14 @@ func roundUpdates(round []core.Message) []model.SessionUpdate {
 	for _, msg := range round {
 		switch msg.Role {
 		case "user":
-			out = append(out, model.SessionUpdate{
+			update := model.SessionUpdate{
 				Kind:    model.SessionUpdateUserMessageChunk,
 				Content: &model.SessionContent{Type: "text", Text: msg.Content},
-			})
+			}
+			if raw := msg.Custom[session.ScheduledOriginMetadataKey]; len(raw) > 0 && json.Valid(raw) {
+				update.Raw, _ = json.Marshal(map[string]any{"sessionUpdate": update.Kind, "content": map[string]any{"type": "text", "text": msg.Content}, "_meta": map[string]any{session.ScheduledOriginMetadataKey: json.RawMessage(raw), "source": "scheduled"}})
+			}
+			out = append(out, update)
 		case "assistant":
 			// thinking 先于 tools/正文：对应实时流里思考块的位置，重放后
 			// AgentThoughtBlock 以收起态渲染（streaming=false）。

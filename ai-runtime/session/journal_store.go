@@ -219,3 +219,48 @@ func (s *RunJournalStore) walkEventRecords(visit func(rec EventRecord)) error {
 	}
 	return nil
 }
+
+// FindScheduledRun resolves the immutable occurrence correlation in queued records
+// and returns the latest state from the same journal file. Missing/corrupt state
+// is never interpreted by the scheduler as permission to rerun.
+func (s *RunJournalStore) FindScheduledRun(executionID string) (RunStateRecord, bool, error) {
+	if executionID == "" {
+		return RunStateRecord{}, false, fmt.Errorf("session: empty execution id")
+	}
+	dir := filepath.Join(s.st.dir, "runs")
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return RunStateRecord{}, false, nil
+	}
+	if err != nil {
+		return RunStateRecord{}, false, err
+	}
+	var found RunStateRecord
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+			continue
+		}
+		records, _, err := loadStateRecords(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return RunStateRecord{}, false, err
+		}
+		matched := false
+		var last RunStateRecord
+		for _, r := range records {
+			if r.Kind != stateKind {
+				continue
+			}
+			if r.Scheduled != nil && r.Scheduled.ExecutionID == executionID {
+				matched = true
+			}
+			last = r
+		}
+		if matched {
+			if found.RunID != "" {
+				return RunStateRecord{}, false, fmt.Errorf("session: duplicate scheduled execution correlation")
+			}
+			found = last
+		}
+	}
+	return found, found.RunID != "", nil
+}

@@ -440,3 +440,7 @@ Windows binaries are not published: the bash tool's process-group handling
 ## Why goworker?
 
 Built from scratch to understand how REPL agents work under the hood — plugin systems, middleware chains, streaming LLM APIs, ReAct loops. Inspired by coworker (Kotlin), OpenCode, and Claude Code.
+
+### Scheduled tasks (opt-in)
+
+Enable `scheduler.enabled: true` with session persistence. Once/Cron schedules run in an explicitly selected Session through the existing Run manager. See [Scheduler V1](docs/scheduler-v1.md) for API, persistence, permissions and PC/Android scope.

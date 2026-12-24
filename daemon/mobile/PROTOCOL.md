@@ -816,3 +816,7 @@ App 打开到无会话草稿或用户显式新建草稿时，生成客户端唯�
 
 `greeting` 是不可变的结果对象，或 null（老会话、未绑定的新会话）；重入、重连、归档、compact、rewind 不重新生成。
 服务端独立写入 session JSONL 的 `kind: "greeting"` 行，而非 message。消息流、LLM 正式上下文、记忆提取、run token 用量不包含欢迎语生成数据。仅有 greeting 的空 session 不因此变成有效历史会话。V1 不包含流式欢迎语、历史编辑、定时刷新及自动执行 suggestions。
+
+## Scheduled tasks (optional)
+
+When enabled, `x-goworker/capabilities` lists `x-goworker/schedule/*`. See [Scheduler V1 wire contract](../../docs/scheduler-v1.md#ACP-and-Agent-tools). Use an explicitly loaded session; `schedule.updated` is a live-only session event (seq=0). Scheduled `run.started` includes source and correlation; history replay includes `_meta["x-goworker.schedule"]`. The Go host timer is not an Android process-wake guarantee.

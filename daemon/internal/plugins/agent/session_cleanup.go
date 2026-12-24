@@ -67,6 +67,9 @@ func (p *AgentPlugin) cleanupEmptySession(ctx context.Context, sessionID string)
 	if ctx.Err() != nil {
 		return
 	}
+	if s := p.Scheduler(); s != nil && s.ProtectsSession(sessionID) {
+		return
+	}
 	if p.control != nil && len(p.control.SessionBindings(sessionID)) != 0 {
 		return
 	}

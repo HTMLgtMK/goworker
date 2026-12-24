@@ -150,6 +150,7 @@ func registerXGWMethods(server *aiacp.Server, handler aiacp.SessionHandler) {
 	}
 	fh.xgwRegistry = newXGWRegistry()
 	fh.registerXGWMethod(server, XMethodCapabilities, fh.xgwCapabilities)
+	fh.registerScheduleMethods(server)
 
 	if fh.runs != nil {
 		fh.events = server

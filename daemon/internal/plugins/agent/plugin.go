@@ -35,6 +35,7 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	"github.com/tinguo/goworker/daemon/internal/greeting"
 	"github.com/tinguo/goworker/daemon/internal/providercontrol"
+	"github.com/tinguo/goworker/daemon/internal/scheduler"
 )
 
 // defaultHTTPTimeout 是 HTTP 客户端总超时。检查点/压缩是非流式全量调用，
@@ -99,6 +100,7 @@ type AgentPlugin struct {
 	sessionEvents   sessionEventHub
 	titleAttempts   sync.Map
 	greetings       greeting.Service
+	scheduler       atomic.Pointer[scheduler.Service]
 
 	// inFlight tracks external maintenance requests, which may be queued at a session gate.
 	// Stop closes admission, closes the manager, waits for these requests, and then releases

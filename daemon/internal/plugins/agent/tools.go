@@ -54,6 +54,18 @@ func (p *AgentPlugin) collectToolsWithResources(cfg *sandbox.Config, resources *
 		}
 	}
 
+	// Scheduled management tools are host-owned and only available when the
+	// application's persistent scheduler was explicitly enabled.
+	if scheduler := p.Scheduler(); scheduler != nil {
+		for _, tool := range scheduleTools(scheduler, options.Unattended) {
+			if options.HostTools != nil {
+				options.HostTools.Add(tool)
+			} else {
+				tools = append(tools, tool)
+			}
+		}
+	}
+
 	// skill 注册成工具：LLM 自己判断何时加载，调用即把指令正文取回上下文。
 	// 内容不常驻 system prompt，按需进上下文，省 token。
 	if resources != nil {

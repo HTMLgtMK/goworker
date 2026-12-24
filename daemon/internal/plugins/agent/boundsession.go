@@ -776,7 +776,17 @@ func (p *AgentPlugin) ArchiveSession(sessionID, clientID string) error {
 		return fmt.Errorf("agent: archive session: control plane unavailable")
 	}
 	p.lifecycleMu.Lock()
-	defer p.lifecycleMu.Unlock()
+	archived := false
+	defer func() {
+		p.lifecycleMu.Unlock()
+		if archived {
+			if s := p.Scheduler(); s != nil {
+				if err := s.PauseTarget(sessionID); err != nil {
+					slog.Warn("agent: pause archived schedules failed", "session", sessionID, "err", err)
+				}
+			}
+		}
+	}()
 
 	// ① 寻址（先于 fence：未知会话诚实拒绝，ErrSessionUnknown 契约）。
 	//    在册 runtime 的 store 经实例唯一缓存（runtime 持有的活实例，不重复
@@ -833,6 +843,7 @@ func (p *AgentPlugin) ArchiveSession(sessionID, clientID string) error {
 	if err != nil {
 		return err
 	}
+	archived = true
 	slog.Info("agent: session archived", "session", sessionID, "client", clientID)
 	return nil
 }

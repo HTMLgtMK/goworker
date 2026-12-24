@@ -26,6 +26,22 @@ func WithModelInputPreparer(preparer core.ModelInputPreparer) Option {
 	}
 }
 
+// WithInputCustom supplies generic host metadata for the new user message, not
+// new prompt text. Provider-specific payloads remain their own responsibility.
+func WithInputCustom(custom map[string]json.RawMessage) Option {
+	return func(a *Agent) { a.inputCustom = cloneInputCustom(custom) }
+}
+func cloneInputCustom(custom map[string]json.RawMessage) map[string]json.RawMessage {
+	if len(custom) == 0 {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(custom))
+	for k, v := range custom {
+		out[k] = append(json.RawMessage(nil), v...)
+	}
+	return out
+}
+
 // NewAgent uses the assembled tool identities for policy and execution.
 func NewAgent(provider core.Provider, systemPrompt string, set *core.ToolSet, mws []core.Middleware, opts ...Option) *Agent {
 	var err error
@@ -311,7 +327,7 @@ func (a *Agent) buildMessages(history []core.Message, input string) []core.Messa
 	sp := a.systemPrompt
 	msgs = append(msgs, core.Message{Role: "system", Content: sp})
 	msgs = append(msgs, history...)
-	msgs = append(msgs, core.Message{Role: "user", Content: input, MsgID: core.NewMsgID()})
+	msgs = append(msgs, core.Message{Role: "user", Content: input, MsgID: core.NewMsgID(), Custom: cloneInputCustom(a.inputCustom)})
 	return msgs
 }
 
