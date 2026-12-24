@@ -437,6 +437,12 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	})
 
 	h.RegisterCommand(model.Command{
+		Name:        "/greeting",
+		Description: "Preview a fresh personalized welcome; see /greeting help",
+		Handler:     p.handleGreeting,
+	})
+
+	h.RegisterCommand(model.Command{
 		Name:        "/resume",
 		Description: "List saved sessions or resume by session ID",
 		Handler:     p.handleResume,

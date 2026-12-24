@@ -794,6 +794,8 @@ App 打开到无会话草稿或用户显式新建草稿时，生成客户端唯�
 
 - `draftId` 是连接内的草稿身份，不是 session ID。重试同一草稿复用 ID；切换 workspace、Agent、语言或时区时新建 ID，旧请求返回后只有在仍匹配当前草稿时才展示。
 - 新草稿生成时实时读取当前配置目录的 `USER.md`、`AGENTS.md`，若声明有效 cwd 则合并该项目指令；不使用正式会话冻结的指令快照，也不刷新已有会话。开启 Memory 后加入最近的少量 LTM facts 和 open tasks：指定 cwd 优先当前工作区，未指定工作区仅使用全局及默认临时工作区任务，不引入其他已声明项目的任务。关闭 `memory.enabled` 时不读取上述个性化材料。
+- PC TUI 可执行 `/greeting [locale] [timezone] [cwd]`（例如 `/greeting zh-CN Asia/Shanghai`）独立预览正文、suggestions 和 source；每次调用使用新 draftId，不绑定或创建 Session，也不进入对话历史。未指定 locale / timezone 时使用终端 locale / 本机时区，未指定 cwd 时使用全局上下文。
+
 - 相同连接、cwd、资源版本和 `draftId` 的请求复用同一结果；需要重新生成（例如新草稿、Locale/Timezone 或个人资料变化后主动刷新）应使用新的 `draftId`。响应 `source` 可区分 `llm_greeting_api` 与 `fallback`；服务端 debug 日志记录上下文数量和失败原因码，不输出欢迎语请求/响应正文。
 
 - `greetingId` 为服务端颁发的不透明临时凭证，绑定生成时的连接、声明的 cwd 与 agent resource snapshot，30 分钟 TTL，仅可成功绑定一个 session。重连/daemon 重启/过期或不匹配时不再有效。缓存满时只提前淘汰最早被 claim 的已生成结果；未 claim 或仍在生成的结果不参与容量淘汰。若创建回滚时原结果已被淘汰，无法重新绑定该结果，仍可正常聊天。

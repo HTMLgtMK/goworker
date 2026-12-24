@@ -132,6 +132,24 @@ func (s *Service) Claim(scope Scope, id string) (*session.GreetingState, func())
 	return nil, func() {}
 }
 
+// DiscardUnclaimed releases an unused, completed draft result owned by the
+// given connection. Local previews never bind a Session; discarding their
+// temporary result prevents preview calls from filling the draft cache.
+// In-flight and claimed results remain protected.
+func (s *Service) DiscardUnclaimed(connectionID, id string) {
+	if connectionID == "" || id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, e := range s.entries {
+		if k.ConnectionID == connectionID && e.result.ID == id && !e.expires.IsZero() && e.claimedAt.IsZero() {
+			delete(s.entries, k)
+			return
+		}
+	}
+}
+
 // evictOldestClaimed makes room only for a new draft under capacity pressure.
 // Completed claimed results are preferred over any unclaimed or in-flight
 // draft. A rolled-back creation can reclaim its greeting unless its old
