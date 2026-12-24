@@ -221,7 +221,8 @@ inputs are echoed by the line editor; no duplicate WriteToken callback is used
 when the event stream is enabled. Memory-only sessions retain the legacy callback.
 
 `/resume` (or `/resume list`) lists the 50 most recently updated persisted
-sessions without changing the selection, displaying five rows per page.
+sessions without changing the selection, displaying five rows per page in a
+compact table (full session ID, width-limited title, local date/time).
 Press `n` (next), `b` (back), or `q` (quit) in the pager; these are local
 navigation keys and do not submit prompts. `/resume <session_id>` loads that
 exact session with its original conversation/workspace and switches the CLI

@@ -104,10 +104,18 @@ type Event struct {
 
 // ---- 执行上下文 ----
 
-// PageList is a presentation request for a fixed snapshot of display rows.
+// PageColumn describes a display column. A positive MaxWidth permits
+// the presentation layer to shorten that column; other columns stay intact.
+type PageColumn struct {
+	Header   string
+	MaxWidth int
+}
+
+// PageList is a presentation request for a fixed snapshot of tabular rows.
 type PageList struct {
 	Title    string
-	Rows     []string
+	Columns  []PageColumn
+	Rows     [][]string
 	PageSize int
 	Footer   string
 }

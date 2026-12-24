@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
@@ -60,7 +61,7 @@ func TestResumeCommandListSelectAndRelease(t *testing.T) {
 	}
 	for _, cmd := range []string{"/resume", "/resume list"} {
 		out, err := call(cmd)
-		if err != nil || !strings.Contains(out, a) || !strings.Contains(out, b) || !strings.Contains(out, c) || !strings.Contains(out, "archived; read-only") {
+		if err != nil || !strings.Contains(out, a) || !strings.Contains(out, b) || !strings.Contains(out, c) || strings.Contains(out, "archived; read-only") || !strings.Contains(out, "SESSION ID") || !strings.Contains(out, "UPDATED") {
 			t.Fatal(out, err)
 		}
 		if binding.Get() != "" || binding.Draft().ApprovalMode != "auto" || len(p.control.SessionBindings(a)) != 0 || len(p.ListSessions()) != 3 {
@@ -117,4 +118,17 @@ func TestResumeCommandListSelectAndRelease(t *testing.T) {
 		t.Fatal("non CLI selection accepted")
 	}
 	p.ReleaseConnection("cli")
+}
+
+func TestResumeUpdatedAt(t *testing.T) {
+	year := time.Now().In(time.FixedZone("CST", 8*3600)).Year()
+	for _, tc := range []struct{ input, want string }{
+		{time.Date(year, 11, 23, 19, 5, 13, 0, time.FixedZone("CST", 8*3600)).Format(time.RFC3339), "11-23 19:05"},
+		{"2000-01-02T03:04:05+08:00", "00-01-02 03:04"},
+		{"bad", "-"},
+	} {
+		if got := resumeUpdatedAt(tc.input); got != tc.want {
+			t.Errorf("%q: got %q want %q", tc.input, got, tc.want)
+		}
+	}
 }

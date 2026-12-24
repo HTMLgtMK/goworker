@@ -2,6 +2,9 @@ package service
 
 import (
 	"fmt"
+	"strings"
+	"time"
+	"unicode"
 
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
@@ -44,17 +47,23 @@ func (p *AgentPlugin) handleResume(ctx *model.Context) error {
 			ctx.Writer("No saved sessions.\n")
 			return nil
 		}
-		list := model.PageList{Title: "Recent sessions (use /resume <session_id> to select):", PageSize: 5}
+		list := model.PageList{
+			Title:    "Recent sessions (use /resume <session_id> to select):",
+			PageSize: 5,
+			Columns:  []model.PageColumn{{Header: ""}, {Header: "SESSION ID"}, {Header: "TITLE", MaxWidth: 48}, {Header: "UPDATED"}},
+		}
 		for _, v := range sessions {
 			marker := " "
 			if v.SessionID == previous {
 				marker = "*"
 			}
-			state := v.State
-			if v.Archived {
-				state = "archived; read-only"
-			}
-			list.Rows = append(list.Rows, fmt.Sprintf("%s %s  %q  [%s]  %s", marker, v.SessionID, v.Title, state, v.UpdatedAt))
+			title := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+				if unicode.IsControl(r) && !unicode.IsSpace(r) {
+					return -1
+				}
+				return r
+			}, v.Title)), " ")
+			list.Rows = append(list.Rows, []string{marker, v.SessionID, title, resumeUpdatedAt(v.UpdatedAt)})
 		}
 		if len(sessions) == maxListSessions {
 			list.Footer = fmt.Sprintf("Showing the %d most recent sessions; an older session can still be selected by exact ID.", maxListSessions)
@@ -65,8 +74,13 @@ func (p *AgentPlugin) handleResume(ctx *model.Context) error {
 		// A noninteractive command caller has no input consumer. Keep the
 		// first page available rather than entering a blocking prompt.
 		ctx.Writer(list.Title + "\n")
+		headers := make([]string, len(list.Columns))
+		for i, col := range list.Columns {
+			headers[i] = col.Header
+		}
+		ctx.Writer(strings.Join(headers, "\t") + "\n")
 		for _, row := range list.Rows[:min(list.PageSize, len(list.Rows))] {
-			ctx.Writer(row + "\n")
+			ctx.Writer(strings.Join(row, "\t") + "\n")
 		}
 		if len(list.Rows) > list.PageSize {
 			ctx.Writer("Interactive pagination unavailable; showing first 5 sessions.\n")
@@ -118,4 +132,16 @@ func (p *AgentPlugin) handleResume(ctx *model.Context) error {
 	// The TUI owns the presentation boundary and announces the new session
 	// after detaching its previous event subscription.
 	return nil
+}
+
+// Use the recorded offset and retain the year when it differs from the current year.
+func resumeUpdatedAt(value string) string {
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return "-"
+	}
+	if t.Year() != time.Now().In(t.Location()).Year() {
+		return t.Format("06-01-02 15:04")
+	}
+	return t.Format("01-02 15:04")
 }
