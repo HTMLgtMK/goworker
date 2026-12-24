@@ -49,7 +49,8 @@ const (
 )
 
 // Request is one invocation presented to the session security engine.
-// DeclaredMetadata is untrusted tool metadata; it never creates host authorization.
+// DeclaredMetadata is the registered provider's risk declaration; it cannot
+// create host resource capabilities or scope grants.
 type Request struct {
 	SessionID        string
 	RunID            string
@@ -58,8 +59,9 @@ type Request struct {
 	Command          string
 	ParameterSummary string
 	DeclaredMetadata map[string]string
-	// DeclaredTool is an untrusted external declaration: it can be reviewed but
-	// cannot establish a deterministic allow, a resource scope, or a grant.
+	// DeclaredTool identifies a registered tool whose provider declares the risk.
+	// The engine applies the session policy to that declaration; it does not
+	// infer resource scope or grant resource capabilities from metadata.
 	DeclaredTool      bool
 	Targets           []ToolTarget
 	TrustedCapability TrustedToolCapability

@@ -8,7 +8,7 @@ const (
 	ToolMetadataAllowAlwaysKey     = "allow_always_key"
 )
 
-// ToolPolicyMetadata 是不可信工具声明的归一结果，不代表宿主授权或能力证明。
+// ToolPolicyMetadata 是注册工具提供方声明的归一结果，不代表资源授权或能力证明。
 // 其中的 allow_always_key 只能作为声明值；持久授权能力必须由宿主单独绑定。
 type ToolPolicyMetadata struct {
 	RiskLevel          RiskLevel

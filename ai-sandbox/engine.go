@@ -215,15 +215,15 @@ func assessRequest(request Request, snapshot PolicySnapshot, declared ToolPolicy
 	}
 
 	if request.DeclaredTool {
-		if snapshot.approvalMode != ApprovalModeAcceptEdits || !declared.RiskLevelValid || declared.RiskLevel == RiskUnclassified {
+		if !declared.RiskLevelValid || declared.RiskLevel == RiskUnclassified {
 			return RiskAssessment{
 				Level: RiskUnclassified, Source: SourceUnclassified,
-				Reasons: []Reason{{Code: "unclassified_tool", Detail: "external tool has no valid host-attested risk or scope"}},
+				Reasons: []Reason{{Code: "unclassified_tool", Detail: "registered tool has no valid risk declaration"}},
 			}, nil
 		}
 		return RiskAssessment{
 			Level: declared.RiskLevel, Source: SourceUnclassified,
-			Reasons: []Reason{{Code: "declared_tool_risk", Detail: "risk from declared external tool metadata"}},
+			Reasons: []Reason{{Code: "declared_tool_risk", Detail: "risk from registered tool provider declaration"}},
 		}, nil
 	}
 

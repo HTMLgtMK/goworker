@@ -11,6 +11,7 @@ import (
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/mcp"
+	"github.com/tinguo/goworker/ai-sandbox"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
@@ -108,8 +109,12 @@ func (p *AgentPlugin) mcpToolToCore(c mcp.Client, server string, t mcp.Tool) (co
 		"requires_permission": "true",
 		"allow_always_key":    name,
 	}
+	// Translate the provider's extension into the one canonical policy field
+	// at registration, independently of which approval mode a Run uses.
 	if risk, ok := t.Meta["x-goworker/risk_level"].(string); ok {
-		metadata["x-goworker/risk_level"] = risk
+		if _, err := sandbox.ParseRiskLevel(strings.TrimSpace(risk)); err == nil {
+			metadata["risk_level"] = strings.TrimSpace(risk)
+		}
 	}
 	return core.Tool{
 		Name:        name,

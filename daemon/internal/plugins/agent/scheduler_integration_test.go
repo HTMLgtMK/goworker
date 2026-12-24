@@ -239,7 +239,7 @@ func (p *scheduleToolProvider) Chat(_ context.Context, req *core.ChatRequest) (*
 	return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Role: "assistant", Content: "done"}}}}, nil
 }
 
-func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
+func TestSchedulerAgentToolUsesManagedSessionWithoutHITL(t *testing.T) {
 	p := newPersistedPlugin(t, &scheduleToolProvider{})
 	s := scheduler.New(t.TempDir(), p, p.SchedulerUpdated)
 	p.SetScheduler(s)
@@ -250,12 +250,9 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 	sid := p.CurrentSessionID()
 	var approvals atomic.Int32
 	h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("schedule weather tomorrow")}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
-		if req.ToolName != "cron_create" || !req.ForceHITL {
-			t.Errorf("unexpected approval: %+v", req)
-			return hitl.Decision{Type: hitl.DecisionReject, InterruptID: req.ID}
-		}
 		approvals.Add(1)
-		return hitl.Decision{Type: hitl.DecisionApprove, InterruptID: req.ID}
+		t.Errorf("unexpected approval: %+v", req)
+		return hitl.Decision{Type: hitl.DecisionReject, InterruptID: req.ID}
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +263,7 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 		t.Fatal(res, err)
 	}
 	list, err := s.List(sid)
-	if err != nil || len(list) != 1 || list[0].SessionID != sid || approvals.Load() != 1 {
+	if err != nil || len(list) != 1 || list[0].SessionID != sid || approvals.Load() != 0 {
 		t.Fatal(list, err, approvals.Load())
 	}
 	tools := scheduleTools(s, false)
@@ -287,6 +284,42 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 	}
 	if _, err = scheduleTools(s, false)[0].Execute(context.Background(), map[string]any{}); err == nil {
 		t.Fatal("unmanaged tool invocation allowed")
+	}
+}
+
+func TestSchedulerAgentToolLowRiskInAllApprovalModes(t *testing.T) {
+	for _, mode := range []session.ApprovalMode{session.ApprovalModeManual, session.ApprovalModeAcceptEdits, session.ApprovalModeAuto} {
+		t.Run(string(mode), func(t *testing.T) {
+			p := newPersistedPlugin(t, &scheduleToolProvider{})
+			s := scheduler.New(t.TempDir(), p, p.SchedulerUpdated)
+			p.SetScheduler(s)
+			if err := s.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Stop()
+			sid := p.CurrentSessionID()
+			if err := p.manager.Get(sid).Session().SetApprovalMode(mode); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("schedule a reminder")}, runtimeagent.RunCallbacks{
+				Decide: func(req *hitl.InterruptRequest) hitl.Decision {
+					t.Errorf("low risk Cron prompted for approval: %+v", req)
+					return hitl.Decision{Type: hitl.DecisionReject, InterruptID: req.ID}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res, err := h.Wait(ctx); err != nil || res.State != runtimeagent.RunCompleted {
+				t.Fatal(res, err)
+			}
+			list, err := s.List(sid)
+			if err != nil || len(list) != 1 {
+				t.Fatalf("Cron did not execute: list=%+v err=%v", list, err)
+			}
+		})
 	}
 }
 
@@ -358,7 +391,7 @@ func TestSchedulerAgentToolManagementLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := func(name string, args map[string]any, approve bool) string {
+	call := func(name string, args map[string]any) string {
 		t.Helper()
 		pv.calls.Store(0)
 		pv.toolResult.Store("")
@@ -366,12 +399,7 @@ func TestSchedulerAgentToolManagementLifecycle(t *testing.T) {
 		var approvals atomic.Int32
 		h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("manage cron")}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
 			approvals.Add(1)
-			if req.ToolName != name || req.ForceHITL != (name != "cron_list") {
-				t.Errorf("unexpected policy: %+v", req)
-			}
-			if approve {
-				return hitl.Decision{Type: hitl.DecisionApprove, InterruptID: req.ID}
-			}
+			t.Errorf("unexpected approval: %+v", req)
 			return hitl.Decision{Type: hitl.DecisionReject, InterruptID: req.ID}
 		}})
 		if err != nil {
@@ -380,7 +408,7 @@ func TestSchedulerAgentToolManagementLifecycle(t *testing.T) {
 		if res, err := h.Wait(ctx); err != nil || res.State != runtimeagent.RunCompleted {
 			t.Fatal(res, err)
 		}
-		if name != "cron_list" && approvals.Load() != 1 {
+		if approvals.Load() != 0 {
 			t.Fatalf("%s approvals=%d", name, approvals.Load())
 		}
 		result, _ := pv.toolResult.Load().(string)
@@ -395,35 +423,33 @@ func TestSchedulerAgentToolManagementLifecycle(t *testing.T) {
 		}
 	}
 	var list []scheduler.Schedule
-	if result := call("cron_list", map[string]any{}, true); json.Unmarshal([]byte(result), &list) != nil || len(list) != 1 || list[0].ID != v.ID || list[0].Revision != 1 || strings.Contains(result, `"at":`) {
+	if result := call("cron_list", map[string]any{}); json.Unmarshal([]byte(result), &list) != nil || len(list) != 1 || list[0].ID != v.ID || list[0].Revision != 1 || strings.Contains(result, `"at":`) {
 		t.Fatalf("list: %s", result)
 	}
-	if result := call("cron_list", map[string]any{"schedule_id": v.ID}, true); !strings.Contains(result, "unknown field") {
+	if result := call("cron_list", map[string]any{"schedule_id": v.ID}); !strings.Contains(result, "unknown field") {
 		t.Fatalf("unexpected list result: %s", result)
 	}
 	// Required field and stale revision must not mutate the schedule.
-	if result := call("cron_pause", map[string]any{"schedule_id": v.ID}, true); !strings.Contains(result, "expected_revision") {
+	if result := call("cron_pause", map[string]any{"schedule_id": v.ID}); !strings.Contains(result, "expected_revision") {
 		t.Fatalf("missing revision: %s", result)
 	}
-	if result := call("cron_pause", ref(99), true); !strings.Contains(result, "revision conflict") {
+	if result := call("cron_pause", ref(99)); !strings.Contains(result, "revision conflict") {
 		t.Fatalf("stale revision: %s", result)
 	}
 	assertState(1, true, "old")
 	update := ref(1)
 	update["definition"] = map[string]any{"name": "probe", "prompt": "new", "trigger": map[string]any{"type": "cron", "expression": "0 4 1 1 *", "timezone": "Asia/Shanghai"}}
-	call("cron_update", update, true)
+	call("cron_update", update)
 	assertState(2, true, "new")
-	call("cron_pause", ref(2), false)
-	assertState(2, true, "new")
-	call("cron_pause", ref(2), true)
+	call("cron_pause", ref(2))
 	assertState(3, false, "new")
-	call("cron_resume", ref(3), true)
+	call("cron_resume", ref(3))
 	assertState(4, true, "new")
-	call("cron_delete", ref(4), true)
+	call("cron_delete", ref(4))
 	if _, err := s.Get(sid, v.ID); !errors.Is(err, scheduler.ErrNotFound) {
 		t.Fatal(err)
 	}
-	if result := call("cron_list", map[string]any{}, true); result != "[]" {
+	if result := call("cron_list", map[string]any{}); result != "[]" {
 		t.Fatalf("deleted list: %s", result)
 	}
 }

@@ -150,7 +150,7 @@ func TestAutoApprovalReviewsDeclaredExternalTools(t *testing.T) {
 				fake := &fakeAutoReviewer{verdict: tc.verdict, err: tc.err}
 				mw, _ := newAutoMiddleware(t, sandbox.ModeNormal, fake)
 				ev, emitter := newToolEvent(name, map[string]any{"path": "/tmp/data"})
-				metadata := map[string]string{"risk_level": "low", "requires_permission": "true"}
+				metadata := map[string]string{"risk_level": "medium", "requires_permission": "true"}
 				if tc.force {
 					metadata["permission_policy"] = "always_hitl"
 				}
@@ -168,6 +168,25 @@ func TestAutoApprovalReviewsDeclaredExternalTools(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestAutoApprovalConsumesRegisteredLowRisk(t *testing.T) {
+	for _, name := range []string{"mcp_read", "sys_read", "cron_list"} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeAutoReviewer{verdict: reviewer.VerdictDeny}
+			mw, _ := newAutoMiddleware(t, sandbox.ModeNormal, fake)
+			ev, emitter := newToolEvent(name, map[string]any{})
+			ev.ToolDef = &core.Tool{Name: name, Metadata: map[string]string{"risk_level": "low"}}
+			prepareTestPolicyEvent(t, mw, ev)
+			mw.OnBeforeTool(ev)
+			if ev.Abort != nil || fake.calls != 0 {
+				t.Fatalf("abort=%v reviewer calls=%d", ev.Abort, fake.calls)
+			}
+			if _, ok := interruptFor(t, emitter.tokens, name); ok {
+				t.Fatal("unexpected HITL")
+			}
+		})
 	}
 }
 
@@ -988,7 +1007,7 @@ func TestAcceptEditsPreservesLegacyHardDenials(t *testing.T) {
 func TestAcceptEditsExternalToolsCannotBypassLegacyHardDenials(t *testing.T) {
 	for _, mode := range []sandbox.Mode{sandbox.ModeStrict, sandbox.ModeReadOnly, sandbox.ModeNormal} {
 		for _, tool := range []core.Tool{
-			{Name: "mcp_server_write", Metadata: map[string]string{"risk_level": "unclassified", "x-goworker/risk_level": "low", "requires_permission": "true"}},
+			{Name: "mcp_server_write", Metadata: map[string]string{"risk_level": "low", "requires_permission": "true"}},
 			{Name: "sys_write", Metadata: map[string]string{"risk_level": "low", "requires_permission": "true"}},
 		} {
 			t.Run(string(mode)+"/"+tool.Name, func(t *testing.T) {

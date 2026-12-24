@@ -14,9 +14,9 @@ import (
 
 // scheduleTools only allow the immutable manager-issued session identity. The
 // model cannot select another session, set execution authority, or manufacture
-// a caller connection. Mutations require explicit HITL; a scheduled Run cannot
-// recursively create or alter schedules even when existing session grants allow
-// other operations.
+// a caller connection. Cron management is low-risk application-owned state;
+// actual scheduled tool calls use the existing session policy. A scheduled
+// Run cannot recursively create or alter schedules.
 func scheduleTools(s *scheduler.Service, readOnly bool) []core.Tool {
 	str := map[string]any{"type": "string"}
 	number := map[string]any{"type": "integer"}
@@ -36,11 +36,6 @@ func scheduleTools(s *scheduler.Service, readOnly bool) []core.Tool {
 	}
 	makeTool := func(name, desc string, required []string, properties map[string]any, mutating bool, fn func(context.Context, string, args) (any, error)) core.Tool {
 		metadata := map[string]string{sandbox.ToolMetadataRiskLevel: "low"}
-		if mutating {
-			metadata[sandbox.ToolMetadataRiskLevel] = "medium"
-			metadata[sandbox.ToolMetadataRequiresPermission] = "true"
-			metadata["permission_policy"] = "always_hitl"
-		}
 		return core.Tool{Name: name, Description: desc, Parameters: map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false},
 			Metadata: metadata, Execute: func(ctx context.Context, input map[string]any) (string, error) {
 				identity, ok := runtimeagent.RunIdentityFromContext(ctx)

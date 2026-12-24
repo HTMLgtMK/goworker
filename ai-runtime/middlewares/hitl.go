@@ -237,16 +237,6 @@ func (mw *HITLMiddleware) checkSessionPolicy(ev *core.BeforeToolEvent) *core.Mid
 	}
 	ev.ToolDef = &definition
 	metadata := ev.ToolDef.Metadata
-	if strings.HasPrefix(toolName, "mcp_") && mw.autoPolicy.ApprovalMode() == sandbox.ApprovalModeAcceptEdits {
-		metadata = make(map[string]string, len(ev.ToolDef.Metadata)+1)
-		for key, value := range ev.ToolDef.Metadata {
-			metadata[key] = value
-		}
-		delete(metadata, sandbox.ToolMetadataRiskLevel)
-		if risk, ok := ev.ToolDef.Metadata["x-goworker/risk_level"]; ok {
-			metadata[sandbox.ToolMetadataRiskLevel] = risk
-		}
-	}
 	request := sandbox.Request{
 		SessionID: sessionID, RunID: runID, ToolCallID: ev.Tool.ID,
 		ToolName: toolName, DeclaredMetadata: metadata,
