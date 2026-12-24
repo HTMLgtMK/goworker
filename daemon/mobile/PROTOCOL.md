@@ -241,7 +241,7 @@ Auto 和 Accept Edits 的 reviewer 审查命令时发送完整命令，审查其
 
 实际 revision、ID、候选项和时间都以服务端响应为准；通知与请求响应的到达顺序不作为同步保证。
 
-- **`x-goworker/commands/list`** 返回 daemon 全局 slash command 清单，不依赖 session，也不需要先调用 `session/new`。`name` 不含前导 `/`；别名展开为独立条目，描述为 `(alias of /主命令)`；`source` 为 `daemon`。其条目与会话收到的 `available_commands_update.availableCommands` 完全一致，可用于新建会话前的草稿输入框补全。
+- **`x-goworker/commands/list`** 返回 daemon 全局 slash command 清单，不依赖 session，也不需要先调用 `session/new`。`name` 不含前导 `/`；别名展开为独立条目，描述为 `(alias of /主命令)`；`source` 为 `daemon`。其条目与会话收到的 `available_commands_update.availableCommands` 完全一致，可用于新建会话前的草稿输入框补全。仅限本地 CLI 的适配命令（如 `/greeting`、`/resume`、`/cron`、`/security`）及其别名不会下发；ACP 客户端应使用对应协议方法。
 - 客户端先检查 initialize 的 `agentCapabilities.x-goworker.version`，再读
   `x-goworker/capabilities.methods`；只有方法清单包含 `x-goworker/commands/list` 时才调用。
   方法未列出时，不要探测调用。
@@ -793,13 +793,13 @@ App 打开到无会话草稿或用户显式新建草稿时，生成客户端唯�
 ```
 
 - `draftId` 是连接内的草稿身份，不是 session ID。重试同一草稿复用 ID；切换 workspace、Agent、语言或时区时新建 ID，旧请求返回后只有在仍匹配当前草稿时才展示。
-- 新草稿生成时实时读取当前配置目录的 `USER.md`、`AGENTS.md`，若声明有效 cwd 则合并该项目指令；不使用正式会话冻结的指令快照，也不刷新已有会话。开启 Memory 后加入最近的少量 LTM facts 和 open tasks：指定 cwd 优先当前工作区，未指定工作区仅使用全局及默认临时工作区任务，不引入其他已声明项目的任务。关闭 `memory.enabled` 时不读取上述个性化材料。
+- 新草稿生成时实时读取当前配置目录的 `USER.md`、`AGENTS.md`，若声明有效 cwd 则在配置的 workspace 沙箱边界内查找最近的项目指令（拒绝越界链接与非普通文件，单文件读取上限 64 KiB）；不使用正式会话冻结的指令快照，也不刷新已有会话。开启 Memory 后加入最近的少量 LTM facts 和 open tasks：指定 cwd 优先当前工作区，未指定工作区仅使用全局及默认临时工作区任务，不引入其他已声明项目的任务。关闭 `memory.enabled` 时不读取上述个性化材料。
 - PC TUI 可执行 `/greeting [locale] [timezone] [cwd]`（例如 `/greeting zh-CN Asia/Shanghai`）独立预览正文、suggestions 和 source；每次调用使用新 draftId，不绑定或创建 Session，也不进入对话历史。未指定 locale / timezone 时使用终端 locale / 本机时区，未指定 cwd 时使用全局上下文。
 
 - 相同连接、cwd、资源版本和 `draftId` 的请求复用同一结果；需要重新生成（例如新草稿、Locale/Timezone 或个人资料变化后主动刷新）应使用新的 `draftId`。响应 `source` 可区分 `llm_greeting_api` 与 `fallback`；服务端 debug 日志记录上下文数量和失败原因码，不输出欢迎语请求/响应正文。
 
 - `greetingId` 为服务端颁发的不透明临时凭证，绑定生成时的连接、声明的 cwd 与 agent resource snapshot，30 分钟 TTL，仅可成功绑定一个 session。重连/daemon 重启/过期或不匹配时不再有效。缓存满时只提前淘汰最早被 claim 的已生成结果；未 claim 或仍在生成的结果不参与容量淘汰。若创建回滚时原结果已被淘汰，无法重新绑定该结果，仍可正常聊天。
-- 模型故障、超时或格式错误返回 `source: "fallback"`；容量限制等 RPC 失败则由客户端直接展示默认欢迎语。生成过程中不禁用输入框，也不要求先收到结果才能发送消息。
+- 优先请求 JSONMode；兼容端点明确拒绝 response_format（HTTP 400）时，在原有超时内仅重试一次普通 JSON Prompt，两次均保持正文脱敏和严格结果校验。模型故障、超时或格式错误返回 `source: "fallback"`；容量限制等 RPC 失败则由客户端直接展示默认欢迎语。生成过程中不禁用输入框，也不要求先收到结果才能发送消息。
 - UI 把 `greeting` 放在独立的 Header/Welcome component；最多三条 suggestions，点击只填入输入框，用户确认发送才成为真实 user message。
 
 ### 首条真实消息

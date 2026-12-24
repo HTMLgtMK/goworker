@@ -69,6 +69,9 @@ type Command struct {
 	Name        string
 	Aliases     []string
 	Description string
+	// LocalOnly restricts command discovery to local frontends (including aliases).
+	// It is not an authorization check: handlers must still enforce their context requirements.
+	LocalOnly bool
 	// Authorize runs after arguments are parsed and before middleware or handler execution.
 	Authorize func(ctx *Context) error
 	Handler   func(ctx *Context) error

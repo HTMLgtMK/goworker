@@ -29,39 +29,6 @@ type Cap struct {
 // LoadInstructions 读三份指令文件、渲染出注入文本，返回结果载体。
 // 每层独立容错：缺文件当空层；真读失败（权限/IO）降级该层并告警，不拖垮其他层。
 func LoadInstructions(dir, cwd string, caps Cap) (*InstructionSet, error) {
-	// Preserve the legacy caller contract; ReadInstructionContext instead
-	// interprets an empty workspace as global-only.
-	if cwd == "" {
-		cwd = "."
-	}
-	profile, agents := loadInstructionParts(dir, cwd, caps)
-	return &InstructionSet{
-		snapshot: render(profile.Content(), agents, profile.maxChars),
-		profile:  profile,
-	}, nil
-}
-
-// InstructionContext contains the current read-only user and agent material.
-// Unlike InstructionSet.Snapshot it is suitable for a new, isolated request
-// that needs fresh files without replacing an existing Session's frozen prompt.
-type InstructionContext struct {
-	UserProfile       string
-	AgentInstructions string
-}
-
-// ReadInstructionContext reads the same files and applies the same per-layer
-// limits as LoadInstructions, but returns only the text (no writable Profile
-// handle, no Session mutation). An empty cwd requests global instructions only.
-func ReadInstructionContext(dir, cwd string, caps Cap) InstructionContext {
-	profile, agents := loadInstructionParts(dir, cwd, caps)
-	user := strings.TrimSpace(profile.Content())
-	if profile.maxChars > 0 && runeLen(user) > profile.maxChars {
-		user = TruncateRunes(user, profile.maxChars)
-	}
-	return InstructionContext{UserProfile: user, AgentInstructions: agents}
-}
-
-func loadInstructionParts(dir, cwd string, caps Cap) (*Profile, string) {
 	userPath := filepath.Join(dir, "USER.md")
 	globalAgentPath := filepath.Join(dir, "AGENTS.md")
 
@@ -69,17 +36,17 @@ func loadInstructionParts(dir, cwd string, caps Cap) (*Profile, string) {
 	if err := profile.reload(); err != nil && !os.IsNotExist(err) {
 		slog.Warn("instructions: USER.md read failed, using empty profile", "path", userPath, "err", err)
 	}
-	// Only a declared workspace may contribute project instructions. An
-	// unscoped welcome must not implicitly read project files from process cwd.
-	var projPath string
-	if cwd != "" {
-		projPath = findUpward(cwd, "AGENTS.md")
-	}
+	// 项目 AGENTS.md：cwd 向上找最近的一个。若恰好命中全局文件（cwd 在 config
+	// 目录下运行时）则跳过 —— 全局已单独读，避免重复注入。
+	projPath := findUpward(cwd, "AGENTS.md")
 	if projPath == globalAgentPath {
 		projPath = ""
 	}
 	agents := mergeAgentFiles(globalAgentPath, projPath, defaultInt(caps.AgentsMaxChars, 4096))
-	return profile, agents
+	return &InstructionSet{
+		snapshot: render(profile.Content(), agents, profile.maxChars),
+		profile:  profile,
+	}, nil
 }
 
 // mergeAgentFiles 读全局+项目 AGENTS.md 并合并。缺文件当空层，真读失败降级该层并告警。

@@ -60,7 +60,11 @@ func TestGreetingWireLifecycle(t *testing.T) {
 	cfg.Session.Dir = t.TempDir()
 	cfg.Memory.Enabled = true
 	cfg.Memory.Dir = t.TempDir()
-	cfg.Sandbox.AllowedWorkDir = t.TempDir()
+	parent := t.TempDir()
+	cfg.Sandbox.AllowedWorkDir = filepath.Join(parent, "allowed")
+	if err := os.Mkdir(cfg.Sandbox.AllowedWorkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	configDir := t.TempDir()
 	write := func(path, text string) {
 		t.Helper()
@@ -177,6 +181,34 @@ func TestGreetingWireLifecycle(t *testing.T) {
 	if len(plugin.ListSessions()) != count {
 		t.Fatal("new draft generation created session")
 	}
+	// Every new draft must confine fresh project reads to the same sandbox
+	// as cwd validation. Verify the actual provider input, not only a helper.
+	outside := filepath.Join(parent, "AGENTS.md")
+	write(outside, "SYNTHETIC_OUTSIDE_MARKER")
+	if err := os.Remove(projectAgent); err != nil {
+		t.Fatal(err)
+	}
+	checkBoundary := func(id string) {
+		t.Helper()
+		request := params
+		request.DraftID = id
+		var got xgw.XGreetingGenerateResult
+		if err := client.Call(ctx, xgw.MethodGreetingGenerate, request, &got); err != nil {
+			t.Fatal(err)
+		}
+		if material := <-captured; material.AgentInstructions != "new-global-agent" {
+			t.Fatalf("unexpected project context: %+v", material)
+		}
+	}
+	checkBoundary("outside-parent")
+	if err := os.Symlink(outside, projectAgent); err == nil {
+		checkBoundary("outside-link")
+		if err := os.Remove(projectAgent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Restore ordinary project instructions for Session creation below.
+	write(projectAgent, "project-agent")
 	var created struct {
 		SessionID string `json:"sessionId"`
 	}

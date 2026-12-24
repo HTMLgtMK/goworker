@@ -22,6 +22,9 @@ func (e *Engine) RegisterBuiltinCommands() {
 		Handler: func(ctx *model.Context) error {
 			ctx.Writer("Available commands:\n")
 			for _, cmd := range e.Commands() {
+				if cmd.LocalOnly && agentcontrol.CLISecurityClientIDFromCtx(ctx.Ctx) == "" {
+					continue
+				}
 				ctx.Writer(fmt.Sprintf("  %s  — %s\n", cmd.Name, cmd.Description))
 			}
 			return nil

@@ -414,3 +414,17 @@ func TestEditor_CompletionViewportFollowsSelection(t *testing.T) {
 		t.Fatal("editing must reset viewport")
 	}
 }
+
+// Local command metadata is a discovery filter for ACP, not the terminal.
+func TestCompleterKeepsLocalOnlyCommands(t *testing.T) {
+	c := newCompleter([]model.Command{
+		{Name: "/greeting", LocalOnly: true, Aliases: []string{"/preview"}},
+		{Name: "/model"},
+	})
+	for _, input := range []string{"/gree", "/prev"} {
+		outcome, got, _, _ := c.complete(input, true)
+		if outcome != tabUnique || got != "/greeting " {
+			t.Fatalf("complete(%q) = %v, %q; want local command", input, outcome, got)
+		}
+	}
+}

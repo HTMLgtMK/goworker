@@ -400,6 +400,7 @@ func TestXGWCommandsListServesCommandTableWithoutSession(t *testing.T) {
 	commands := func() []model.Command {
 		return []model.Command{
 			{Name: "/model", Description: "查看/设置 LLM 配置", Aliases: []string{"/llm"}},
+			{Name: "/local-preview", Aliases: []string{"/preview"}, LocalOnly: true},
 		}
 	}
 	handler := NewFrontendHandlerFactory(nil, commands, &fakeSessionSource{}, NewSessionGate())().(*FrontendHandler)

@@ -27,9 +27,11 @@ type MemoryReader interface {
 // instruction files without changing a Session's frozen resource snapshot.
 type ContextBuilder struct {
 	ConfigDir string
-	Enabled   bool
-	Caps      memory.Cap
-	Memory    MemoryReader
+	// WorkspaceRoot is the Host's configured sandbox boundary for project instructions.
+	WorkspaceRoot string
+	Enabled       bool
+	Caps          memory.Cap
+	Memory        MemoryReader
 	// IsDefaultWorkspace identifies host-created session scratch workspaces,
 	// which have no user-declared project and are treated as global task scope.
 	IsDefaultWorkspace func(string) bool
@@ -42,7 +44,7 @@ func (b ContextBuilder) Build(cwd, locale string, now time.Time) Context {
 	}
 	workspace := b.workspace(cwd)
 	if b.ConfigDir != "" {
-		instructions := memory.ReadInstructionContext(b.ConfigDir, workspace, memory.Cap{
+		instructions := memory.ReadInstructionContext(b.ConfigDir, workspace, b.WorkspaceRoot, memory.Cap{
 			UserMaxChars:   capForGreeting(b.Caps.UserMaxChars, profileLimit),
 			AgentsMaxChars: capForGreeting(b.Caps.AgentsMaxChars, agentLimit-1),
 		})

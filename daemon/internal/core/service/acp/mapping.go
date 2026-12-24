@@ -86,10 +86,14 @@ type availableCommandsUpdate struct {
 
 // availableCommandsFromDomain 是 slash command 清单唯一映射入口。
 // 别名展开为独立条目（description 标注 alias of /xxx），name 不带前导 /，
-// source 固定为 daemon。x-goworker/commands/list 与 available_commands_update 共用。
+// source 固定为 daemon。仅本地命令（含别名）不下发给 ACP 客户端。
+// x-goworker/commands/list 与 available_commands_update 共用。
 func availableCommandsFromDomain(cmds []model.Command) []XCommand {
 	out := make([]XCommand, 0, len(cmds))
 	for _, cmd := range cmds {
+		if cmd.LocalOnly {
+			continue
+		}
 		out = append(out, XCommand{
 			Name:        strings.TrimPrefix(cmd.Name, "/"),
 			Description: cmd.Description,

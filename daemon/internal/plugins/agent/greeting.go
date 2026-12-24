@@ -36,7 +36,8 @@ func (p *AgentPlugin) GenerateDraftGreeting(ctx context.Context, connectionID st
 	if err != nil {
 		return "", session.GreetingState{}, err
 	}
-	if err := p.workspaceReadOnlyReason(cwd); err != nil {
+	cfg := p.configSnapshot()
+	if err := p.workspaceReadOnlyReasonWithConfig(cwd, cfg); err != nil {
 		return "", session.GreetingState{}, err
 	}
 	loc := time.UTC
@@ -61,7 +62,6 @@ func (p *AgentPlugin) GenerateDraftGreeting(ctx context.Context, connectionID st
 				slog.Debug("greeting generation completed", "source", "fallback", "reason", fallbackReason)
 			}
 		}()
-		cfg := p.configSnapshot()
 		if cfg == nil {
 			fallbackReason = "configuration_unavailable"
 			return fallback
@@ -71,7 +71,7 @@ func (p *AgentPlugin) GenerateDraftGreeting(ctx context.Context, connectionID st
 			reader = p.memory
 		}
 		builder := greeting.ContextBuilder{
-			ConfigDir: p.paths.ConfigDir, Enabled: cfg.Memory.Enabled,
+			ConfigDir: p.paths.ConfigDir, WorkspaceRoot: cfg.Sandbox.AllowedWorkDir, Enabled: cfg.Memory.Enabled,
 			Caps:   memory.Cap{UserMaxChars: cfg.Memory.UserMaxChars, AgentsMaxChars: cfg.Memory.AgentsMaxChars},
 			Memory: reader, IsDefaultWorkspace: isTmpWorkspacePath,
 		}

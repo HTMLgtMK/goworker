@@ -97,6 +97,9 @@ func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (result *cor
 		if slog.Default().Enabled(ctx, slog.LevelDebug) {
 			slog.Debug("llm.chat response", "status", resp.StatusCode, "model", request.Model)
 		}
+		if request.JSONMode {
+			return nil, provider.UpstreamAPIErrorContext(ctx, resp, p.Name())
+		}
 		return nil, &provider.APIError{StatusCode: resp.StatusCode, Detail: provider.UpstreamErrorDetailContext(ctx, resp, p.Name())}
 	}
 
