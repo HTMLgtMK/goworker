@@ -45,7 +45,19 @@ func (f *StdinFrontend) ensureSessionEvents() error {
 	if !ok || !supported {
 		return fmt.Errorf("session event subscription unavailable")
 	}
-	res, err := source.SubscribeEvents(id, 0)
+	var res agentcontrol.AttachResult
+	var err error
+	if id == f.liveSessionID {
+		live, ok := value.(interface {
+			SubscribeLiveEvents(string) (agentcontrol.AttachResult, error)
+		})
+		if !ok {
+			return fmt.Errorf("live session event subscription unavailable")
+		}
+		res, err = live.SubscribeLiveEvents(id)
+	} else {
+		res, err = source.SubscribeEvents(id, 0)
+	}
 	if errors.Is(err, agentcontrol.ErrEventStreamUnavailable) {
 		return nil // includes a degraded repository with a memory-only runtime
 	}
@@ -63,7 +75,11 @@ func (f *StdinFrontend) ensureSessionEvents() error {
 		sessionID: id, cancel: cancel, done: make(chan struct{}),
 		advanced: make(chan struct{}, 1), latest: res.Runtime.Hub().LatestSeq,
 	}
+	s.cursor.Store(res.StartSeq)
 	f.events = s
+	if id == f.liveSessionID && res.CurrentRun != nil {
+		f.Write(fmt.Sprintf("Run %s is %s; observing live output.\n", terminalText(res.CurrentRun.RunID), terminalText(res.CurrentRun.State)))
+	}
 	go f.consumeSessionEvents(ctx, s, source, res.Subscription)
 	return nil
 }

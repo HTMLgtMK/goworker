@@ -61,10 +61,11 @@ type StdinFrontend struct {
 
 	cancelledByUser atomic.Bool // 用户按了 Esc/Ctrl+C
 
-	uiMu   sync.Mutex // serializes stream state, terminal output and line editing
-	events *sessionEventStream
-	sb     *statusbar.Bar
-	stream *streamRenderer // 流式 token 增量渲染器
+	uiMu          sync.Mutex // serializes stream state, terminal output and line editing
+	events        *sessionEventStream
+	liveSessionID string // resumed selections attach at the current cursor, not from historical events
+	sb            *statusbar.Bar
+	stream        *streamRenderer // 流式 token 增量渲染器
 }
 
 func NewStdinFrontend(engine *engine.Engine, config *config.StdinConfig) *StdinFrontend {
@@ -372,7 +373,7 @@ func (f *StdinFrontend) Run() error {
 		// mutable frontend binding from a delayed callback.
 		events := f.events
 		writer := func(s string) {
-			if events != nil {
+			if events != nil && f.binding.Get() == events.sessionID {
 				if !events.waitLatest() && f.binding.Get() == events.sessionID {
 					f.Write("[session event output delayed; use /history if needed]\n")
 				}
@@ -547,8 +548,16 @@ func (f *StdinFrontend) runWithCancel(ctx *model.Context, line string) {
 	boundSessionID := f.binding.Get()
 
 	err := f.engine.Eval(ctx, line)
-	if boundSessionID != f.binding.Get() {
+	if next := f.binding.Get(); boundSessionID != next {
 		f.stopSessionEvents()
+		f.liveSessionID = next
+		if next != "" {
+			f.Write(fmt.Sprintf("Resumed session %s. Use /history to view previous messages.\n", terminalText(next)))
+			// Attach immediately, including when the user is idle after /resume.
+			if attachErr := f.ensureSessionEvents(); attachErr != nil {
+				f.Write(fmt.Sprintf("error: %v\n", attachErr))
+			}
+		}
 	}
 	if boundSessionID != "" && f.binding.Get() == "" {
 		f.releaseSessionReference()

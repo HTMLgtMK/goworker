@@ -264,11 +264,23 @@ func flattenPendingApprovals(pending []runtimeagent.PendingApproval) []model.Pen
 }
 
 func (p *AgentPlugin) SubscribeEvents(sessionID string, afterSeq uint64) (agentcontrol.AttachResult, error) {
+	return p.subscribeSessionEvents(sessionID, func() (agentcontrol.AttachResult, error) {
+		return p.control.SubscribeEvents(sessionID, afterSeq)
+	})
+}
+
+func (p *AgentPlugin) SubscribeLiveEvents(sessionID string) (agentcontrol.AttachResult, error) {
+	return p.subscribeSessionEvents(sessionID, func() (agentcontrol.AttachResult, error) {
+		return p.control.SubscribeLiveEvents(sessionID)
+	})
+}
+
+func (p *AgentPlugin) subscribeSessionEvents(sessionID string, subscribe func() (agentcontrol.AttachResult, error)) (agentcontrol.AttachResult, error) {
 	live, stop, err := p.sessionEvents.subscribe(sessionID)
 	if err != nil {
 		return agentcontrol.AttachResult{}, err
 	}
-	result, err := p.control.SubscribeEvents(sessionID, afterSeq)
+	result, err := subscribe()
 	if err != nil {
 		stop()
 		return agentcontrol.AttachResult{}, err

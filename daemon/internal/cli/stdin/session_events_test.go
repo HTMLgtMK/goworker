@@ -150,3 +150,74 @@ func TestSessionEventsRenderManagedRunsWhileEditing(t *testing.T) {
 		t.Fatalf("cursor=%d", got)
 	}
 }
+
+// The resume path explicitly tails the selected runtime, rather than replaying
+// prior output into a new terminal. A new scheduled Run is still visible while idle.
+func TestResumeSessionEventTail(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	repo, err := session.OpenRepository(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	st, err := repo.Create(ctx, session.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := session.NewRunJournalStore(repo, st)
+	manager := runtimeagent.NewSessionManager()
+	defer manager.Close()
+	rt := runtimeagent.NewSessionRuntime(st.SessionID(), runtimeagent.NewSession(runtimeagent.SessionDeps{
+		Config:       runtimeconfig.Default(),
+		CollectTools: func(*sandbox.Config, runtimeagent.ToolCollectionOptions) []core.Tool { return nil },
+		NewProvider:  func(*runtimeconfig.Config) (core.Provider, error) { return eventTestProvider{"resume reply"}, nil },
+		Store:        st, RunJournal: journal, RunEvents: journal,
+	}))
+	if err := manager.Register(rt); err != nil {
+		t.Fatal(err)
+	}
+	control := agentcontrol.NewService(manager, eventTestRouter{manager}, nil)
+	submit := func(label string) {
+		t.Helper()
+		input := core.TextInput(label)
+		input.Metadata = core.InputMetadata{Source: "scheduled", SourceID: label, RequestID: label}
+		handle, err := control.SubmitRun(rt.ID, runtimeagent.RunRequest{Input: input, PublishInputOnStart: true}, runtimeagent.RunCallbacks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := handle.Wait(ctx); err != nil || res.State != runtimeagent.RunCompleted {
+			t.Fatal(res, err)
+		}
+	}
+	submit("old-cron")
+	watermark := rt.Hub().LatestSeq()
+	cfg := config.Default()
+	eng := engine.NewEngine(cfg, cfg.ToRuntime(), nil)
+	if err := eng.RegisterCapability(model.SessionSourceCapability, control); err != nil {
+		t.Fatal(err)
+	}
+	f := NewStdinFrontend(eng, &cfg.Frontend.Stdin)
+	f.termWidth.Store(80)
+	var out bytes.Buffer
+	f.stream.out, f.stream.errOut = &out, &out
+	f.binding.Set(rt.ID)
+	f.liveSessionID = rt.ID
+	if err := f.ensureSessionEvents(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.stopSessionEvents()
+	if got := f.events.cursor.Load(); got != watermark {
+		t.Fatalf("start cursor %d, want %d", got, watermark)
+	}
+	submit("new-cron")
+	if !f.events.waitLatest() {
+		t.Fatal("new cron run missing")
+	}
+	f.uiMu.Lock()
+	got := stripANSI(out.String())
+	f.uiMu.Unlock()
+	if strings.Contains(got, "old-cron") || !strings.Contains(got, "Cron · new-cron") || !strings.Contains(got, "resume reply") {
+		t.Fatal(got)
+	}
+}

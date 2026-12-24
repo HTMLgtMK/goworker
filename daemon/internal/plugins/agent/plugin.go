@@ -437,6 +437,12 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	})
 
 	h.RegisterCommand(model.Command{
+		Name:        "/resume",
+		Description: "List saved sessions or resume by session ID",
+		Handler:     p.handleResume,
+	})
+
+	h.RegisterCommand(model.Command{
 		Name:        "/new",
 		Description: "End current session: consolidate memory → clear STM → inject reminders next run",
 		Handler:     p.handleNew,

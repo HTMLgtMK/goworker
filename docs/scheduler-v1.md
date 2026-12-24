@@ -220,6 +220,15 @@ completion state. Changing sessions closes the previous subscription. Ordinary
 inputs are echoed by the line editor; no duplicate WriteToken callback is used
 when the event stream is enabled. Memory-only sessions retain the legacy callback.
 
+`/resume` (or `/resume list`) lists the 50 most recently updated persisted
+sessions without changing the selection. `/resume <session_id>` loads that
+exact session with its original conversation/workspace and switches the CLI
+binding only after success, releasing the previous session reference. Archived
+sessions cannot be resumed for writing. The TUI immediately subscribes from
+the new session's current event cursor, including when the user is idle;
+`/history` displays stored conversation history without replaying old live
+tokens into the terminal.
+
 Commands act directly on SchedulerService, scoped to the selected session:
 
 - `/cron` or `/cron list`: list tasks, status, next run time and revision.
