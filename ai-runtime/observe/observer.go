@@ -68,6 +68,7 @@ func (noopObservation) Count(string, int64)   {}
 
 type observerKey struct{}
 type purposeKey struct{}
+type privatePayloadKey struct{}
 type runObservationKey struct{}
 
 func WithObserver(ctx context.Context, observer Observer) context.Context {
@@ -79,6 +80,18 @@ func WithObserver(ctx context.Context, observer Observer) context.Context {
 
 func WithObservationPurpose(ctx context.Context, purpose string) context.Context {
 	return context.WithValue(ctx, purposeKey{}, purpose)
+}
+
+// WithPrivatePayload disables request/response body logging for an inference
+// carrying sensitive context. Metrics and safe operation metadata remain
+// available; adapters need not know which feature requested the redaction.
+func WithPrivatePayload(ctx context.Context) context.Context {
+	return context.WithValue(ctx, privatePayloadKey{}, true)
+}
+
+func PayloadLoggingAllowed(ctx context.Context) bool {
+	private, _ := ctx.Value(privatePayloadKey{}).(bool)
+	return !private
 }
 
 func StartObservation(ctx context.Context, op Operation) (context.Context, Observation) {

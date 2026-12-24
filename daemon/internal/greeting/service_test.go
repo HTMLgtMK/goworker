@@ -277,3 +277,32 @@ func TestClaimedResultsCannotExhaustCacheAcrossConsecutiveDrafts(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscardUnclaimedDoesNotAffectOtherConnectionsOrClaimedDrafts(t *testing.T) {
+	var s Service
+	ctx := context.Background()
+	scope := Scope{ConnectionID: "one"}
+	gen := func(context.Context) session.GreetingState { return Fallback("en") }
+	first, err := s.Generate(ctx, scope, "first", gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DiscardUnclaimed("wrong", first.ID)
+	if same, err := s.Generate(ctx, scope, "first", gen); err != nil || same.ID != first.ID {
+		t.Fatal(same, err)
+	}
+	s.DiscardUnclaimed("one", first.ID)
+	if value, _ := s.Claim(scope, first.ID); value != nil {
+		t.Fatal("discarded preview remained claimable")
+	}
+	second, err := s.Generate(ctx, scope, "second", gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rollback := s.Claim(scope, second.ID)
+	s.DiscardUnclaimed("one", second.ID)
+	rollback()
+	if value, _ := s.Claim(scope, second.ID); value == nil {
+		t.Fatal("claimed draft invalidated")
+	}
+}

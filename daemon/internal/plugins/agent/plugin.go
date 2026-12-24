@@ -432,12 +432,21 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 
 	h.RegisterCommand(model.Command{
 		Name:        "/cron",
+		LocalOnly:   true,
 		Description: "Manage scheduled tasks in the current session; see /cron help",
 		Handler:     p.handleCron,
 	})
 
 	h.RegisterCommand(model.Command{
+		Name:        "/greeting",
+		LocalOnly:   true,
+		Description: "Preview a fresh personalized welcome; see /greeting help",
+		Handler:     p.handleGreeting,
+	})
+
+	h.RegisterCommand(model.Command{
 		Name:        "/resume",
+		LocalOnly:   true,
 		Description: "List saved sessions or resume by session ID",
 		Handler:     p.handleResume,
 	})
@@ -459,6 +468,7 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 
 	h.RegisterCommand(model.Command{
 		Name:        "/security",
+		LocalOnly:   true,
 		Description: "Manage the current CLI session's approval mode and grants; see /security help",
 		Handler:     p.handleSecurity,
 	})

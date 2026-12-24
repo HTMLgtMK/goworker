@@ -96,7 +96,7 @@ func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (result *cor
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, &provider.APIError{StatusCode: resp.StatusCode, Detail: provider.UpstreamErrorDetail(resp, p.Name())}
+		return nil, &provider.APIError{StatusCode: resp.StatusCode, Detail: provider.UpstreamErrorDetailContext(ctx, resp, p.Name())}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAnthropicResponseSize+1))
 	if err != nil {
@@ -157,7 +157,7 @@ func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (strea
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		detail := provider.UpstreamErrorDetail(resp, p.Name())
+		detail := provider.UpstreamErrorDetailContext(ctx, resp, p.Name())
 		resp.Body.Close()
 		if detail != "" {
 			return nil, fmt.Errorf("API %d: %s", resp.StatusCode, detail)

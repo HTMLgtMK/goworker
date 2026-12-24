@@ -733,6 +733,10 @@ func normalizeSessionCWDSilent(cwd string) string {
 // workspaceReadOnlyReason distinguishes an unavailable persisted workspace from
 // an empty declaration. The returned error is retained as the read-only reason.
 func (p *AgentPlugin) workspaceReadOnlyReason(workspace string) error {
+	return p.workspaceReadOnlyReasonWithConfig(workspace, p.configSnapshot())
+}
+
+func (p *AgentPlugin) workspaceReadOnlyReasonWithConfig(workspace string, cfg *runtimeconfig.Config) error {
 	if workspace == "" {
 		return nil
 	}
@@ -747,7 +751,7 @@ func (p *AgentPlugin) workspaceReadOnlyReason(workspace string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("agent: workspace %q is not a directory", workspace)
 	}
-	err = p.validateSessionCWD(normalized)
+	err = p.validateSessionCWDWithConfig(normalized, cfg)
 	if err != nil {
 		return fmt.Errorf("agent: workspace %q is invalid: %w", workspace, err)
 	}

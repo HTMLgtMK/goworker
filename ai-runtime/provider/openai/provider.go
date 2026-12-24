@@ -71,8 +71,12 @@ func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (result *cor
 	}
 	// 调试观测：log.level=debug 时打印请求/响应全量 body。别打 Authorization 头（含密钥）。
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
-		slog.Debug("llm.chat request", "url", p.Endpoint()+"/chat/completions",
-			"model", request.Model, "messages", len(req.Messages), "body", string(body))
+		if observe.PayloadLoggingAllowed(ctx) {
+			slog.Debug("llm.chat request", "url", p.Endpoint()+"/chat/completions",
+				"model", request.Model, "messages", len(req.Messages), "body", string(body))
+		} else {
+			slog.Debug("llm.chat request", "model", request.Model, "messages", len(req.Messages), "payload_redacted", true)
+		}
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
@@ -93,7 +97,10 @@ func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (result *cor
 		if slog.Default().Enabled(ctx, slog.LevelDebug) {
 			slog.Debug("llm.chat response", "status", resp.StatusCode, "model", request.Model)
 		}
-		return nil, &provider.APIError{StatusCode: resp.StatusCode, Detail: provider.UpstreamErrorDetail(resp, p.Name())}
+		if request.JSONMode {
+			return nil, provider.UpstreamAPIErrorContext(ctx, resp, p.Name())
+		}
+		return nil, &provider.APIError{StatusCode: resp.StatusCode, Detail: provider.UpstreamErrorDetailContext(ctx, resp, p.Name())}
 	}
 
 	raw, err := io.ReadAll(resp.Body)
@@ -101,8 +108,12 @@ func (p *Provider) Chat(ctx context.Context, req *core.ChatRequest) (result *cor
 		return nil, fmt.Errorf("read response: %w", err)
 	}
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
-		slog.Debug("llm.chat response", "status", resp.StatusCode,
-			"model", request.Model, "body", string(raw))
+		if observe.PayloadLoggingAllowed(ctx) {
+			slog.Debug("llm.chat response", "status", resp.StatusCode,
+				"model", request.Model, "body", string(raw))
+		} else {
+			slog.Debug("llm.chat response", "status", resp.StatusCode, "model", request.Model, "payload_redacted", true)
+		}
 	}
 
 	var wireResp OpenAIChatResponse
@@ -337,7 +348,7 @@ func (p *Provider) ChatStream(ctx context.Context, req *core.ChatRequest) (strea
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		detail := provider.UpstreamErrorDetail(resp, p.Name())
+		detail := provider.UpstreamErrorDetailContext(ctx, resp, p.Name())
 		resp.Body.Close()
 		if detail != "" {
 			return nil, fmt.Errorf("API %d: %s", resp.StatusCode, detail)
