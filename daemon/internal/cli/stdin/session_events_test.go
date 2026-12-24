@@ -151,9 +151,18 @@ func TestSessionEventsRenderManagedRunsWhileEditing(t *testing.T) {
 	}
 }
 
-// The resume path explicitly tails the selected runtime, rather than replaying
-// prior output into a new terminal. A new scheduled Run is still visible while idle.
-func TestResumeSessionEventTail(t *testing.T) {
+type replaySourceStub struct {
+	*agentcontrol.Service
+	history []core.Message
+}
+
+func (s replaySourceStub) SubscribeSessionHistory(_ context.Context, id string) ([]core.Message, agentcontrol.AttachResult, error) {
+	res, err := s.SubscribeLiveEvents(id)
+	return s.history, res, err
+}
+
+// Durable history is rendered once; subsequent scheduled runs use live events.
+func TestResumeSessionHistoryAndEvents(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	repo, err := session.OpenRepository(t.TempDir())
@@ -194,7 +203,7 @@ func TestResumeSessionEventTail(t *testing.T) {
 	watermark := rt.Hub().LatestSeq()
 	cfg := config.Default()
 	eng := engine.NewEngine(cfg, cfg.ToRuntime(), nil)
-	if err := eng.RegisterCapability(model.SessionSourceCapability, control); err != nil {
+	if err := eng.RegisterCapability(model.SessionSourceCapability, replaySourceStub{control, st.ActiveView()}); err != nil {
 		t.Fatal(err)
 	}
 	f := NewStdinFrontend(eng, &cfg.Frontend.Stdin)
@@ -217,7 +226,7 @@ func TestResumeSessionEventTail(t *testing.T) {
 	f.uiMu.Lock()
 	got := stripANSI(out.String())
 	f.uiMu.Unlock()
-	if strings.Contains(got, "old-cron") || !strings.Contains(got, "Cron · new-cron") || !strings.Contains(got, "resume reply") {
+	if strings.Count(got, "Cron · old-cron") != 1 || strings.Count(got, "> old-cron") != 1 || !strings.Contains(got, "Cron · new-cron") || !strings.Contains(got, "resume reply") {
 		t.Fatal(got)
 	}
 }

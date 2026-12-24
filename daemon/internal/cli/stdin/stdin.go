@@ -63,7 +63,7 @@ type StdinFrontend struct {
 
 	uiMu          sync.Mutex // serializes stream state, terminal output and line editing
 	events        *sessionEventStream
-	liveSessionID string // resumed selections attach at the current cursor, not from historical events
+	liveSessionID string // resumed selections replay history, then attach at its cursor
 	sb            *statusbar.Bar
 	stream        *streamRenderer // 流式 token 增量渲染器
 }
@@ -387,6 +387,7 @@ func (f *StdinFrontend) Run() error {
 			return f.decide(req)
 		}
 		ctx := model.NewContext(commandCtx, writer, decide, nil)
+		ctx.Paginate = f.paginate
 		// No-persistence mode has no hub. The old callback is its only renderer.
 		if events == nil {
 			ctx.WriteToken = f.handleToken
@@ -552,9 +553,9 @@ func (f *StdinFrontend) runWithCancel(ctx *model.Context, line string) {
 		f.stopSessionEvents()
 		f.liveSessionID = next
 		if next != "" {
-			f.Write(fmt.Sprintf("Resumed session %s. Use /history to view previous messages.\n", terminalText(next)))
+			f.Write(fmt.Sprintf("Resumed session %s. Loading conversation history...\n", terminalText(next)))
 			// Attach immediately, including when the user is idle after /resume.
-			if attachErr := f.ensureSessionEvents(); attachErr != nil {
+			if attachErr := f.ensureSessionEventsContext(ctx.Ctx); attachErr != nil {
 				f.Write(fmt.Sprintf("error: %v\n", attachErr))
 			}
 		}

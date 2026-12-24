@@ -221,13 +221,19 @@ inputs are echoed by the line editor; no duplicate WriteToken callback is used
 when the event stream is enabled. Memory-only sessions retain the legacy callback.
 
 `/resume` (or `/resume list`) lists the 50 most recently updated persisted
-sessions without changing the selection. `/resume <session_id>` loads that
+sessions without changing the selection, displaying five rows per page.
+Press `n` (next), `b` (back), or `q` (quit) in the pager; these are local
+navigation keys and do not submit prompts. `/resume <session_id>` loads that
 exact session with its original conversation/workspace and switches the CLI
 binding only after success, releasing the previous session reference. Archived
-sessions cannot be resumed for writing. The TUI immediately subscribes from
-the new session's current event cursor, including when the user is idle;
-`/history` displays stored conversation history without replaying old live
-tokens into the terminal.
+sessions cannot be resumed for writing. The TUI replays the durable active
+conversation as finalized user, assistant, thinking, and tool blocks, then
+observes the live EventHub. The existing session gate protects the history
+snapshot and cursor capture together: if a Run is active, replay waits for its
+completion (Esc cancels the wait). No terminal rendering occurs while the gate
+is held, and events published after the cursor are delivered through normal
+replay/live subscription even while the TUI is idle. `/history` remains
+available for inspecting stored messages.
 
 Commands act directly on SchedulerService, scoped to the selected session:
 

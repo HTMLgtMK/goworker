@@ -32,6 +32,12 @@ type sessionEventSource interface {
 }
 
 func (f *StdinFrontend) ensureSessionEvents() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return f.ensureSessionEventsContext(ctx)
+}
+
+func (f *StdinFrontend) ensureSessionEventsContext(requestCtx context.Context) error {
 	id := f.binding.Get()
 	if f.events != nil && f.events.sessionID == id {
 		return nil
@@ -46,15 +52,16 @@ func (f *StdinFrontend) ensureSessionEvents() error {
 		return fmt.Errorf("session event subscription unavailable")
 	}
 	var res agentcontrol.AttachResult
+	var history []core.Message
 	var err error
 	if id == f.liveSessionID {
-		live, ok := value.(interface {
-			SubscribeLiveEvents(string) (agentcontrol.AttachResult, error)
+		replay, ok := value.(interface {
+			SubscribeSessionHistory(context.Context, string) ([]core.Message, agentcontrol.AttachResult, error)
 		})
 		if !ok {
-			return fmt.Errorf("live session event subscription unavailable")
+			return fmt.Errorf("session history subscription unavailable")
 		}
-		res, err = live.SubscribeLiveEvents(id)
+		history, res, err = replay.SubscribeSessionHistory(requestCtx, id)
 	} else {
 		res, err = source.SubscribeEvents(id, 0)
 	}
@@ -77,6 +84,9 @@ func (f *StdinFrontend) ensureSessionEvents() error {
 	}
 	s.cursor.Store(res.StartSeq)
 	f.events = s
+	if id == f.liveSessionID {
+		f.replayHistory(history)
+	}
 	if id == f.liveSessionID && res.CurrentRun != nil {
 		f.Write(fmt.Sprintf("Run %s is %s; observing live output.\n", terminalText(res.CurrentRun.RunID), terminalText(res.CurrentRun.State)))
 	}
@@ -187,12 +197,7 @@ func (f *StdinFrontend) renderSessionEvent(ev session.SessionEvent) {
 		}
 		f.withTerminal(func() {
 			f.stream.finish()
-			if data.InputMetadata.Source == "scheduled" {
-				f.writeRaw("\n⏰ Cron · " + terminalText(data.InputMetadata.SourceID) + "\n")
-			}
-			if data.Input != "" {
-				f.writeRaw(block(blockMarker{glyph: "> ", indent: 2}, terminalText(data.Input)) + "\n")
-			}
+			f.renderInput(&data.InputMetadata, data.Input)
 		})
 	case session.EventTextDelta, session.EventThinkingDelta, session.EventToolCall, session.EventToolResult, session.EventAssistantMessageFinalized:
 		var token core.Token

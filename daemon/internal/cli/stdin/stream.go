@@ -156,11 +156,15 @@ func physicalRows(cols, termWidth int) int {
 // glamour 渲染宽度 = 终端宽 - 锚点列，折行在锚点列内完成，行宽永不溢出。
 // thinking 消息走 ✻ 锚点 + 灰色弱化样式。
 func (s *streamRenderer) renderMessage() string {
-	text := strings.TrimSpace(s.text.String())
-	if s.kind == model.KindThinking {
-		return formatThinking(text, s.f.Width())
+	return finalMessage(s.kind, s.text.String(), s.f.Width())
+}
+
+func finalMessage(kind model.RenderKind, text string, width int) string {
+	text = strings.TrimSpace(text)
+	if kind == model.KindThinking {
+		return formatThinking(text, width)
 	}
-	rendered := RenderMarkdown(text, renderWidth(s.f.Width(), markerText.indent))
+	rendered := RenderMarkdown(text, renderWidth(width, markerText.indent))
 	return layoutBlock(markerText, normalizeRendered(rendered))
 }
 
