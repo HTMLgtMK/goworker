@@ -2,11 +2,16 @@ package agentcontrol
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/session"
 )
+
+// ErrEventStreamUnavailable indicates an intentionally unjournaled runtime.
+// Frontends may use legacy callbacks only for this case.
+var ErrEventStreamUnavailable = errors.New("event stream not enabled")
 
 // ACP commits event subscriptions and their lifecycle references together.
 
@@ -72,7 +77,7 @@ func (s *Service) SubscribeEvents(sessionID string, afterSeq uint64) (AttachResu
 		return AttachResult{}, fmt.Errorf("agent: session %q: ensure event hub: %w", sessionID, err)
 	}
 	if hub == nil {
-		return AttachResult{}, fmt.Errorf("agent: event stream not enabled for session %q (persistence disabled)", sessionID)
+		return AttachResult{}, fmt.Errorf("agent: %w for session %q (persistence disabled)", ErrEventStreamUnavailable, sessionID)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ch, err := hub.Subscribe(ctx, afterSeq)

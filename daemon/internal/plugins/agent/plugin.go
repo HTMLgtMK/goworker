@@ -431,6 +431,12 @@ func (p *AgentPlugin) Init(h *model.Hub) error {
 	})
 
 	h.RegisterCommand(model.Command{
+		Name:        "/cron",
+		Description: "Manage scheduled tasks in the current session; see /cron help",
+		Handler:     p.handleCron,
+	})
+
+	h.RegisterCommand(model.Command{
 		Name:        "/new",
 		Description: "End current session: consolidate memory → clear STM → inject reminders next run",
 		Handler:     p.handleNew,

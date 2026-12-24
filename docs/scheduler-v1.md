@@ -208,6 +208,34 @@ of default native tools is carried durably into its background execution and
 can only tighten on schedule edits. Android always suppresses default native
 tools. V1 has no persisted connection-scoped device ToolSource.
 
+## TUI management and live Runs
+
+In `goworker --tui`, the current session is selected by the CLI binding. After
+creating/selecting a persistent session, the TUI subscribes to its existing
+EventHub independently of command submission. Interactive and scheduled Runs
+use the same token renderer; `run.started` displays autonomous input and a Cron
+source label. The line editor temporarily removes and redraws its editable
+region while background output is rendered, preserving text, cursor, and
+completion state. Changing sessions closes the previous subscription. Ordinary
+inputs are echoed by the line editor; no duplicate WriteToken callback is used
+when the event stream is enabled. Memory-only sessions retain the legacy callback.
+
+Commands act directly on SchedulerService, scoped to the selected session:
+
+- `/cron` or `/cron list`: list tasks, status, next run time and revision.
+- `/cron show <id>`: view definition.
+- `/cron history <id>`: list execution history, even after deletion.
+- `/cron pause <id> [revision]`, `/cron resume <id> [revision]`, and
+  `/cron delete <id> [revision]`: revision-fenced management; omitted revisions
+  are read immediately before the operation. Pause/delete do not cancel an
+  accepted Run.
+- `/cron run <id>`: request one immediate execution under the existing admission
+  and overlap policy.
+- `/cron help`: usage.
+
+Creation and definition edits still use the Agent's Cron tools or ACP API. No extra
+LLM round is needed for any of the commands above.
+
 ## PC / Android and future scope
 
 The same application composition supports PC daemon and Android AAR Host while

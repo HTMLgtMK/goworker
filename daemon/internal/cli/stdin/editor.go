@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +18,9 @@ const maxHistory = 50
 // KeyDecoder translates bytes to key events; this consumer handles editing keys only.
 // Cancellation keys pass through to keyWatcher, which interrupts ReadLine via cancelCh.
 type LineEditor struct {
+	// renderMu serializes input editing with asynchronous session output.
+	renderMu     *sync.Mutex
+	beforeLeave  func()          // called under renderMu before a line becomes permanent
 	keyCh        chan KeyEvent   // dispatch 投递的编辑按键
 	cancelCh     <-chan struct{} // keyWatcher 触发的取消信号
 	active       atomic.Bool     // 是否有活跃的 ReadLine 会话
@@ -97,8 +101,7 @@ func (e *LineEditor) Consume(ev KeyEvent) bool {
 //   - canceled: 用户按 Esc/Ctrl+C 取消了输入（keyWatcher 经 cancelCh 通知）
 //   - err: 读取错误
 func (e *LineEditor) ReadLine() (line string, canceled bool, err error) {
-	e.active.Store(true)
-	defer e.active.Store(false)
+	e.lockRender()
 
 	// 清掉上次残留的取消信号（如 agent 运行期用户按过 Esc）
 	select {
@@ -118,15 +121,26 @@ func (e *LineEditor) ReadLine() (line string, canceled bool, err error) {
 	e.histIdx = -1
 	e.resetPopup()
 	e.drawPrompt()
+	if len(e.buf) > 0 {
+		e.redrawInput()
+	}
+	e.active.Store(true)
+	e.unlockRender()
 
 	for {
 		select {
 		case ev := <-e.keyCh:
+			e.lockRender()
 			switch ev.Type {
 			case KeyEnter:
+				if e.beforeLeave != nil {
+					e.beforeLeave()
+				}
 				e.finishLine()
 				line = string(e.buf)
 				e.addHistory(line)
+				e.active.Store(false)
+				e.unlockRender()
 				return line, false, nil
 
 			case KeyTab, KeyShiftTab:
@@ -172,12 +186,46 @@ func (e *LineEditor) ReadLine() (line string, canceled bool, err error) {
 				e.pos++
 				e.redrawInput()
 			}
+			e.unlockRender()
 
 		case <-e.cancelCh:
+			e.lockRender()
+			if e.beforeLeave != nil {
+				e.beforeLeave()
+			}
 			e.clearInput()
+			fmt.Fprint(os.Stderr, rawNL)
+			e.active.Store(false)
+			e.unlockRender()
 			return "", true, nil
 		}
 	}
+}
+
+func (e *LineEditor) lockRender() {
+	if e.renderMu != nil {
+		e.renderMu.Lock()
+	}
+}
+
+func (e *LineEditor) unlockRender() {
+	if e.renderMu != nil {
+		e.renderMu.Unlock()
+	}
+}
+
+// suspendInput temporarily removes only the editable region. The buffer,
+// cursor and completion state are untouched. Caller owns renderMu.
+func (e *LineEditor) suspendInput() func() {
+	if !e.active.Load() {
+		return func() {}
+	}
+	if e.cursorLineIdx > 0 {
+		fmt.Fprintf(os.Stderr, "\033[%dA", e.cursorLineIdx)
+	}
+	fmt.Fprint(os.Stderr, "\r\033[J")
+	e.renderedRows, e.cursorLineIdx, e.popupRows = 0, 0, 0
+	return e.redrawInput
 }
 
 // historyPrev 上一条历史。
