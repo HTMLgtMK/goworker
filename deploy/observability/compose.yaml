@@ -1,0 +1,14 @@
+# Development only. Keep Grafana local; explicitly bind OTLP to a trusted LAN
+# interface to collect from a physical Android device.
+services:
+  lgtm:
+    image: grafana/otel-lgtm:0.38.1
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "${OTLP_BIND_IP:-127.0.0.1}:4318:4318"
+    volumes:
+      - telemetry-data:/data
+      - ./dashboards:/otel-lgtm/grafana/conf/provisioning/dashboards/goworker:ro
+      - ./dashboards-provisioning.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/goworker.yaml:ro
+volumes:
+  telemetry-data:

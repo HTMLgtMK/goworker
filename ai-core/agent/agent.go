@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
@@ -71,9 +70,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 		}()
 
 		for iter := 0; iter < a.maxIterations; iter++ {
-			bmEv := &core.BeforeModelEvent{Ctx: ctx, Iteration: iter, History: messages, Input: input, InputMsgID: inputMsgID}
-			a.fireMiddlewareEvent(bmEv)
-			prepared := a.prepareModelInput(bmEv)
+			prepared := a.prepareIteration(ctx, iter, messages, input, inputMsgID)
 			messages = prepared.History
 			req := &core.ChatRequest{
 				Model:    a.provider.Model(),
@@ -140,39 +137,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 					ToolCall: tc,
 				})
 
-				result := ""
-				entry, known := a.toolSet.Lookup(tc.Function.Name)
-				switch {
-				case tc.Type != "function":
-					result = fmt.Sprintf("unsupported tool call type: %s", tc.Type)
-				case !known:
-					result = fmt.Sprintf("unknown tool: %s", tc.Function.Name)
-				default:
-					var args map[string]any
-					if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-						result = fmt.Sprintf("invalid args: %v", err)
-					} else {
-						tool := entry.Definition()
-						btEv := &core.BeforeToolEvent{Ctx: ctx, Iteration: iter, History: messages, Tool: &tc, ToolDef: &tool, Entry: entry, Emit: tokenEmitter{ch: ch}, Args: args}
-						originalCall := tc
-						a.fireMiddlewareEvent(btEv)
-						tc = originalCall
-						args = btEv.Args
-						if btEv.Abort != nil {
-							result = abortResult(btEv.Abort, tc.ID)
-						} else {
-							toolCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-							var execErr error
-							result, execErr = entry.Execute(toolCtx, args)
-							cancel()
-							if execErr != nil {
-								result = fmt.Sprintf("error: %v", execErr)
-							}
-							a.fireMiddlewareEvent(&core.AfterToolEvent{Ctx: ctx, Iteration: iter, History: messages, Tool: &tc, Args: args, Result: result, Err: execErr})
-						}
-					}
-				}
-
+				result := a.executeToolCall(ctx, iter, messages, tc, ch)
 				emitToken(ctx, ch, core.Token{Type: core.TokenTypeToolResult, Content: result, ToolCallID: tc.ID})
 				messages = append(messages, core.Message{Role: "tool", Content: result, ToolCallID: tc.ID})
 			}

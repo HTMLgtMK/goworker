@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	"github.com/tinguo/goworker/ai-core/core"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 )
 
 type CompressionMiddleware struct {
@@ -38,7 +39,9 @@ func (m *CompressionMiddleware) CompressForRequest(ctx context.Context, history 
 		return history, false
 	}
 
-	compacted, err := m.compressor.Compress(ctx, history)
+	compressCtx, obs := observe.StartObservation(ctx, observe.Operation{Name: observe.ObserveCompress})
+	compacted, err := m.compressor.Compress(compressCtx, history)
+	obs.End(core.OutcomeFromError(err))
 	if err != nil {
 		// 压缩失败不打断会话：原历史继续发，最坏回到溢出 400 的老行为；但别静默
 		slog.Warn("compress history failed, sending original", "err", err)

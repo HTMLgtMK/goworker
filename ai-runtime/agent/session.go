@@ -23,6 +23,12 @@ import (
 // NewSession 创建一个会话。usage 初始清零，conversation 从空开始。
 // 有 store 时从持久化恢复会话（重启恢复），无 store（nil）时纯内存。
 func NewSession(deps SessionDeps) *Session {
+	deps.RunMiddlewares = append([]RunMiddleware(nil), deps.RunMiddlewares...)
+	deps.AgentMiddlewareFactories = append([]func() core.Middleware(nil), deps.AgentMiddlewareFactories...)
+	if deps.Observer != nil {
+		deps.RunMiddlewares = append(deps.RunMiddlewares, runTelemetryMiddleware{observer: deps.Observer})
+		deps.AgentMiddlewareFactories = append(deps.AgentMiddlewareFactories, func() core.Middleware { return middlewares.NewTelemetryMiddleware() })
+	}
 	s := &Session{
 		usage:         core.NewUsageTracker(),
 		deps:          deps,
@@ -100,7 +106,13 @@ func sessionSandboxConfig(cfg *runtimeconfig.Config) *sandbox.Config {
 // Run 执行一轮对话并提交历史。模型错误作为消息写入后按 Failed/Cancelled 记账；
 // 持久化失败优先返回 Failed 且 Persisted=false，成功时 Completed 且 Persisted=true。
 // 空输入不启动执行；第二返回值仅用于调用层错误。
-func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (RunResult, error) {
+func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (result RunResult, retErr error) {
+	runHooks := currentRunLifecycle(ctx)
+	if runHooks == nil {
+		ctx, runHooks = s.beginRunLifecycle(ctx, RunLifecycleEvent{ParentContext: req.LifecycleParent})
+		runHooks.Started()
+		defer func() { runHooks.Finished(result) }()
+	}
 	input := strings.TrimSpace(req.Input)
 	if input == "" {
 		if cb.Write != nil {
@@ -119,6 +131,17 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 		securitySnapshot = s.SecurityState()
 	}
 	ctx = withSecurityStateSnapshot(ctx, securitySnapshot)
+	prepareCtx, finishPrepare := runHooks.Phase(ctx, RunPhasePrepare)
+	defer func() {
+		outcome := core.OutcomeFromError(result.Err)
+		if result.State == RunFailed {
+			outcome = core.OutcomeError
+		}
+		if result.State == RunCancelled && outcome == core.OutcomeSuccess {
+			outcome = core.OutcomeCancelled
+		}
+		finishPrepare(RunPhaseResult{Outcome: outcome, Err: result.Err})
+	}()
 
 	cfg := req.Config
 	if cfg == nil {
@@ -159,7 +182,7 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	// 连接级工具源惰性合并：probe 只在本轮确实收集工具时发生一次，probe 失败
 	// 返回空切片，不影响 bash/mcp 工具。
 	if req.ToolSource != nil {
-		tools = append(tools, req.ToolSource(ctx)...)
+		tools = append(tools, req.ToolSource(prepareCtx)...)
 	}
 	toolSet, err := core.NewToolSet(hostTools.Tools(), tools)
 	if err != nil {
@@ -205,6 +228,7 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	// agentCtx 不设硬超时：多轮 tool call 总耗时不可控，5 分钟硬超时只会在工具循环
 	// 中途切断会话，且超时瞬间 sendToken 会把唯一的错误提示吞掉，前端表现成"莫名停止"。
 	// 兜底交给单次请求自身：provider http 30s 超时；bash 类子进程工具受 60s 限制。
+	finishPrepare(RunPhaseResult{Outcome: core.OutcomeSuccess})
 	agentCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -232,6 +256,14 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	// 等待 msgCh 与 agent goroutine 的发送建立 happens-before，确保错误捕获可见。
 	runErr := errCap.captured()
 	if len(messages) > 1 {
+		_, finishPersist := runHooks.Phase(ctx, RunPhasePersist)
+		defer func() {
+			if result.Persisted {
+				finishPersist(RunPhaseResult{Outcome: core.OutcomeSuccess})
+			} else {
+				finishPersist(RunPhaseResult{Outcome: core.OutcomeError, Err: result.Err})
+			}
+		}()
 		conv2 := messages[1:] // messages[0] 是 system prompt
 		if s.deps.Store == nil {
 			// 纯内存模式：保持旧行为。内存 conversation 即事实源，RunCompleted 记 Persisted=true。
@@ -283,7 +315,9 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 // streamTokens 消费 agent 的流式输出：渲染 token、转发 HITL 决策。
 // HITL 决策由前端按 spec 契约完成，plugin 只负责转交；agentCtx 取消时决策投递放弃。
 func (s *Session) streamTokens(cfg *runtimeconfig.Config, cb RunCallbacks, agentCtx context.Context, tokenCh <-chan core.Token, decisions chan hitl.Decision) {
+	runHooks := currentRunLifecycle(agentCtx)
 	for tok := range tokenCh {
+		runHooks.Token(tok)
 		// 先输出内容再检查 Done — Done token 也可能带内容（如错误信息）。
 		// 空 content 的 Done 也要转发：前端靠它定稿未完成的流式渲染。
 		showToken := tok.Type != core.TokenTypeThinking || cfg.LLM.Thinking.Show
@@ -447,6 +481,13 @@ func (s *Session) buildMiddlewareChain(cb RunCallbacks, provider core.Provider, 
 		publish(runtimeconfig.EventIteration, nil)
 	})
 	mws := []core.Middleware{usageMw, iterationMw}
+	for _, factory := range s.deps.AgentMiddlewareFactories {
+		if factory != nil {
+			if mw := factory(); mw != nil {
+				mws = append(mws, mw)
+			}
+		}
+	}
 	// Title updates outlive a run and use the host's session event publisher.
 	if s.deps.TitleStore != nil && provider != nil {
 		once := s.deps.TitleOnce

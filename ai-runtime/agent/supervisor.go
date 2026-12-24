@@ -141,6 +141,8 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// The identity is created after configurable values so only this manager-owned
 	// context binding can identify the admitted runtime and its accepted Run.
 	runCtx = withRunIdentity(runCtx, run.SessionID, run.ID)
+	runCtx, runHooks := sess.beginRunLifecycle(runCtx, RunLifecycleEvent{SessionID: run.SessionID, RunID: run.ID, Queued: true, ParentContext: req.LifecycleParent})
+	req.LifecycleParent = nil
 	runCtx, cancel := context.WithCancel(runCtx)
 	run.mu.Lock()
 	run.cancel = cancel
@@ -160,14 +162,14 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// accepted state is captured in the synchronous section, where it is deterministically queued.
 	submitState := run.snapshot().State
 
-	go m.execute(rt, run, runCtx, cancel, req, cb, hub)
+	go m.execute(rt, run, runCtx, cancel, req, cb, hub, runHooks)
 	return RunHandle{SessionID: sessionID, RunID: run.ID, run: run, submitState: submitState}, nil
 }
 
 // execute runs one background Run on a dedicated goroutine: acquire gate, then runSlots,
 // dequeue, mark running, run the session, close events, and finalize. Every exit releases
 // pending/gate/runSlots/active exactly once; a nil hub disables all event work.
-func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx context.Context, cancel context.CancelFunc, req RunRequest, cb RunCallbacks, hub *EventHub) {
+func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx context.Context, cancel context.CancelFunc, req RunRequest, cb RunCallbacks, hub *EventHub, runHooks *runLifecycle) {
 	defer cancel()
 
 	// 事件收口兜底:早退路径(①/② 失败)从未产生事件,EndRun 是幂等
@@ -190,7 +192,7 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 		// 逐出 journal 句柄,journal_store.go 的次序约束),也先于上方 defer 的
 		// EndRun(显式调用,不依赖 defer)。
 		emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{"state": string(RunCancelled)})
-		finalizeRun(rt, run, RunResult{State: RunCancelled, Err: err, Persisted: false})
+		finalizeRun(rt, run, RunResult{State: RunCancelled, Err: err, Persisted: false}, runHooks)
 
 		return
 	}
@@ -205,7 +207,7 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 		<-m.pending
 		// run.finished{cancelled}(同 ① 早退出口的次序铁律)。
 		emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{"state": string(RunCancelled)})
-		finalizeRun(rt, run, RunResult{State: RunCancelled, Err: runCtx.Err(), Persisted: false})
+		finalizeRun(rt, run, RunResult{State: RunCancelled, Err: runCtx.Err(), Persisted: false}, runHooks)
 
 		return
 	}
@@ -221,6 +223,7 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 	// 于 journal;失败 warn 不阻塞)。run.started{state:"running"}(仅 hub
 	// 非 nil)紧随 transition 产出——run 生命周期的起点事件。
 	run.transition(RunRunning)
+	runHooks.Started()
 	emitRunEvent(hub, run.ID, session.EventRunStarted, map[string]any{"state": string(RunRunning)})
 	journalRunState(rt.Session(), session.RunStateRecord{
 		Kind:      "state",
@@ -306,7 +309,7 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 
 	// ⑥ 终态化:finalizeRun 内部先 journal 终态(durable-first)再关闭 done——
 	// 等待者被唤醒时终态记录已持久。
-	finalizeRun(rt, run, res)
+	finalizeRun(rt, run, res, runHooks)
 
 	// ⑦ runSlots/gate 由 defer 释放(LIFO:runSlots → gate)。
 }

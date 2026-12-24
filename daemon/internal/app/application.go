@@ -3,6 +3,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/logger"
+	"github.com/tinguo/goworker/ai-runtime/telemetry"
 	"github.com/tinguo/goworker/daemon/internal/app/config"
 	"github.com/tinguo/goworker/daemon/internal/core/engine"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
@@ -20,11 +22,12 @@ import (
 
 // Application is the fully assembled backend exposed to frontend hosts.
 type Application struct {
-	Config   *config.Config
-	Runtime  *runtimeconfig.Config
-	Engine   *engine.Engine
-	Log      *logger.Logger
-	Services *coreservice.Registry
+	telemetry *telemetry.Runtime
+	Config    *config.Config
+	Runtime   *runtimeconfig.Config
+	Engine    *engine.Engine
+	Log       *logger.Logger
+	Services  *coreservice.Registry
 	// Mode 是装配来源声明的运行形态（CLI 壳传 "daemon"/"tui"），随 status 快照
 	// 展示。空 = 非 CLI 壳装配（mobile 等），status 服务不注册。
 	Mode string
@@ -142,12 +145,17 @@ func New(options ...Option) (*Application, error) {
 		return nil, err
 	}
 
+	observability, telemetryErr := telemetry.New(context.Background(), cfg.Telemetry)
+	if telemetryErr != nil {
+		log.Warn("telemetry disabled: initialization failed", "err", telemetryErr)
+	}
 	e := engine.NewEngine(cfg, runtimeCfg, log, engine.WithRuntimeConfigOverride(applySandboxModeOverride))
 
 	// 注册拦截器
 	e.Use(engine.LoggingInterceptor(log))
 
 	a := &Application{
+		telemetry: observability,
 		Config:    cfg,
 		Runtime:   runtimeCfg,
 		Engine:    e,
@@ -163,6 +171,7 @@ func New(options ...Option) (*Application, error) {
 		// 最后经 error 交壳层决定退出方式（CLI exit 1 / mobile 转 Java 异常）。
 		log.Error("register plugins failed", "error", err)
 		e.StopAll()
+		a.shutdownTelemetry()
 		log.Close()
 		return nil, fmt.Errorf("register plugins failed: %w", err)
 	}
@@ -174,6 +183,7 @@ func New(options ...Option) (*Application, error) {
 	if err := e.StartAll(); err != nil {
 		log.Error("start plugins failed", "error", err)
 		e.StopAll()
+		a.shutdownTelemetry()
 		log.Close()
 		return nil, fmt.Errorf("start plugins failed: %w", err)
 	}
@@ -186,6 +196,7 @@ func New(options ...Option) (*Application, error) {
 			log.Error("stop services after startup failure", "error", stopErr)
 		}
 		e.StopAll()
+		a.shutdownTelemetry()
 		_ = log.Close()
 	}
 
@@ -213,7 +224,16 @@ func (a *Application) Stop() {
 	if a.Engine != nil {
 		a.Engine.StopAll()
 	}
+	a.shutdownTelemetry()
 	if a.Log != nil {
 		_ = a.Log.Close()
+	}
+}
+
+func (a *Application) shutdownTelemetry() {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if err := a.telemetry.Shutdown(ctx); err != nil && a.Log != nil {
+		a.Log.Warn("telemetry shutdown failed", "err", err)
 	}
 }
