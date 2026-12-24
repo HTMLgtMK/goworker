@@ -447,4 +447,4 @@ Built from scratch to understand how REPL agents work under the hood — plugin 
 
 ### Scheduled tasks (opt-in)
 
-Enable `scheduler.enabled: true` with session persistence. Once/Cron schedules run in an explicitly selected Session through the existing Run manager. See [Scheduler V1](docs/scheduler-v1.md) for API, persistence, permissions and PC/Android scope.
+Cron is built in when the Agent has session persistence (enabled by default); no separate switch is required. Once/Cron schedules run in an explicitly selected Session through the existing Run manager. See [Scheduler V1](docs/scheduler-v1.md) for API, persistence, permissions and PC/Android scope.

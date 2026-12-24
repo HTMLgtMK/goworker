@@ -32,12 +32,7 @@ type Config struct {
 	Session   runtimeconfig.SessionConfig  `yaml:"session"`
 	MCP       runtimeconfig.MCPConfig      `yaml:"mcp"`
 	Dispatch  runtimeconfig.DispatchConfig `yaml:"dispatch"`
-	Scheduler SchedulerConfig              `yaml:"scheduler,omitempty"`
 	Log       logger.Config                `yaml:"log"`
-}
-
-type SchedulerConfig struct {
-	Enabled bool `yaml:"enabled"`
 }
 
 type FrontendConfig struct {
@@ -372,12 +367,6 @@ func (c *Config) SetField(key, value string) error {
 			return fmt.Errorf("无效 inject_budget_ratio: %s（应为 0-1 的比例，如 0.15）", value)
 		}
 		c.Memory.InjectBudgetRatio = f
-	case "scheduler.enabled":
-		b, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid scheduler.enabled: %w", err)
-		}
-		c.Scheduler.Enabled = b
 	case "session.default_approval_mode":
 		candidate := c.Session
 		candidate.DefaultApprovalMode = value

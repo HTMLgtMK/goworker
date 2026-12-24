@@ -10,26 +10,22 @@ switch the current frontend session, create an implicit session, or insert a
 schedule into an active Run. No new session queue, dispatcher task state machine,
 provider path, or permission implementation.
 
-Scheduler is opt-in, startup-only, and requires persisted sessions:
-
-```yaml
-session:
-  enabled: true
-scheduler:
-  enabled: true
-```
+Cron is a built-in capability of the persistent Agent host. It starts
+automatically with the Agent and persisted sessions (session persistence is
+enabled by default); there is no separate Scheduler configuration switch.
 
 The application Service Registry starts the scheduler after Agent plugin
 initialization, before ACP; shutdown closes frontend admission, cancels and
-closes the scheduler, then shuts down the existing Agent manager. Missing agent
-capability, disabled session persistence, an exclusively locked scheduler data
-directory, or corrupt scheduler state reject explicit scheduler startup. Default
-disabled leaves legacy and no-agent build variants unaffected.
+closes the scheduler, then shuts down the existing Agent manager. No-agent
+builds and in-memory sessions do not register Cron or advertise its methods.
+If the session repository cannot be opened, Cron is unavailable rather than
+admitting non-durable tasks. An exclusively locked or corrupt scheduler store
+fails startup rather than risking duplicate execution or silent data loss.
 
 ## Module boundaries
 
 ```text
-Agent Tools / ACP schedule methods
+Agent Tools / ACP Cron methods
                  |
     daemon/internal/scheduler.Service
         | definition store + occurrence ledger
@@ -154,7 +150,7 @@ Run acceptance and scheduler linkage update. On restart:
 
 ## ACP and Agent tools
 
-When the scheduler is enabled and wired, x-goworker/capabilities advertises
+When the persistent Agent host is available, x-goworker/capabilities advertises
 these methods. Explicitly create/load the target session on the current ACP
 connection before using its schedules. Read/archive access can list/history
 and pause/delete scheduler metadata; create/update/resume/run-now require a

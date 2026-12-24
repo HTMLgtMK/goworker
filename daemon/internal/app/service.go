@@ -193,11 +193,11 @@ func newACPConnectionListenerFactory(conn io.ReadWriteCloser, logger *slog.Logge
 // before ACP so shutdown first closes frontend admission, then the scheduler,
 // then the Agent plugin/runtime.
 func registerSchedulerService(a *Application, _ applicationOptions) error {
-	if !a.Config.Scheduler.Enabled {
-		return nil
-	}
+	// Cron is a built-in capability of the persistent Agent host, not an
+	// independently configurable service. In-memory and no-agent variants
+	// cannot provide its durable admission and recovery guarantees.
 	if !a.Config.Session.Enabled {
-		return fmt.Errorf("scheduler requires session persistence")
+		return nil
 	}
 	sessions, err := resolveACPSessions(a)
 	if err != nil {
@@ -209,8 +209,12 @@ func registerSchedulerService(a *Application, _ applicationOptions) error {
 		SchedulerUpdated(string)
 		SchedulerPersistenceAvailable() bool
 	})
-	if !ok || !host.SchedulerPersistenceAvailable() {
-		return fmt.Errorf("scheduler requires the persistent agent capability")
+	if !ok {
+		return nil
+	}
+	if !host.SchedulerPersistenceAvailable() {
+		slog.Warn("scheduler unavailable: session persistence unavailable")
+		return nil
 	}
 	service := scheduler.New(filepath.Join(config.DefaultDir(), "scheduler"), host, host.SchedulerUpdated)
 	if err := a.Services.Register(service); err != nil {
