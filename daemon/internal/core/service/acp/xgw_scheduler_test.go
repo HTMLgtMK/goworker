@@ -81,7 +81,7 @@ func TestScheduleACPWireLifecycle(t *testing.T) {
 	if sid == "" {
 		t.Fatal("missing session")
 	}
-	def := xgw.ScheduleDefinition{Name: "test", Prompt: "check weather", Trigger: xgw.ScheduleTrigger{Type: "once", At: time.Now().Add(time.Hour)}}
+	def := xgw.ScheduleDefinition{Name: "test", Prompt: "check weather", Trigger: xgw.ScheduleTrigger{Type: "once", At: time.Now().Add(time.Hour).UTC(), Timezone: "Asia/Shanghai"}}
 	var v xgw.ScheduleInfo
 	if err = client.Call(ctx, xgw.MethodCronCreate, xgw.ScheduleCreateParams{SessionID: "other", Definition: def}, &v); err == nil {
 		t.Fatal("unauthorized target accepted")
@@ -89,7 +89,7 @@ func TestScheduleACPWireLifecycle(t *testing.T) {
 	if err = client.Call(ctx, xgw.MethodCronCreate, xgw.ScheduleCreateParams{SessionID: sid, Definition: def}, &v); err != nil {
 		t.Fatal(err)
 	}
-	if v.ID == "" || v.SessionID != sid || v.Revision != 1 {
+	if v.ID == "" || v.SessionID != sid || v.Revision != 1 || v.Trigger.Timezone != "" {
 		t.Fatal(v)
 	}
 	var list xgw.ScheduleListResult

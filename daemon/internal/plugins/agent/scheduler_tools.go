@@ -1,9 +1,11 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
@@ -19,15 +21,15 @@ import (
 func scheduleTools(s *scheduler.Service, readOnly bool) []core.Tool {
 	str := map[string]any{"type": "string"}
 	number := map[string]any{"type": "integer"}
-	trigger := map[string]any{"type": "object", "properties": map[string]any{
+	trigger := map[string]any{"type": "object", "description": "For once use type and at; timezone is optional and does not override at's offset. For cron put type, expression and timezone inside trigger; omit at.", "properties": map[string]any{
 		"type":       map[string]any{"type": "string", "enum": []string{"once", "cron"}},
-		"at":         map[string]any{"type": "string", "description": "RFC3339 future time for one-time execution"},
-		"expression": map[string]any{"type": "string", "description": "five-field cron expression"},
-		"timezone":   map[string]any{"type": "string", "description": "explicit IANA timezone, e.g. Asia/Shanghai"},
-	}, "required": []string{"type"}}
+		"at":         map[string]any{"type": "string", "description": "Required for once only: future absolute RFC3339 timestamp including date, seconds and UTC offset (or Z). Omit for cron."},
+		"expression": map[string]any{"type": "string", "description": "Required for cron only: five-field cron expression. Omit for once."},
+		"timezone":   map[string]any{"type": "string", "description": "Required for cron: explicit IANA timezone, e.g. Asia/Shanghai. Optional for once; at's offset determines the instant."},
+	}, "required": []string{"type"}, "additionalProperties": false}
 	definition := map[string]any{"type": "object", "properties": map[string]any{
 		"name": str, "prompt": str, "trigger": trigger, "grace_seconds": number, "timeout_seconds": number, "misfire_policy": map[string]any{"type": "string", "enum": []string{"skip", "fire_once"}}, "overlap_policy": map[string]any{"type": "string", "enum": []string{"skip"}},
-	}, "required": []string{"name", "prompt", "trigger"}}
+	}, "required": []string{"name", "prompt", "trigger"}, "additionalProperties": false}
 	type args struct {
 		Definition scheduler.Definition `json:"definition"`
 		ScheduleID string               `json:"schedule_id"`
@@ -54,8 +56,10 @@ func scheduleTools(s *scheduler.Service, readOnly bool) []core.Tool {
 					return "", err
 				}
 				var v args
-				if err = json.Unmarshal(raw, &v); err != nil {
-					return "", err
+				decoder := json.NewDecoder(bytes.NewReader(raw))
+				decoder.DisallowUnknownFields()
+				if err = decoder.Decode(&v); err != nil {
+					return "", fmt.Errorf("cron: invalid arguments: %w; at, expression and timezone belong inside definition.trigger", err)
 				}
 				if v.Definition.SessionID != "" && v.Definition.SessionID != identity.SessionID {
 					return "", errors.New("scheduler: target session must be current managed session")
@@ -72,7 +76,7 @@ func scheduleTools(s *scheduler.Service, readOnly bool) []core.Tool {
 	}
 	ref := map[string]any{"schedule_id": str, "expected_revision": number}
 	tools := []core.Tool{
-		makeTool("cron_create", "Create a one-time or recurring task in the current session, only when the user explicitly requests it. Use an explicit timezone for cron.", []string{"definition"}, map[string]any{"definition": definition}, true, func(ctx context.Context, _ string, a args) (any, error) { return s.Create(ctx, a.Definition) }),
+		makeTool("cron_create", "Create a one-time or recurring task in the current session, only when the user explicitly requests it. For once, use a future timestamp with an offset; omit expression. For cron, put expression and explicit IANA timezone inside definition.trigger.", []string{"definition"}, map[string]any{"definition": definition}, true, func(ctx context.Context, _ string, a args) (any, error) { return s.Create(ctx, a.Definition) }),
 		makeTool("cron_list", "List scheduled tasks belonging to the current session.", []string{}, map[string]any{}, false, func(_ context.Context, sid string, _ args) (any, error) { return s.List(sid) }),
 		makeTool("cron_update", "Replace a schedule's definition, with its current revision.", []string{"schedule_id", "expected_revision", "definition"}, map[string]any{"schedule_id": str, "expected_revision": number, "definition": definition}, true, func(ctx context.Context, sid string, a args) (any, error) {
 			return s.Update(ctx, sid, a.ScheduleID, a.Revision, a.Definition)

@@ -185,6 +185,10 @@ Create example:
 ```
 
 Once trigger: `{"type":"once","at":"2027-01-01T08:00:00+08:00"}`.
+A valid optional IANA timezone is accepted for a once trigger, but the absolute
+instant is determined solely by the RFC3339 timestamp; it is stored in UTC
+without redundant timezone metadata. Cron requires the expression and IANA
+timezone inside the trigger object, not at definition level.
 The server returns ID/revision/nextRunAt. Execute lists retain status and
 runId, but no duplicate prompt body. Session-attached clients receive the
 existing session/events live notification with type `cron.updated` and

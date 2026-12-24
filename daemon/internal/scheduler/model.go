@@ -151,16 +151,37 @@ func (d Definition) normalized(now time.Time) (Definition, error) {
 	}
 	switch d.Trigger.Type {
 	case "once":
-		if d.Trigger.At.IsZero() || !d.Trigger.At.After(now) || d.Trigger.Expression != "" || d.Trigger.Timezone != "" {
-			return d, errors.New("scheduler: once requires a future RFC3339 at")
+		if d.Trigger.At.IsZero() {
+			return d, fmt.Errorf("scheduler: once requires trigger.at in RFC3339 with a UTC offset; current time is %s", now.Format(time.RFC3339))
+		}
+		if d.Trigger.Expression != "" {
+			return d, errors.New("scheduler: once must not include trigger.expression")
+		}
+		// An explicit RFC3339 offset determines the absolute instant. Accept a
+		// valid descriptive IANA zone from clients/models, but never reinterpret
+		// the instant or persist redundant timezone data for a once trigger.
+		if d.Trigger.Timezone != "" {
+			if _, err := time.LoadLocation(d.Trigger.Timezone); err != nil || d.Trigger.Timezone == "Local" {
+				return d, errors.New("scheduler: invalid trigger.timezone; use an IANA timezone or omit it for once")
+			}
+		}
+		if !d.Trigger.At.After(now) {
+			return d, fmt.Errorf("scheduler: trigger.at must be in the future (at=%s, now=%s)", d.Trigger.At.Format(time.RFC3339), now.Format(time.RFC3339))
 		}
 		d.Trigger.At = d.Trigger.At.UTC()
+		d.Trigger.Timezone = ""
 		if d.GraceSeconds == 0 {
 			d.GraceSeconds = 300
 		}
 	case "cron":
-		if !d.Trigger.At.IsZero() || len(strings.Fields(d.Trigger.Expression)) != 5 || d.Trigger.Timezone == "" || d.Trigger.Timezone == "Local" || strings.ContainsAny(d.Trigger.Timezone, " \t\n") {
-			return d, errors.New("scheduler: cron requires five fields and explicit IANA timezone")
+		if !d.Trigger.At.IsZero() {
+			return d, errors.New("scheduler: cron must not include trigger.at")
+		}
+		if len(strings.Fields(d.Trigger.Expression)) != 5 {
+			return d, errors.New("scheduler: cron requires a five-field trigger.expression (minute hour day-of-month month day-of-week)")
+		}
+		if d.Trigger.Timezone == "" || d.Trigger.Timezone == "Local" || strings.ContainsAny(d.Trigger.Timezone, " \t\n") {
+			return d, errors.New("scheduler: cron requires an explicit IANA trigger.timezone")
 		}
 		if _, err := d.Trigger.next(now); err != nil {
 			return d, err

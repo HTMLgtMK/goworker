@@ -202,7 +202,9 @@ func TestSchedulerArchivePausesAndRetainsEmptyTarget(t *testing.T) {
 }
 
 type scheduleToolProvider struct {
-	calls atomic.Int32
+	calls      atomic.Int32
+	definition map[string]any
+	toolResult atomic.Value
 }
 
 func (*scheduleToolProvider) Name() string  { return "schedule-tool-test" }
@@ -212,8 +214,17 @@ func (*scheduleToolProvider) ChatStream(context.Context, *core.ChatRequest) (<-c
 }
 func (p *scheduleToolProvider) Chat(_ context.Context, req *core.ChatRequest) (*core.ChatResponse, error) {
 	if len(req.Tools) > 0 && p.calls.Add(1) == 1 {
-		raw, _ := json.Marshal(map[string]any{"definition": map[string]any{"name": "test", "prompt": "weather", "trigger": map[string]any{"type": "once", "at": time.Now().Add(time.Hour).Format(time.RFC3339)}}})
+		def := p.definition
+		if def == nil {
+			def = map[string]any{"name": "test", "prompt": "weather", "trigger": map[string]any{"type": "once", "at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "timezone": "Asia/Shanghai"}}
+		}
+		raw, _ := json.Marshal(map[string]any{"definition": def})
 		return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Role: "assistant", ToolCalls: []core.ToolCall{{ID: "tool_schedule", Type: "function", Function: core.ToolCallFunction{Name: "cron_create", Arguments: string(raw)}}}}}}}, nil
+	}
+	for _, msg := range req.Messages {
+		if msg.Role == "tool" {
+			p.toolResult.Store(msg.Content)
+		}
 	}
 	return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Role: "assistant", Content: "done"}}}}, nil
 }
@@ -258,11 +269,65 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 			t.Fatalf("tool %d = %q, want %q", i, tools[i].Name, name)
 		}
 	}
+	if list[0].Trigger.Timezone != "" || list[0].Trigger.At.Location() != time.UTC {
+		t.Fatalf("once trigger not normalized: %+v", list[0].Trigger)
+	}
 	if tools := scheduleTools(s, true); len(tools) != 1 || tools[0].Name != "cron_list" {
 		t.Fatal("unattended tools include mutations")
 	}
 	if _, err = scheduleTools(s, false)[0].Execute(context.Background(), map[string]any{}); err == nil {
 		t.Fatal("unmanaged tool invocation allowed")
+	}
+}
+
+func TestSchedulerAgentToolCronExpressionPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bad  bool
+	}{
+		{"nested expression", false}, {"misplaced expression", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			trigger := map[string]any{"type": "cron", "timezone": "Asia/Shanghai"}
+			def := map[string]any{"name": "probe-cron", "prompt": "probe", "trigger": trigger}
+			if tc.bad {
+				def["expression"] = "0 3 1 1 *"
+			} else {
+				trigger["expression"] = "0 3 1 1 *"
+			}
+			pv := &scheduleToolProvider{definition: def}
+			p := newPersistedPlugin(t, pv)
+			s := scheduler.New(t.TempDir(), p, p.SchedulerUpdated)
+			p.SetScheduler(s)
+			if err := s.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Stop()
+			sid := p.CurrentSessionID()
+			h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("schedule probe")}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
+				return hitl.Decision{Type: hitl.DecisionApprove, InterruptID: req.ID}
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if res, err := h.Wait(ctx); err != nil || res.State != runtimeagent.RunCompleted {
+				t.Fatal(res, err)
+			}
+			list, err := s.List(sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, _ := pv.toolResult.Load().(string)
+			if tc.bad {
+				if len(list) != 0 || !strings.Contains(result, `unknown field "expression"`) || !strings.Contains(result, "definition.trigger") {
+					t.Fatalf("list=%+v tool result=%q", list, result)
+				}
+			} else if len(list) != 1 || list[0].Trigger.Expression != "0 3 1 1 *" {
+				t.Fatalf("list=%+v tool result=%q", list, result)
+			}
+		})
 	}
 }
 
