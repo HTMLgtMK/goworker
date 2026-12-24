@@ -13,6 +13,17 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/scheduler"
 )
 
+const inputSourceScheduled = "scheduled"
+
+// scheduledInputMetadata is the only scheduler-to-input correlation mapping.
+// The source and both IDs come from the durable execution, not from a client.
+func scheduledInputMetadata(e scheduler.Execution) (core.InputMetadata, error) {
+	if e.ScheduleID == "" || e.ID == "" {
+		return core.InputMetadata{}, fmt.Errorf("scheduler: incomplete execution identity")
+	}
+	return core.InputMetadata{Source: inputSourceScheduled, SourceID: e.ScheduleID, RequestID: e.ID}, nil
+}
+
 var _ scheduler.RunExecutor = (*AgentPlugin)(nil)
 
 func (p *AgentPlugin) SchedulerPersistenceAvailable() bool { return p.repo != nil && p.control != nil }
@@ -112,6 +123,10 @@ func (p *AgentPlugin) Submit(ctx context.Context, e scheduler.Execution) (schedu
 		return nil, errAgentStopping
 	}
 	defer p.inFlight.exit()
+	metadata, err := scheduledInputMetadata(e)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", scheduler.ErrRejected, err)
+	}
 	_, release, err := p.retainScheduledSession(ctx, e.SessionID, false)
 	if err != nil {
 		return nil, err
@@ -122,12 +137,19 @@ func (p *AgentPlugin) Submit(ctx context.Context, e scheduler.Execution) (schedu
 	}
 	// No ToolSource means no stale connection-scoped/device tools. Android also
 	// retains its existing suppression of native default host tools.
-	req := runtimeagent.RunRequest{Input: core.AgentInput{
-		Metadata: core.InputMetadata{Source: session.InputSourceScheduled, SourceID: e.ScheduleID, RequestID: e.ID},
-		Content:  []core.ContentBlock{core.TextBlock(e.Prompt)},
-	},
-		ToolOptions: runtimeagent.ToolCollectionOptions{DisableDefaultTools: e.HostDefaultsDisabled || runtime.GOOS == "android"}}
-	h, err := p.StartRunSync(e.SessionID, req, runtimeagent.RunCallbacks{})
+	req := runtimeagent.RunRequest{
+		Input: core.AgentInput{
+			Metadata: metadata,
+			Content:  []core.ContentBlock{core.TextBlock(e.Prompt)},
+		},
+		RequirePersistentJournal: true,
+		PublishInputOnStart:      true,
+		ToolOptions: runtimeagent.ToolCollectionOptions{
+			Unattended:          true,
+			DisableDefaultTools: e.HostDefaultsDisabled || runtime.GOOS == "android",
+		},
+	}
+	h, err := p.SubmitRun(e.SessionID, req, runtimeagent.RunCallbacks{})
 	if err != nil {
 		release()
 		if errors.Is(err, runtimeagent.ErrRunActive) || errors.Is(err, runtimeagent.ErrTooManyPending) || errors.Is(err, runtimeagent.ErrSessionRetired) {
@@ -145,6 +167,10 @@ func (p *AgentPlugin) Recover(ctx context.Context, e scheduler.Execution) (strin
 		return "", scheduler.RunResult{}, errAgentStopping
 	}
 	defer p.inFlight.exit()
+	metadata, err := scheduledInputMetadata(e)
+	if err != nil {
+		return "", scheduler.RunResult{}, err
+	}
 	rt, release, err := p.retainScheduledSession(ctx, e.SessionID, true)
 	if err != nil {
 		return "", scheduler.RunResult{}, err
@@ -154,7 +180,7 @@ func (p *AgentPlugin) Recover(ctx context.Context, e scheduler.Execution) (strin
 	if store == nil {
 		return "", scheduler.RunResult{}, scheduler.ErrTargetUnavailable
 	}
-	last, found, err := store.FindScheduledRun(e.ID)
+	last, found, err := store.FindRunByInputMetadata(metadata)
 	if err != nil {
 		return "", scheduler.RunResult{}, err
 	}

@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -823,8 +824,8 @@ func TestReadEventsFiltersBySessionID(t *testing.T) {
 	}
 }
 
-// Recover occurrences from both the unified journal and pre-refactor records.
-func TestFindScheduledRunInputMetadataCompatibility(t *testing.T) {
+// A generic lookup must compare the entire input origin, not merely the request ID.
+func TestFindRunByInputMetadata(t *testing.T) {
 	ctx := context.Background()
 	repo, err := OpenRepository(tempDir(t))
 	if err != nil {
@@ -836,27 +837,42 @@ func TestFindScheduledRunInputMetadataCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	journal := NewRunJournalStore(repo, store)
-	cases := []RunStateRecord{
-		{RunID: "run-9000-1", InputMetadata: &core.InputMetadata{Source: InputSourceScheduled, SourceID: "schedule-new", RequestID: "new"}},
-		{RunID: "run-9000-2", Scheduled: &ScheduledOrigin{ScheduleID: "schedule-old", ExecutionID: "legacy"}},
-		{RunID: "run-9000-3", InputMetadata: &core.InputMetadata{Source: core.InputSourceUser, RequestID: "user"}},
+	origins := []core.InputMetadata{
+		{Source: "event", SourceID: "source-a", RequestID: "request"},
+		{Source: "event", SourceID: "source-b", RequestID: "request"},
+		{Source: core.InputSourceUser, RequestID: "request"},
+		{Source: "webhook", SourceID: "source-a", RequestID: "request"},
 	}
-	for _, record := range cases {
-		record.Kind, record.SessionID, record.State, record.At = "state", store.SessionID(), "queued", time.Now()
-		if err := journal.AppendState(record); err != nil {
+	appendRun := func(id string, metadata core.InputMetadata) {
+		t.Helper()
+		queued := RunStateRecord{Kind: "state", SessionID: store.SessionID(), RunID: id, State: "queued", At: time.Now(), InputMetadata: &metadata}
+		if err := journal.AppendState(queued); err != nil {
 			t.Fatal(err)
 		}
-		if err := journal.AppendState(RunStateRecord{Kind: "state", SessionID: store.SessionID(), RunID: record.RunID, State: "completed", At: time.Now()}); err != nil {
+		if err := journal.AppendState(RunStateRecord{Kind: "state", SessionID: store.SessionID(), RunID: id, State: "completed", At: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for occurrence, wantRunID := range map[string]string{"new": "run-9000-1", "legacy": "run-9000-2"} {
-		record, found, err := journal.FindScheduledRun(occurrence)
-		if err != nil || !found || record.RunID != wantRunID || record.State != "completed" {
-			t.Fatalf("occurrence %s: %+v, %v, %v", occurrence, record, found, err)
+	for i, metadata := range origins {
+		appendRun(fmt.Sprintf("run-9000-%d", i+1), metadata)
+	}
+	for i, metadata := range origins {
+		id := fmt.Sprintf("run-9000-%d", i+1)
+		record, found, err := journal.FindRunByInputMetadata(metadata)
+		if err != nil || !found || record.RunID != id || record.State != "completed" {
+			t.Fatalf("lookup %+v: %+v, %v, %v", metadata, record, found, err)
 		}
 	}
-	if _, found, err := journal.FindScheduledRun("user"); err != nil || found {
-		t.Fatalf("user request matched scheduled occurrence: %v, %v", found, err)
+	if _, found, err := journal.FindRunByInputMetadata(core.InputMetadata{Source: "event", SourceID: "missing", RequestID: "request"}); err != nil || found {
+		t.Fatalf("unexpected correlation: %v, %v", found, err)
+	}
+	for _, invalid := range []core.InputMetadata{{Source: "event"}, {RequestID: "request"}} {
+		if _, found, err := journal.FindRunByInputMetadata(invalid); err == nil || found {
+			t.Fatalf("uncorrelated lookup accepted: %+v", invalid)
+		}
+	}
+	appendRun("run-9000-5", origins[0])
+	if _, found, err := journal.FindRunByInputMetadata(origins[0]); err == nil || found {
+		t.Fatalf("ambiguous correlation accepted: %v, %v", found, err)
 	}
 }

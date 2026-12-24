@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/tinguo/goworker/ai-core/core"
 )
 
 // RunJournalStore aggregates per-run state and event journals for one session. It
@@ -220,12 +222,13 @@ func (s *RunJournalStore) walkEventRecords(visit func(rec EventRecord)) error {
 	return nil
 }
 
-// FindScheduledRun resolves the immutable occurrence correlation in queued records
-// and returns the latest state from the same journal file. Missing/corrupt state
-// is never interpreted by the scheduler as permission to rerun.
-func (s *RunJournalStore) FindScheduledRun(executionID string) (RunStateRecord, bool, error) {
-	if executionID == "" {
-		return RunStateRecord{}, false, fmt.Errorf("session: empty execution id")
+// FindRunByInputMetadata matches the complete origin of a durably admitted
+// input in this session and returns that Run's latest state. A RequestID is
+// required to avoid ambiguously looking up ordinary uncorrelated inputs.
+// Missing or duplicate correlation cannot prove a unique acceptance.
+func (s *RunJournalStore) FindRunByInputMetadata(metadata core.InputMetadata) (RunStateRecord, bool, error) {
+	if metadata.Source == "" || metadata.RequestID == "" {
+		return RunStateRecord{}, false, fmt.Errorf("session: input lookup requires source and request id")
 	}
 	dir := filepath.Join(s.st.dir, "runs")
 	entries, err := os.ReadDir(dir)
@@ -250,14 +253,14 @@ func (s *RunJournalStore) FindScheduledRun(executionID string) (RunStateRecord, 
 			if r.Kind != stateKind {
 				continue
 			}
-			if origin := r.ScheduledOrigin(); origin != nil && origin.ExecutionID == executionID {
+			if r.State == "queued" && r.InputMetadata != nil && *r.InputMetadata == metadata {
 				matched = true
 			}
 			last = r
 		}
 		if matched {
 			if found.RunID != "" {
-				return RunStateRecord{}, false, fmt.Errorf("session: duplicate scheduled execution correlation")
+				return RunStateRecord{}, false, fmt.Errorf("session: duplicate input correlation")
 			}
 			found = last
 		}

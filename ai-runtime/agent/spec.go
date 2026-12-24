@@ -19,6 +19,12 @@ import (
 
 type RunRequest struct {
 	Input core.AgentInput
+	// RequirePersistentJournal opts into durable admission even on runtimes
+	// with optional persistence. No accepted handle is returned without it.
+	RequirePersistentJournal bool
+	// PublishInputOnStart includes the input's text projection in run.started.
+	// Hosts use it for externally initiated inputs not already displayed by a client.
+	PublishInputOnStart bool
 	// Config is captured when a run is accepted; callers normally leave it nil.
 	Config *runtimeconfig.Config
 	// ToolOptions controls runtime default-tool collection for this run. The zero value

@@ -20,30 +20,9 @@ import (
 
 // RunStateRecord is a persisted run-state entry. State is a string to avoid an
 // import cycle with agent; StateInterrupted is specific to recovery.
-const (
-	ScheduledOriginMetadataKey = "x-goworker.schedule" // legacy history / stable ACP wire field
-	InputSourceScheduled       = "scheduled"
-)
-
-// ScheduledOrigin is host-issued correlation for an accepted scheduled Run.
-// It is not a permission or a caller-supplied ACP identity.
-type ScheduledOrigin struct {
-	ScheduleID  string `json:"schedule_id"`
-	ExecutionID string `json:"execution_id"`
-}
-
-// ScheduledOriginForMetadata projects a generic input origin to the existing
-// scheduler recovery and wire correlation. Old stored records remain readable.
-func ScheduledOriginForMetadata(meta core.InputMetadata) *ScheduledOrigin {
-	if meta.Source != InputSourceScheduled {
-		return nil
-	}
-	return &ScheduledOrigin{ScheduleID: meta.SourceID, ExecutionID: meta.RequestID}
-}
-
 type RunStateRecord struct {
+	// InputMetadata is captured once in the durable queued admission record.
 	InputMetadata *core.InputMetadata `json:"input_metadata,omitempty"`
-	Scheduled     *ScheduledOrigin    `json:"scheduled,omitempty"`
 	Kind          string              `json:"kind"`       // 恒 "state"
 	SessionID     string              `json:"session_id"` // 诊断字段（Archive 换 id 后的归属可辨）
 	RunID         string              `json:"run_id"`
@@ -51,14 +30,6 @@ type RunStateRecord struct {
 	Err           string              `json:"err,omitempty"`
 	Persisted     bool                `json:"persisted,omitempty"`
 	At            time.Time           `json:"at"`
-}
-
-// ScheduledOrigin resolves current and legacy run journals.
-func (r RunStateRecord) ScheduledOrigin() *ScheduledOrigin {
-	if r.InputMetadata != nil {
-		return ScheduledOriginForMetadata(*r.InputMetadata)
-	}
-	return r.Scheduled
 }
 
 // stateKind 是 RunStateRecord 的 kind 值。恢复扫描只认 kind=="state" 的记录

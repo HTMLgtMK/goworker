@@ -41,3 +41,20 @@ func TestAgentInputRejectsUnsupportedContentWithoutPartialText(t *testing.T) {
 		t.Fatalf("partial prompt: %q, %v", text, err)
 	}
 }
+
+func TestMessageInputMetadataExcludedFromModelJSON(t *testing.T) {
+	message := Message{Role: "user", Content: "prompt"}
+	baseline := EstimateTokens([]Message{message})
+	message.InputMetadata = &InputMetadata{Source: "event", SourceID: "source", RequestID: "request"}
+	data, err := json.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || fields["input_metadata"] != nil || fields["custom"] != nil {
+		t.Fatalf("host metadata leaked into model message JSON: %s", data)
+	}
+	if got := EstimateTokens([]Message{message}); got != baseline {
+		t.Fatalf("host metadata changed token estimate: %d vs %d", got, baseline)
+	}
+}

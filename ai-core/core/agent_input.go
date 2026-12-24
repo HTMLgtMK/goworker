@@ -24,10 +24,6 @@ type InputMetadata struct {
 
 const InputSourceUser = "user"
 
-// InputMetadataKey is the provider-independent provenance on the stored user
-// Message. Providers continue to choose their own wire representation.
-const InputMetadataKey = "x-goworker.input"
-
 type ContentBlockType string
 
 const ContentBlockText ContentBlockType = "text"

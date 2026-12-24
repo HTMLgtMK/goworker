@@ -1,11 +1,9 @@
 package agent
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/tinguo/goworker/ai-core/core"
-	"github.com/tinguo/goworker/ai-runtime/session"
 )
 
 func TestStartRunSnapshotsInputBeforeQueuedExecution(t *testing.T) {
@@ -37,9 +35,8 @@ func TestStartRunSnapshotsInputBeforeQueuedExecution(t *testing.T) {
 		if msg.Role != "user" {
 			continue
 		}
-		var meta core.InputMetadata
-		if err := json.Unmarshal(msg.Custom[core.InputMetadataKey], &meta); err != nil || msg.Content != "original\nsecond" || meta.Source != core.InputSourceUser {
-			t.Fatalf("mutated input: %+v, metadata %+v, err %v", msg, meta, err)
+		if msg.InputMetadata == nil || msg.Content != "original\nsecond" || msg.InputMetadata.Source != core.InputSourceUser || msg.Custom != nil {
+			t.Fatalf("mutated input: %+v, metadata %+v", msg, msg.InputMetadata)
 		}
 		return
 	}
@@ -52,14 +49,20 @@ func TestStartRunRejectsInvalidInputBeforeAdmission(t *testing.T) {
 	_, _, _ = newSupRuntime(t, m, "session", "reply", false)
 	unsupported := core.TextInput("partial")
 	unsupported.Content = append(unsupported.Content, core.ContentBlock{Type: "image"})
-	incomplete := core.TextInput("scheduled")
-	incomplete.Metadata.Source = session.InputSourceScheduled
-	for _, input := range []core.AgentInput{unsupported, incomplete} {
-		if _, err := m.StartRun("session", RunRequest{Input: input}, RunCallbacks{}); err == nil {
-			t.Fatal("invalid input accepted")
+	for _, req := range []RunRequest{
+		{Input: unsupported},
+		{Input: core.TextInput("durable"), RequirePersistentJournal: true},
+	} {
+		if _, err := m.StartRun("session", req, RunCallbacks{}); err == nil {
+			t.Fatal("invalid submission accepted")
 		}
 		if m.Get("session").Active() != nil {
-			t.Fatal("invalid input reserved session")
+			t.Fatal("invalid submission reserved session")
 		}
 	}
+	h, err := m.StartRun("session", RunRequest{Input: core.TextInput("valid")}, RunCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitHandle(t, h)
 }

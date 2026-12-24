@@ -22,7 +22,7 @@ func TestSchedulerRunsInSpecifiedReleasedSession(t *testing.T) {
 	ctx := context.Background()
 	p := newPersistedPlugin(t, fixedProvider{content: "scheduled answer"})
 	target := p.CurrentSessionID()
-	first, err := p.StartRunSync(target, runtimeagent.RunRequest{Input: core.TextInput("previous conversation")}, runtimeagent.RunCallbacks{})
+	first, err := p.SubmitRun(target, runtimeagent.RunRequest{Input: core.TextInput("previous conversation")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,24 +85,49 @@ func TestSchedulerRunsInSpecifiedReleasedSession(t *testing.T) {
 			prior = true
 		}
 		if u.Content.Text == "scheduled prompt" {
-			var raw struct {
-				Meta map[string]json.RawMessage `json:"_meta"`
-			}
-			if err = json.Unmarshal(u.Raw, &raw); err != nil {
-				t.Fatal(err)
-			}
-			var origin session.ScheduledOrigin
-			if err = json.Unmarshal(raw.Meta[session.ScheduledOriginMetadataKey], &origin); err != nil {
-				t.Fatal(err)
-			}
-			if origin.ExecutionID != execution.ID || origin.ScheduleID != v.ID {
-				t.Fatal(origin)
+			if u.InputMetadata == nil || *u.InputMetadata != (core.InputMetadata{Source: inputSourceScheduled, SourceID: v.ID, RequestID: execution.ID}) || len(u.Raw) != 0 {
+				t.Fatalf("unexpected domain replay metadata: %+v", u)
 			}
 			scheduled = true
 		}
 	}
 	if !prior || !scheduled {
 		t.Fatalf("history lost prior=%v scheduled=%v", prior, scheduled)
+	}
+	// Scheduled and interactive start events use the same input metadata field;
+	// only the adapter-published autonomous input contains the prompt text.
+	journal := p.sessionJournalStore(p.manager.Get(target))
+	events, err := journal.ReadEvents(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started, interactive bool
+	for _, event := range events {
+		if event.Type != session.EventRunStarted {
+			continue
+		}
+		var payload struct {
+			InputMetadata core.InputMetadata `json:"input_metadata"`
+			Input         *string            `json:"input"`
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		switch event.RunID {
+		case execution.RunID:
+			if payload.InputMetadata != (core.InputMetadata{Source: inputSourceScheduled, SourceID: v.ID, RequestID: execution.ID}) || payload.Input == nil || *payload.Input != "scheduled prompt" {
+				t.Fatalf("scheduled start payload: %s", event.Payload)
+			}
+			started = true
+		case first.RunID:
+			if payload.InputMetadata.Source != core.InputSourceUser || payload.Input != nil {
+				t.Fatalf("interactive start payload: %s", event.Payload)
+			}
+			interactive = true
+		}
+	}
+	if !started || !interactive {
+		t.Fatalf("start events missing: scheduled=%v interactive=%v", started, interactive)
 	}
 	runID, res, err := p.Recover(ctx, execution)
 	if err != nil || runID != execution.RunID || res.State != scheduler.Completed {
@@ -123,7 +148,7 @@ func TestScheduledAdmissionRespectsActiveSession(t *testing.T) {
 	pv := &gatedProvider{started: make(chan struct{}), release: make(chan struct{})}
 	p := newPersistedPlugin(t, pv)
 	sid := p.CurrentSessionID()
-	h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("foreground")}, runtimeagent.RunCallbacks{})
+	h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("foreground")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +228,7 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 	defer s.Stop()
 	sid := p.CurrentSessionID()
 	var approvals atomic.Int32
-	h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("schedule weather tomorrow")}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
+	h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("schedule weather tomorrow")}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
 		if req.ToolName != "schedule_create" || !req.ForceHITL {
 			t.Errorf("unexpected approval: %+v", req)
 			return hitl.Decision{Type: hitl.DecisionReject, InterruptID: req.ID}
@@ -231,28 +256,23 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 	}
 }
 
-func TestScheduledHistoryReplayCurrentAndLegacyInputMetadata(t *testing.T) {
-	metadata := core.InputMetadata{Source: session.InputSourceScheduled, SourceID: "sched", RequestID: "exec"}
-	origin := session.ScheduledOrigin{ScheduleID: "sched", ExecutionID: "exec"}
-	current, _ := json.Marshal(metadata)
-	legacy, _ := json.Marshal(origin)
-	for _, custom := range []map[string]json.RawMessage{
-		{core.InputMetadataKey: current},
-		{session.ScheduledOriginMetadataKey: legacy},
+func TestHistoryReplayGenericInputMetadata(t *testing.T) {
+	for _, metadata := range []core.InputMetadata{
+		{Source: inputSourceScheduled, SourceID: "sched", RequestID: "exec"},
+		{Source: core.InputSourceUser, RequestID: "client-request"},
+		{Source: "event", SourceID: "source", RequestID: "event-request"},
 	} {
-		updates := roundUpdates([]core.Message{{Role: "user", Content: "prompt", Custom: custom}})
-		if len(updates) != 1 {
-			t.Fatalf("updates: %+v", updates)
+		updates := roundUpdates([]core.Message{{Role: "user", Content: "prompt", InputMetadata: &metadata}})
+		if len(updates) != 1 || updates[0].InputMetadata == nil || *updates[0].InputMetadata != metadata || updates[0].Content.Text != "prompt" || len(updates[0].Raw) != 0 {
+			t.Fatalf("domain updates: %+v", updates)
 		}
-		var raw struct {
-			Meta map[string]json.RawMessage `json:"_meta"`
-		}
-		if err := json.Unmarshal(updates[0].Raw, &raw); err != nil {
-			t.Fatal(err)
-		}
-		var got session.ScheduledOrigin
-		if err := json.Unmarshal(raw.Meta[session.ScheduledOriginMetadataKey], &got); err != nil || got != origin || updates[0].Content.Text != "prompt" {
-			t.Fatalf("origin %+v, %v", got, err)
+	}
+}
+
+func TestSchedulerInputMetadataRequiresCompleteIdentity(t *testing.T) {
+	for _, e := range []scheduler.Execution{{}, {ScheduleID: "sched"}, {ID: "exec"}} {
+		if _, err := scheduledInputMetadata(e); err == nil {
+			t.Fatalf("accepted ambiguous occurrence: %+v", e)
 		}
 	}
 }

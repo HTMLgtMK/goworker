@@ -190,11 +190,11 @@ func (p *AgentPlugin) StartRun(sessionID, connectionID, input, requestID string,
 	return runID, state, err
 }
 
-func (p *AgentPlugin) StartRunSync(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error) {
+func (p *AgentPlugin) SubmitRun(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error) {
 	if err := p.requireWritableSessionWorkspace(sessionID); err != nil {
 		return runtimeagent.RunHandle{}, err
 	}
-	h, err := p.control.StartRunSync(sessionID, req, cb)
+	h, err := p.control.SubmitRun(sessionID, req, cb)
 	if errors.Is(err, runtimeagent.ErrSessionArchived) {
 		return runtimeagent.RunHandle{}, fmt.Errorf("agent: session %q is archived and read-only", sessionID)
 	}

@@ -7,7 +7,7 @@ import (
 )
 
 type InternalRunner interface {
-	StartRunSync(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error)
+	SubmitRun(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error)
 	CancelRunSync(sessionID, runID string) error
 }
 
@@ -65,7 +65,9 @@ func (s *Service) StartRun(sessionID, clientID, requestID string, req runtimeage
 	return runID, state, nil
 }
 
-func (s *Service) StartRunSync(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error) {
+// SubmitRun is the host-only submission entry point. It returns on admission;
+// the caller may wait on the handle or let the Run continue in the background.
+func (s *Service) SubmitRun(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error) {
 	rt := s.route(sessionID)
 	if rt == nil {
 		return runtimeagent.RunHandle{}, sessionNotFoundErr(sessionID)

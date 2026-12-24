@@ -70,8 +70,8 @@ func waitRunStatusCompleted(t *testing.T, p *AgentPlugin, sid, runID string) {
 	}
 }
 
-// TestSyncRunSurvivesSubmitterExit:提交方 goroutine 在 StartRunSync 返回后直接
-// 退出、不 Wait(模拟断连——StartRunSync 无 ctx 参数,API 形状即保证调用方 ctx
+// TestSyncRunSurvivesSubmitterExit:提交方 goroutine 在 SubmitRun 返回后直接
+// 退出、不 Wait(模拟断连——SubmitRun 无 ctx 参数,API 形状即保证调用方 ctx
 // 不成 run 父,宿主 ctx 是 runCtx 的唯一父);Run 照常执行至终态并持久化,
 // RunStatus 的观测面(active 分支 → journal 权威分支)全程可用。
 func TestSyncRunSurvivesSubmitterExit(t *testing.T) {
@@ -81,11 +81,11 @@ func TestSyncRunSurvivesSubmitterExit(t *testing.T) {
 
 	out := make(chan runtimeagent.RunHandle, 1)
 	go func() {
-		h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("q-sync")}, runtimeagent.RunCallbacks{
+		h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("q-sync")}, runtimeagent.RunCallbacks{
 			Write: func(string) {},
 		})
 		if err != nil {
-			t.Errorf("StartRunSync: %v", err)
+			t.Errorf("SubmitRun: %v", err)
 			out <- runtimeagent.RunHandle{}
 			return
 		}
@@ -96,10 +96,10 @@ func TestSyncRunSurvivesSubmitterExit(t *testing.T) {
 	select {
 	case h = <-out:
 	case <-time.After(5 * time.Second):
-		t.Fatal("StartRunSync did not return in time")
+		t.Fatal("SubmitRun did not return in time")
 	}
 	if h.RunID == "" {
-		t.Fatal("StartRunSync returned empty run id")
+		t.Fatal("SubmitRun returned empty run id")
 	}
 
 	<-gated.started // run 真实开工(execute 已推进 running)
@@ -269,7 +269,7 @@ func TestHandleAgentBusyRejectedWhileRunInFlight(t *testing.T) {
 
 // stubRouter 是 CancelRunSync 故障注入的确定性接缝(SessionRouter 窄接口的测试
 // 替身):Service 在 handleAgent 启动前就固定使用它，测试只在线程安全地切换路由
-// 模式。normal 模式保证 StartRunSync 走真实路由；miss 模式让取消路由失败；
+// 模式。normal 模式保证 SubmitRun 走真实路由；miss 模式让取消路由失败；
 // barrier 模式在取消路由点挂起，给测试制造完成竞争窗口。
 type stubRouterMode uint8
 
@@ -438,7 +438,7 @@ func TestHandleAgentCancelUnexpectedErrorPropagates(t *testing.T) {
 	reqCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Service/router 在 handleAgent 启动前固定，避免运行中替换 p.control 形成
-	// 脆弱的字段发布契约；路由先保持 normal，待 StartRunSync 已经正常开工后
+	// 脆弱的字段发布契约；路由先保持 normal，待 SubmitRun 已经正常开工后
 	// 再切到 miss 只影响取消路径。
 	router := &stubRouter{real: p}
 	p.control = agentcontrol.NewService(p.manager, router, p)
@@ -461,7 +461,7 @@ func TestHandleAgentCancelUnexpectedErrorPropagates(t *testing.T) {
 	}
 	runID := run.ID
 
-	// StartRunSync 已经走过 stable normal router；这里只切换取消路由模式。
+	// SubmitRun 已经走过 stable normal router；这里只切换取消路由模式。
 	router.setMode(stubRouterMiss)
 	cancel()
 	select {
@@ -508,7 +508,7 @@ func TestHandleAgentCancelRunNotFoundRaceReadsRealTerminalState(t *testing.T) {
 
 	reqCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// 固定同一个 Service；StartRunSync 先用 normal 路由，取消路径再切到 barrier。
+	// 固定同一个 Service；SubmitRun 先用 normal 路由，取消路径再切到 barrier。
 	router := &stubRouter{real: p, entered: make(chan struct{}), proceed: make(chan struct{})}
 	p.control = agentcontrol.NewService(p.manager, router, p)
 	done := make(chan error, 1)
@@ -530,7 +530,7 @@ func TestHandleAgentCancelRunNotFoundRaceReadsRealTerminalState(t *testing.T) {
 	}
 	runID := run.ID
 
-	// StartRunSync 已经正常开工；只切换取消路径的 barrier 模式。
+	// SubmitRun 已经正常开工；只切换取消路径的 barrier 模式。
 	router.setMode(stubRouterBarrier)
 
 	cancel() // Wait(reqCtx) → Canceled → CancelRunSync → RouteSession 挂起

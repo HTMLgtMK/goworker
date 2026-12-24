@@ -4,7 +4,6 @@
 package service
 
 import (
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -410,21 +409,8 @@ func roundUpdates(round []core.Message) []model.SessionUpdate {
 				Kind:    model.SessionUpdateUserMessageChunk,
 				Content: &model.SessionContent{Type: "text", Text: msg.Content},
 			}
-			// New history stores generic input provenance. Translate to the existing
-			// ACP scheduled source field; keep old stored histories readable.
-			raw := msg.Custom[session.ScheduledOriginMetadataKey]
-			if data := msg.Custom[core.InputMetadataKey]; len(data) > 0 {
-				var metadata core.InputMetadata
-				raw = nil
-				if json.Unmarshal(data, &metadata) == nil {
-					if origin := session.ScheduledOriginForMetadata(metadata); origin != nil {
-						raw, _ = json.Marshal(origin)
-					}
-				}
-			}
-			if len(raw) > 0 && json.Valid(raw) {
-				update.Raw, _ = json.Marshal(map[string]any{"sessionUpdate": update.Kind, "content": map[string]any{"type": "text", "text": msg.Content}, "_meta": map[string]any{session.ScheduledOriginMetadataKey: json.RawMessage(raw), "source": session.InputSourceScheduled}})
-			}
+			// Keep input provenance typed until the ACP transport projects it.
+			update.InputMetadata = msg.InputMetadata
 			out = append(out, update)
 		case "assistant":
 			// thinking 先于 tools/正文：对应实时流里思考块的位置，重放后

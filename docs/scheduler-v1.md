@@ -58,12 +58,20 @@ Agent Tools / ACP schedule methods
   executing; it is not a transport connection, device capability, control
   lease, or approval grant. Do not reload an already active runtime.
 - Session history remains the model's context. Source metadata is durably stored
-  on the user message under `custom["x-goworker.input"]`; queued journals store
-  generic `input_metadata`. ACP history replay preserves the existing
-  `_meta["x-goworker.schedule"]` wire shape, and legacy stored records are read
-  compatibly. It is not appended to prompt content. A
-  `run.started` event carries `source: scheduled`, `schedule_id`,
-  `execution_id`, and the input text for the attached frontend.
+  on the user message as first-class `Message.InputMetadata`; History and
+  queued Run Journal records both persist the same `input_metadata` type.
+  Compaction copies that field into retained messages. The metadata is not
+  serialized as model input or stored in Provider Custom. Both scheduled and
+  user history replay expose `_meta["x-goworker.input"]` containing the same
+  metadata at the ACP transport boundary. The generic
+  `run.started` payload contains `input_metadata` (source/source_id/request_id);
+  the Scheduler adapter opts into publishing the input text using
+  `PublishInputOnStart`. Scheduler correlation is expressed as
+  `{source:"scheduled",source_id:<schedule ID>,request_id:<execution ID>}`.
+  Journal recovery uses `FindRunByInputMetadata` with the complete origin;
+  the adapter alone maps Scheduler identities to that metadata and requests
+  durable admission and unattended tools. No legacy Scheduler journal format
+  or Scheduler-specific runtime branches remain.
 
 ## Schedule / Execution
 

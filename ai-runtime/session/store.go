@@ -427,6 +427,7 @@ func (s *Store) Compact(coveredFrom, coveredTo, summary string) error {
 			orig.Msg.ToolCalls, orig.Msg.ToolCallID, origID, now)
 		cloneRec.Msg.Thinking = orig.Msg.Thinking
 		cloneRec.Msg.Custom = orig.Msg.Custom
+		cloneRec.Msg.InputMetadata = cloneInputMetadata(orig.Msg.InputMetadata)
 		if err := s.appendRecord(cloneRec); err != nil {
 			return fmt.Errorf("session: append clone %s: %w", cloneID, err)
 		}

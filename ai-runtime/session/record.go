@@ -29,16 +29,17 @@ const (
 
 // msgFields 真实消息（含 compact 时的保留段副本）。
 type msgFields struct {
-	ID         string                     `json:"id,omitempty"`
-	Parent     string                     `json:"parent,omitempty"`
-	Role       string                     `json:"role,omitempty"`
-	Content    string                     `json:"content,omitempty"`
-	ToolCalls  []core.ToolCall            `json:"tool_calls,omitempty"`
-	ToolCallID string                     `json:"tool_call_id,omitempty"`
-	Thinking   string                     `json:"thinking,omitempty"`
-	Custom     map[string]json.RawMessage `json:"custom,omitempty"`
-	CloneOf    string                     `json:"clone_of,omitempty"` // 副本标记：从哪个原消息复制而来
-	CreatedAt  time.Time                  `json:"created_at"`
+	ID            string                     `json:"id,omitempty"`
+	Parent        string                     `json:"parent,omitempty"`
+	Role          string                     `json:"role,omitempty"`
+	Content       string                     `json:"content,omitempty"`
+	ToolCalls     []core.ToolCall            `json:"tool_calls,omitempty"`
+	ToolCallID    string                     `json:"tool_call_id,omitempty"`
+	Thinking      string                     `json:"thinking,omitempty"`
+	Custom        map[string]json.RawMessage `json:"custom,omitempty"`
+	InputMetadata *core.InputMetadata        `json:"input_metadata,omitempty"`
+	CloneOf       string                     `json:"clone_of,omitempty"` // 副本标记：从哪个原消息复制而来
+	CreatedAt     time.Time                  `json:"created_at"`
 }
 
 // compactFields 摘要节点。
@@ -281,45 +282,46 @@ func (r Record) Created() time.Time {
 // record_format_test.go guards against silently lost fields, kinds, or timestamps.
 func (r Record) MarshalJSON() ([]byte, error) {
 	type flat struct {
-		Kind         string                     `json:"kind"`
-		ID           string                     `json:"id,omitempty"`
-		Parent       string                     `json:"parent,omitempty"`
-		Summary      string                     `json:"summary,omitempty"`
-		Role         string                     `json:"role,omitempty"`
-		Content      string                     `json:"content,omitempty"`
-		ToolCalls    []core.ToolCall            `json:"tool_calls,omitempty"`
-		ToolCallID   string                     `json:"tool_call_id,omitempty"`
-		Thinking     string                     `json:"thinking,omitempty"`
-		Custom       map[string]json.RawMessage `json:"custom,omitempty"`
-		CoveredFrom  string                     `json:"covered_from,omitempty"`
-		CoveredTo    string                     `json:"covered_to,omitempty"`
-		CloneOf      string                     `json:"clone_of,omitempty"`
-		Tail         string                     `json:"tail,omitempty"`
-		At           string                     `json:"at,omitempty"`
-		Preview      string                     `json:"preview,omitempty"`
-		MsgID        string                     `json:"msg_id,omitempty"`
-		SessionID    string                     `json:"session_id,omitempty"`
-		Metadata     map[string]string          `json:"metadata,omitempty"`
-		UpdatedAt    *time.Time                 `json:"updated_at,omitempty"`
-		Path         string                     `json:"path,omitempty"`
-		Title        string                     `json:"title,omitempty"`
-		TitleVersion uint64                     `json:"titleVersion,omitempty"`
-		Text         string                     `json:"text,omitempty"`
-		Suggestions  []string                   `json:"suggestions,omitempty"`
-		GeneratedAt  *time.Time                 `json:"generated_at,omitempty"`
-		Source       string                     `json:"source,omitempty"`
-		Version      uint16                     `json:"version,omitempty"`
-		Revision     uint64                     `json:"revision,omitempty"`
-		ApprovalMode ApprovalMode               `json:"approval_mode,omitempty"`
-		Action       string                     `json:"action,omitempty"`
-		RuleID       string                     `json:"rule_id,omitempty"`
-		ToolID       string                     `json:"tool_id,omitempty"`
-		Scope        json.RawMessage            `json:"scope,omitempty"`
-		Risk         string                     `json:"risk,omitempty"`
-		Effects      []string                   `json:"effects,omitempty"`
-		Origin       string                     `json:"origin,omitempty"`
-		SourceRuleID string                     `json:"source_rule_id,omitempty"`
-		CreatedAt    time.Time                  `json:"created_at"`
+		Kind          string                     `json:"kind"`
+		ID            string                     `json:"id,omitempty"`
+		Parent        string                     `json:"parent,omitempty"`
+		Summary       string                     `json:"summary,omitempty"`
+		Role          string                     `json:"role,omitempty"`
+		Content       string                     `json:"content,omitempty"`
+		ToolCalls     []core.ToolCall            `json:"tool_calls,omitempty"`
+		ToolCallID    string                     `json:"tool_call_id,omitempty"`
+		Thinking      string                     `json:"thinking,omitempty"`
+		Custom        map[string]json.RawMessage `json:"custom,omitempty"`
+		InputMetadata *core.InputMetadata        `json:"input_metadata,omitempty"`
+		CoveredFrom   string                     `json:"covered_from,omitempty"`
+		CoveredTo     string                     `json:"covered_to,omitempty"`
+		CloneOf       string                     `json:"clone_of,omitempty"`
+		Tail          string                     `json:"tail,omitempty"`
+		At            string                     `json:"at,omitempty"`
+		Preview       string                     `json:"preview,omitempty"`
+		MsgID         string                     `json:"msg_id,omitempty"`
+		SessionID     string                     `json:"session_id,omitempty"`
+		Metadata      map[string]string          `json:"metadata,omitempty"`
+		UpdatedAt     *time.Time                 `json:"updated_at,omitempty"`
+		Path          string                     `json:"path,omitempty"`
+		Title         string                     `json:"title,omitempty"`
+		TitleVersion  uint64                     `json:"titleVersion,omitempty"`
+		Text          string                     `json:"text,omitempty"`
+		Suggestions   []string                   `json:"suggestions,omitempty"`
+		GeneratedAt   *time.Time                 `json:"generated_at,omitempty"`
+		Source        string                     `json:"source,omitempty"`
+		Version       uint16                     `json:"version,omitempty"`
+		Revision      uint64                     `json:"revision,omitempty"`
+		ApprovalMode  ApprovalMode               `json:"approval_mode,omitempty"`
+		Action        string                     `json:"action,omitempty"`
+		RuleID        string                     `json:"rule_id,omitempty"`
+		ToolID        string                     `json:"tool_id,omitempty"`
+		Scope         json.RawMessage            `json:"scope,omitempty"`
+		Risk          string                     `json:"risk,omitempty"`
+		Effects       []string                   `json:"effects,omitempty"`
+		Origin        string                     `json:"origin,omitempty"`
+		SourceRuleID  string                     `json:"source_rule_id,omitempty"`
+		CreatedAt     time.Time                  `json:"created_at"`
 	}
 
 	f := flat{Kind: r.Kind, CreatedAt: r.Created()}
@@ -330,6 +332,7 @@ func (r Record) MarshalJSON() ([]byte, error) {
 			f.Role, f.Content = r.Msg.Role, r.Msg.Content
 			f.ToolCalls, f.ToolCallID, f.CloneOf = r.Msg.ToolCalls, r.Msg.ToolCallID, r.Msg.CloneOf
 			f.Thinking, f.Custom = r.Msg.Thinking, r.Msg.Custom
+			f.InputMetadata = r.Msg.InputMetadata
 		}
 	case kindCompact:
 		if r.Comp != nil {
@@ -590,9 +593,10 @@ func recordToMessage(r Record) core.Message {
 			Thinking: core.Thinking{
 				Text: r.Msg.Thinking,
 			},
-			MsgID:     r.Msg.ID,
-			CreatedAt: r.Msg.CreatedAt,
-			Custom:    r.Msg.Custom,
+			MsgID:         r.Msg.ID,
+			CreatedAt:     r.Msg.CreatedAt,
+			Custom:        r.Msg.Custom,
+			InputMetadata: cloneInputMetadata(r.Msg.InputMetadata),
 		}
 	}
 	return core.Message{}
@@ -602,7 +606,18 @@ func messageToRecord(m core.Message) Record {
 	record := newMsgRecord(m.MsgID, "", m.Role, m.Content, m.ToolCalls, m.ToolCallID, "", m.CreatedAt)
 	record.Msg.Thinking = m.Thinking.Text
 	record.Msg.Custom = m.Custom
+	record.Msg.InputMetadata = cloneInputMetadata(m.InputMetadata)
 	return record
+}
+
+// cloneInputMetadata prevents a returned or caller-owned Message from
+// changing the persisted provenance of an already committed record.
+func cloneInputMetadata(metadata *core.InputMetadata) *core.InputMetadata {
+	if metadata == nil {
+		return nil
+	}
+	snapshot := *metadata
+	return &snapshot
 }
 
 // isRealMessage 判断 Message 是否为真实对话消息（非 compact 摘要）。

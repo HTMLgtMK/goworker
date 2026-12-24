@@ -188,7 +188,7 @@ func TestXGWDeviceToolsKeepRuntimeWorkspaceIsolation(t *testing.T) {
 		if binding == nil || binding.Get() == "" {
 			return errors.New("ACP prompt has no runtime session binding")
 		}
-		handle, err := base.control.StartRunSync(binding.Get(), runtimeagent.RunRequest{
+		handle, err := base.control.SubmitRun(binding.Get(), runtimeagent.RunRequest{
 			Input:      core.TextInput(input),
 			ToolSource: ctx.FrontendContext.ToolSource,
 		}, runtimeagent.RunCallbacks{

@@ -569,7 +569,7 @@ func TestLegacyConnectionBinderPreservesReplacementSemantics(t *testing.T) {
 }
 
 // TestStartRunConcurrentWithRelease 覆盖「Run 提交」与「最后解绑收口」的竞态：
-// StartRunSync 可能已路由到 rt，随后 ReleaseConnection 完成 Retire+Remove。
+// SubmitRun 可能已路由到 rt，随后 ReleaseConnection 完成 Retire+Remove。
 // 合法结果只有两种——Run 先占位（收口挂起，终态后注销），或收口先 Retire
 // （提交在 reserveRun 被拒，绝不落到已关闭的 hub/store）。核心断言：被拒的提交
 // 不能复活已注销的 runtime；旧 ensureRegistered 指针曾把该窗口放大成写坏 store。
@@ -854,7 +854,7 @@ func TestStartRunConcurrentWithRelease(t *testing.T) {
 	runCh := make(chan outcome, 1)
 	go func() {
 		<-start
-		h, err := p.StartRunSync(sidA, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{})
+		h, err := p.SubmitRun(sidA, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{})
 		runCh <- outcome{h: h, err: err}
 	}()
 	releaseDone := make(chan struct{})

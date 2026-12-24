@@ -53,7 +53,7 @@ func TestMissingWorkspaceAllowsHistoryButRejectsMutations(t *testing.T) {
 	if _, err := p.SessionHistory(id); err != nil {
 		t.Fatalf("read history: %v", err)
 	}
-	if _, err := p.StartRunSync(id, runtimeagent.RunRequest{Input: core.TextInput("hello")}, runtimeagent.RunCallbacks{}); err == nil {
+	if _, err := p.SubmitRun(id, runtimeagent.RunRequest{Input: core.TextInput("hello")}, runtimeagent.RunCallbacks{}); err == nil {
 		t.Fatal("run on unavailable workspace must fail")
 	}
 
@@ -122,7 +122,7 @@ func TestWorkspaceRemovedAfterLoadFencesPromptAndRunStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := p.StartRunSync(id, runtimeagent.RunRequest{Input: core.TextInput("hello")}, runtimeagent.RunCallbacks{}); err == nil || !strings.Contains(err.Error(), "read-only") {
+	if _, err := p.SubmitRun(id, runtimeagent.RunRequest{Input: core.TextInput("hello")}, runtimeagent.RunCallbacks{}); err == nil || !strings.Contains(err.Error(), "read-only") {
 		t.Fatalf("synchronous start after workspace removal = %v, want read-only error", err)
 	}
 

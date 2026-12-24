@@ -62,18 +62,11 @@ func (h RunHandle) Wait(ctx context.Context) (RunResult, error) {
 // active/pending and return no handle. SubmitState is the acceptance snapshot;
 // caller ctx does not control execution, and callback ownership transfers to execute.
 func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallbacks) (RunHandle, error) {
-	// Freeze the complete input before asynchronous admission. Validate its
-	// current content projection and require stable scheduled correlation.
+	// Freeze the complete input before asynchronous admission and validate
+	// its current content projection, independent of its origin.
 	req.Input = req.Input.Snapshot()
 	if _, err := req.Input.PlainText(); err != nil {
 		return RunHandle{}, err
-	}
-	origin := session.ScheduledOriginForMetadata(req.Input.Metadata)
-	if origin != nil {
-		if origin.ScheduleID == "" || origin.ExecutionID == "" {
-			return RunHandle{}, fmt.Errorf("agent: incomplete scheduled origin")
-		}
-		req.ToolOptions.Unattended = true
 	}
 
 	// ① manager 查找:m.mu 内快照 closed 与 runtime 后立即释放(锁内不做等待)。
@@ -110,10 +103,10 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// The accepted run keeps this revision even if the approval mode changes before execute gets the gate.
 	req.securitySnapshot = &securitySnapshot
 
-	if origin != nil && sess.deps.RunJournal == nil {
+	if req.RequirePersistentJournal && sess.deps.RunJournal == nil {
 		rt.releaseRunReservation(run)
 		<-m.pending
-		return RunHandle{}, fmt.Errorf("agent: scheduled run requires persistent journal")
+		return RunHandle{}, fmt.Errorf("agent: run requires persistent journal")
 	}
 	// Capture one immutable global config generation before acceptance. A later /model
 	// update affects new runs only; this request carries its snapshot through execute.
@@ -242,11 +235,11 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 	// 于 journal;失败 warn 不阻塞)。run.started{state:"running"}(仅 hub
 	// 非 nil)紧随 transition 产出——run 生命周期的起点事件。
 	run.transition(RunRunning)
-	started := map[string]any{"state": string(RunRunning)}
-	if origin := session.ScheduledOriginForMetadata(req.Input.Metadata); origin != nil {
-		started["source"] = req.Input.Metadata.Source
-		started["schedule_id"] = origin.ScheduleID
-		started["execution_id"] = origin.ExecutionID
+	started := map[string]any{
+		"state":          string(RunRunning),
+		"input_metadata": req.Input.Metadata,
+	}
+	if req.PublishInputOnStart {
 		started["input"], _ = req.Input.PlainText() // validated during admission
 	}
 	emitRunEvent(hub, run.ID, session.EventRunStarted, started)

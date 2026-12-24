@@ -63,12 +63,13 @@ type SessionContent struct {
 // adapter. Raw carries extension fields without exposing map[string]any as a
 // capability API.
 type SessionUpdate struct {
-	Kind       string
-	Content    *SessionContent
-	ToolCallID string
-	Title      string
-	Status     string
-	Raw        json.RawMessage
+	InputMetadata *core.InputMetadata
+	Kind          string
+	Content       *SessionContent
+	ToolCallID    string
+	Title         string
+	Status        string
+	Raw           json.RawMessage
 }
 
 const (

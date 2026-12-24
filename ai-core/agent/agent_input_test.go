@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/tinguo/goworker/ai-core/core"
@@ -46,9 +45,8 @@ func TestAgentInputPerRunMetadataAndOrderedContent(t *testing.T) {
 		if user.Role != "user" || user.Content != wantText || provider.lastReq.Messages[1].Content != wantText {
 			t.Fatalf("run %d: %+v", i, user)
 		}
-		var metadata core.InputMetadata
-		if err := json.Unmarshal(user.Custom[core.InputMetadataKey], &metadata); err != nil || metadata != in.Metadata {
-			t.Fatalf("run %d: metadata %+v, err %v", i, metadata, err)
+		if user.InputMetadata == nil || *user.InputMetadata != in.Metadata || user.Custom != nil {
+			t.Fatalf("run %d: metadata %+v, custom %+v", i, user.InputMetadata, user.Custom)
 		}
 		if spy.beforeAgent[i] != in.Metadata || spy.beforeModel[i] != in.Metadata {
 			t.Fatalf("run %d: middleware did not receive input metadata", i)

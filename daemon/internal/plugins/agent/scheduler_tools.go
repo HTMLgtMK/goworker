@@ -7,7 +7,6 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
-	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/ai-sandbox"
 	"github.com/tinguo/goworker/daemon/internal/scheduler"
 )
@@ -47,7 +46,7 @@ func scheduleTools(s *scheduler.Service, readOnly bool) []core.Tool {
 				if !ok {
 					return "", errors.New("scheduler: managed session required")
 				}
-				if mutating && identity.InputMetadata.Source == session.InputSourceScheduled {
+				if mutating && identity.InputMetadata.Source == inputSourceScheduled {
 					return "", errors.New("scheduler: scheduled runs cannot change schedules")
 				}
 				raw, err := json.Marshal(input)

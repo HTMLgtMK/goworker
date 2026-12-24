@@ -48,8 +48,11 @@ type Message struct {
 	ToolCalls  []ToolCall                 `json:"tool_calls,omitempty"`
 	Thinking   Thinking                   `json:"thinking,omitempty"`
 	Custom     map[string]json.RawMessage `json:"custom,omitempty"`
-	MsgID      string                     `json:"-"`
-	CreatedAt  time.Time                  `json:"-"`
+	// InputMetadata is host-side provenance of an input message, not model
+	// request content. Session persistence and replay explicitly carry it.
+	InputMetadata *InputMetadata `json:"-"`
+	MsgID         string         `json:"-"`
+	CreatedAt     time.Time      `json:"-"`
 }
 
 // ToolCall 是 LLM 请求的函数调用。

@@ -1849,3 +1849,70 @@ func TestMarkArchivedIdempotent(t *testing.T) {
 		t.Errorf("Workspace on unmarked store = %q, want empty", got)
 	}
 }
+
+// Input provenance survives persistence and retained-message compaction without
+// using provider Custom. Neither the commit caller nor a reader can mutate it.
+func TestInputMetadataPersistedAndCompacted(t *testing.T) {
+	dir := tempDir(t)
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if store != nil {
+			_ = store.Close()
+		}
+	}()
+	metadata := core.InputMetadata{Source: "event", SourceID: "source", RequestID: "request"}
+	want := metadata
+	input := []core.Message{
+		{Role: "user", Content: "old prompt", MsgID: "m_old"},
+		{Role: "assistant", Content: "old response", MsgID: "m_old_reply"},
+		{Role: "user", Content: "retained prompt", MsgID: "m_retained", InputMetadata: &metadata},
+	}
+	if _, err = store.Commit(input); err != nil {
+		t.Fatal(err)
+	}
+	metadata.SourceID = "caller mutation"
+	view := store.ActiveView()
+	if view[2].InputMetadata == nil || *view[2].InputMetadata != want || view[2].Custom != nil || view[0].InputMetadata != nil {
+		t.Fatalf("metadata before compact: %+v", view)
+	}
+	view[2].InputMetadata.RequestID = "reader mutation"
+	if err = store.Compact("m_old", "m_old_reply", "summary"); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view = store.ActiveView()
+	if len(view) != 2 || view[1].MsgID == "m_retained" || view[1].InputMetadata == nil || *view[1].InputMetadata != want || view[1].Custom != nil {
+		t.Fatalf("metadata after compact/reopen: %+v", view)
+	}
+	original := store.OriginalMessages()
+	if len(original) != 3 || original[2].InputMetadata == nil || *original[2].InputMetadata != want {
+		t.Fatalf("original metadata after reopen: %+v", original)
+	}
+	records := readJSONLFile(t, filepath.Join(dir, "current.jsonl"))
+	count := 0
+	for _, line := range records {
+		var record map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		if data := record["input_metadata"]; len(data) > 0 {
+			var actual core.InputMetadata
+			if err := json.Unmarshal(data, &actual); err != nil || actual != want || record["custom"] != nil {
+				t.Fatalf("unexpected persisted record: %s", line)
+			}
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("expected original and retained metadata records, got %d", count)
+	}
+}

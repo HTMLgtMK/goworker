@@ -819,4 +819,4 @@ App 打开到无会话草稿或用户显式新建草稿时，生成客户端唯�
 
 ## Scheduled tasks (optional)
 
-When enabled, `x-goworker/capabilities` lists `x-goworker/schedule/*`. See [Scheduler V1 wire contract](../../docs/scheduler-v1.md#ACP-and-Agent-tools). Use an explicitly loaded session; `schedule.updated` is a live-only session event (seq=0). Scheduled `run.started` includes source and correlation; history replay includes `_meta["x-goworker.schedule"]`. The Go host timer is not an Android process-wake guarantee.
+When enabled, `x-goworker/capabilities` lists `x-goworker/schedule/*`. See [Scheduler V1 wire contract](../../docs/scheduler-v1.md#ACP-and-Agent-tools). Use an explicitly loaded session; `schedule.updated` is a live-only session event (seq=0). `run.started.payload.input_metadata` carries generic `{source,source_id,request_id}` for all managed inputs; scheduled runs set `source:"scheduled"` with Schedule ID and Execution ID as the two identifiers, and also publish `payload.input` (text). History replay includes `_meta["x-goworker.input"]` with the same metadata. The Go host timer is not an Android process-wake guarantee.

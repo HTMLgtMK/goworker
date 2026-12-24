@@ -47,9 +47,9 @@ func TestAgentPlugin_ArchiveSessionBusyWhileRunInFlight(t *testing.T) {
 
 	out := make(chan runtimeagent.RunHandle, 1)
 	go func() {
-		h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{Write: func(string) {}})
+		h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{Write: func(string) {}})
 		if err != nil {
-			t.Errorf("StartRunSync: %v", err)
+			t.Errorf("SubmitRun: %v", err)
 			out <- runtimeagent.RunHandle{}
 			return
 		}
@@ -59,7 +59,7 @@ func TestAgentPlugin_ArchiveSessionBusyWhileRunInFlight(t *testing.T) {
 	select {
 	case h = <-out:
 	case <-time.After(5 * time.Second):
-		t.Fatal("StartRunSync did not return in time")
+		t.Fatal("SubmitRun did not return in time")
 	}
 	<-gated.started // run 真实开工
 
@@ -99,7 +99,7 @@ func TestArchiveConcurrentWithStartRun(t *testing.T) {
 	archiveResult := make(chan error, 1)
 	go func() {
 		<-start
-		h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{})
+		h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{})
 		runResult <- struct {
 			h   runtimeagent.RunHandle
 			err error

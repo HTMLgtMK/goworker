@@ -316,10 +316,9 @@ func (a *Agent) buildMessages(history []core.Message, input core.AgentInput, tex
 	sp := a.systemPrompt
 	msgs = append(msgs, core.Message{Role: "system", Content: sp})
 	msgs = append(msgs, history...)
-	// The input metadata is part of this message, not an Agent option. The
-	// typed metadata has no non-serializable fields.
-	raw, _ := json.Marshal(input.Metadata)
-	msgs = append(msgs, core.Message{Role: "user", Content: text, MsgID: core.NewMsgID(), Custom: map[string]json.RawMessage{core.InputMetadataKey: raw}})
+	// Capture provenance as a first-class host-side message attribute.
+	metadata := input.Metadata
+	msgs = append(msgs, core.Message{Role: "user", Content: text, MsgID: core.NewMsgID(), InputMetadata: &metadata})
 	return msgs
 }
 
