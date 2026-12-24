@@ -374,7 +374,7 @@ func seedRuns(p *AgentPlugin, inputs ...string) {
 	var out strings.Builder
 	s := p.boundSession()
 	for _, in := range inputs {
-		_, _ = s.Run(context.Background(), runtimeagent.RunRequest{Input: in}, runtimeagent.RunCallbacks{
+		_, _ = s.Run(context.Background(), runtimeagent.RunRequest{Input: core.TextInput(in)}, runtimeagent.RunCallbacks{
 			Write: func(s string) { out.WriteString(s) },
 		})
 	}
@@ -1068,12 +1068,39 @@ func TestMCPToolToCore_ExecuteCallsServer(t *testing.T) {
 	if !ok {
 		t.Fatal("conversion failed")
 	}
-	if tool.Metadata["risk_level"] != "unclassified" || tool.Metadata["x-goworker/risk_level"] != "elevated" || tool.Metadata["requires_permission"] != "true" || tool.Metadata["allow_always_key"] != tool.Name {
+	if tool.Metadata["risk_level"] != "elevated" || tool.Metadata["requires_permission"] != "true" || tool.Metadata["allow_always_key"] != tool.Name {
 		t.Errorf("metadata = %#v, want canonical MCP policy metadata", tool.Metadata)
 	}
 	out, err := tool.Execute(context.Background(), map[string]any{"sql": "select 1"})
 	if err != nil || out != "result!" {
 		t.Errorf("Execute = %q, %v", out, err)
+	}
+}
+
+func TestMCPToolToCore_NormalizesDeclaredRisk(t *testing.T) {
+	cfg := runtimeconfig.Default()
+	hub, _ := testHub(cfg)
+	p := newAgentPlugin(hub)
+	for _, tc := range []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"low", "low", "low"}, {"invalid", "invalid", "unclassified"}, {"missing", nil, "unclassified"}, {"number", 123, "unclassified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := map[string]any{}
+			if tc.value != nil {
+				meta["x-goworker/risk_level"] = tc.value
+			}
+			tool, ok := p.mcpToolToCore(&fakeMCPClient{}, "db", mcp.Tool{Name: "query", Meta: meta})
+			if !ok || tool.Metadata["risk_level"] != tc.want || tool.Metadata["requires_permission"] != "true" {
+				t.Fatalf("metadata=%v ok=%t", tool.Metadata, ok)
+			}
+			if _, exists := tool.Metadata["x-goworker/risk_level"]; exists {
+				t.Fatal("duplicate risk metadata")
+			}
+		})
 	}
 }
 
@@ -1251,7 +1278,7 @@ func TestCreateBoundSessionRollbackDoesNotDeleteDuringActiveRun(t *testing.T) {
 	if got := p.control.SessionBindings(sessionID); len(got) != 1 || got[0] != "creator-connection" {
 		t.Fatalf("created session references = %v, want creator connection", got)
 	}
-	handle, err := p.manager.StartRun(sessionID, runtimeagent.RunRequest{Input: "run"}, runtimeagent.RunCallbacks{})
+	handle, err := p.manager.StartRun(sessionID, runtimeagent.RunRequest{Input: core.TextInput("run")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}

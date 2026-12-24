@@ -405,10 +405,13 @@ func roundUpdates(round []core.Message) []model.SessionUpdate {
 	for _, msg := range round {
 		switch msg.Role {
 		case "user":
-			out = append(out, model.SessionUpdate{
+			update := model.SessionUpdate{
 				Kind:    model.SessionUpdateUserMessageChunk,
 				Content: &model.SessionContent{Type: "text", Text: msg.Content},
-			})
+			}
+			// Keep input provenance typed until the ACP transport projects it.
+			update.InputMetadata = msg.InputMetadata
+			out = append(out, update)
 		case "assistant":
 			// thinking 先于 tools/正文：对应实时流里思考块的位置，重放后
 			// AgentThoughtBlock 以收起态渲染（streaming=false）。

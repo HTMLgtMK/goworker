@@ -151,9 +151,9 @@ func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
 	if st := p.storeFor(rt); st != nil && st.Archived() {
 		return fmt.Errorf("agent: session %q is archived and read-only", rt.ID)
 	}
-	handle, err := p.StartRunSync(rt.ID, runtimeagent.RunRequest{
+	handle, err := p.SubmitRun(rt.ID, runtimeagent.RunRequest{
 		LifecycleParent: reqCtx,
-		Input:           strings.Join(ctx.Args, " "),
+		Input:           core.TextInput(strings.Join(ctx.Args, " ")),
 		ToolSource:      ctx.ToolSource,
 		ToolOptions:     ctx.ToolOptions,
 	}, callbacksFromPlugin(ctx))

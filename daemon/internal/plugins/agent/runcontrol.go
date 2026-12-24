@@ -176,8 +176,10 @@ func (p *AgentPlugin) StartRun(sessionID, connectionID, input, requestID string,
 	}
 	// RunCallbacks stays frontend-only; title proposals ride the AfterAgent middleware,
 	// which the runtime mounts from SessionDeps.TitleStore for every run.
+	agentInput := core.TextInput(input)
+	agentInput.Metadata.RequestID = requestID
 	req := runtimeagent.RunRequest{
-		Input:       input,
+		Input:       agentInput,
 		ToolOptions: options.ToolOptions,
 		ToolSource:  options.ToolSource,
 	}
@@ -188,11 +190,11 @@ func (p *AgentPlugin) StartRun(sessionID, connectionID, input, requestID string,
 	return runID, state, err
 }
 
-func (p *AgentPlugin) StartRunSync(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error) {
+func (p *AgentPlugin) SubmitRun(sessionID string, req runtimeagent.RunRequest, cb runtimeagent.RunCallbacks) (runtimeagent.RunHandle, error) {
 	if err := p.requireWritableSessionWorkspace(sessionID); err != nil {
 		return runtimeagent.RunHandle{}, err
 	}
-	h, err := p.control.StartRunSync(sessionID, req, cb)
+	h, err := p.control.SubmitRun(sessionID, req, cb)
 	if errors.Is(err, runtimeagent.ErrSessionArchived) {
 		return runtimeagent.RunHandle{}, fmt.Errorf("agent: session %q is archived and read-only", sessionID)
 	}
@@ -249,24 +251,37 @@ func flattenPendingApprovals(pending []runtimeagent.PendingApproval) []model.Pen
 	out := make([]model.PendingApprovalInfo, 0, len(pending))
 	for _, pa := range pending {
 		out = append(out, model.PendingApprovalInfo{
-			RequestID: pa.RequestID,
-			SessionID: pa.SessionID,
-			RunID:     pa.RunID,
-			ToolName:  pa.Request.ToolName,
-			Command:   pa.Request.Command,
-			RiskLevel: pa.Request.RiskLevel,
-			ExpiresAt: pa.Request.ExpiresAt,
+			RequestID:  pa.RequestID,
+			SessionID:  pa.SessionID,
+			RunID:      pa.RunID,
+			ToolName:   pa.Request.ToolName,
+			Command:    pa.Request.Command,
+			RiskLevel:  pa.Request.RiskLevel,
+			RiskReason: pa.Request.RiskReason,
+			ExpiresAt:  pa.Request.ExpiresAt,
 		})
 	}
 	return out
 }
 
 func (p *AgentPlugin) SubscribeEvents(sessionID string, afterSeq uint64) (agentcontrol.AttachResult, error) {
+	return p.subscribeSessionEvents(sessionID, func() (agentcontrol.AttachResult, error) {
+		return p.control.SubscribeEvents(sessionID, afterSeq)
+	})
+}
+
+func (p *AgentPlugin) SubscribeLiveEvents(sessionID string) (agentcontrol.AttachResult, error) {
+	return p.subscribeSessionEvents(sessionID, func() (agentcontrol.AttachResult, error) {
+		return p.control.SubscribeLiveEvents(sessionID)
+	})
+}
+
+func (p *AgentPlugin) subscribeSessionEvents(sessionID string, subscribe func() (agentcontrol.AttachResult, error)) (agentcontrol.AttachResult, error) {
 	live, stop, err := p.sessionEvents.subscribe(sessionID)
 	if err != nil {
 		return agentcontrol.AttachResult{}, err
 	}
-	result, err := p.control.SubscribeEvents(sessionID, afterSeq)
+	result, err := subscribe()
 	if err != nil {
 		stop()
 		return agentcontrol.AttachResult{}, err

@@ -200,7 +200,7 @@ func (w *acpWorker) Run(ctx context.Context, sessionID, prompt string, rep dispa
 	if err := manager.Register(runtimeagent.NewSessionRuntime(sessionID, session)); err != nil {
 		return "", fmt.Errorf("register worker session: %w", err)
 	}
-	handle, err := manager.StartRun(sessionID, runtimeagent.RunRequest{Input: prompt, LifecycleParent: ctx}, cb)
+	handle, err := manager.StartRun(sessionID, runtimeagent.RunRequest{Input: core.TextInput(prompt), LifecycleParent: ctx}, cb)
 	if err != nil {
 		return "", fmt.Errorf("start worker run: %w", err)
 	}

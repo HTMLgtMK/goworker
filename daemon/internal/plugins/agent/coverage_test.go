@@ -97,7 +97,7 @@ func TestNegotiatedClientToolSpecs(t *testing.T) {
 	}
 	var toolResults []string
 	h, err := p.manager.StartRun(sessionID, runtimeagent.RunRequest{
-		Input:      "echo hello",
+		Input:      core.TextInput("echo hello"),
 		ToolSource: func(context.Context) []core.Tool { return tools },
 	}, runtimeagent.RunCallbacks{
 		Decide: approveTestTool,

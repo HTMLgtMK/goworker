@@ -80,7 +80,7 @@ func TestSessionIntegration_RetrievedMemoryStaysOutOfCompactionAndStore(t *testi
 
 	run := func(s *Session, input string) {
 		t.Helper()
-		res, err := s.Run(t.Context(), RunRequest{Input: input}, RunCallbacks{})
+		res, err := s.Run(t.Context(), RunRequest{Input: core.TextInput(input)}, RunCallbacks{})
 		if err != nil || res.State != RunCompleted || !res.Persisted {
 			t.Fatalf("Run(%q) = %+v, %v", input, res, err)
 		}

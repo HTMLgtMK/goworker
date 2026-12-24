@@ -20,6 +20,8 @@ func TestIsDraftPrompt(t *testing.T) {
 		{"/ai fix it", true},
 		{"/llm fix it", true},
 		{"/new", false},
+		{"/resume", false},
+		{"/resume session_id", false},
 		{"/history", false},
 		{"/history help", false},
 		{"/help", false},

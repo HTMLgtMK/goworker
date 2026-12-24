@@ -227,7 +227,7 @@ func (f *pr2DualControl) SessionModes() *model.SessionModeState { return nil }
 
 func (f *pr2DualControl) StartRun(sessionID, connectionID, input, requestID string, options model.RunToolOptions) (string, string, error) {
 	return f.control.StartRun(sessionID, connectionID, requestID, runtimeagent.RunRequest{
-		Input:       input,
+		Input:       core.TextInput(input),
 		ToolOptions: options.ToolOptions,
 		ToolSource:  options.ToolSource,
 	}, runtimeagent.RunCallbacks{})

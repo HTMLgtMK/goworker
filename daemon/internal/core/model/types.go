@@ -104,7 +104,24 @@ type Event struct {
 
 // ---- 执行上下文 ----
 
+// PageColumn describes a display column. A positive MaxWidth permits
+// the presentation layer to shorten that column; other columns stay intact.
+type PageColumn struct {
+	Header   string
+	MaxWidth int
+}
+
+// PageList is a presentation request for a fixed snapshot of tabular rows.
+type PageList struct {
+	Title    string
+	Columns  []PageColumn
+	Rows     [][]string
+	PageSize int
+	Footer   string
+}
+
 type FrontendContext struct {
+	Paginate    func(context.Context, PageList) error            // optional frontend-owned list navigation
 	Decide      func(*hitl.InterruptRequest) hitl.Decision       // 前端注入：执行一次 HITL 决策会话（nil 表示不支持交互式确认）
 	ToolSource  func(ctx context.Context) []core.Tool            // 前端注入：本轮请求的连接级工具源（nil = 无），惰性调用
 	ToolOptions ToolCollectionOptions                            // 前端注入：runtime 默认工具收集选项

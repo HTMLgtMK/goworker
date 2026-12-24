@@ -51,12 +51,12 @@ func TestRunLifecycleQueuedCancellationAndCompletedRun(t *testing.T) {
 	for _, id := range []string{"session-A", "session-B"} {
 		m.Get(id).Session().deps.RunMiddlewares = []RunMiddleware{rec}
 	}
-	hA, err := m.StartRun("session-A", RunRequest{Input: "a"}, RunCallbacks{})
+	hA, err := m.StartRun("session-A", RunRequest{Input: core.TextInput("a")}, RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitStarted(t, startedA)
-	hB, err := m.StartRun("session-B", RunRequest{Input: "b"}, RunCallbacks{})
+	hB, err := m.StartRun("session-B", RunRequest{Input: core.TextInput("b")}, RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}

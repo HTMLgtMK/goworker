@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +18,9 @@ const maxHistory = 50
 // KeyDecoder translates bytes to key events; this consumer handles editing keys only.
 // Cancellation keys pass through to keyWatcher, which interrupts ReadLine via cancelCh.
 type LineEditor struct {
+	// renderMu serializes input editing with asynchronous session output.
+	renderMu     *sync.Mutex
+	beforeLeave  func()          // called under renderMu before a line becomes permanent
 	keyCh        chan KeyEvent   // dispatch 投递的编辑按键
 	cancelCh     <-chan struct{} // keyWatcher 触发的取消信号
 	active       atomic.Bool     // 是否有活跃的 ReadLine 会话
@@ -34,10 +38,11 @@ type LineEditor struct {
 
 	// autocomplete（specs/002）：ac 为纯逻辑状态机，acList/acIdx 是当前展示的
 	// 候选区（nil = 无弹层），popupRows 是上一次渲染落在输入行下方的候选行数。
-	ac        *completer
-	acList    []candidate
-	acIdx     int
-	popupRows int
+	ac          *completer
+	acList      []candidate
+	acIdx       int
+	popupOffset int // first visible candidate in the scrolling window
+	popupRows   int
 }
 
 // NewLineEditor 创建并进入 raw mode。
@@ -97,8 +102,7 @@ func (e *LineEditor) Consume(ev KeyEvent) bool {
 //   - canceled: 用户按 Esc/Ctrl+C 取消了输入（keyWatcher 经 cancelCh 通知）
 //   - err: 读取错误
 func (e *LineEditor) ReadLine() (line string, canceled bool, err error) {
-	e.active.Store(true)
-	defer e.active.Store(false)
+	e.lockRender()
 
 	// 清掉上次残留的取消信号（如 agent 运行期用户按过 Esc）
 	select {
@@ -118,15 +122,26 @@ func (e *LineEditor) ReadLine() (line string, canceled bool, err error) {
 	e.histIdx = -1
 	e.resetPopup()
 	e.drawPrompt()
+	if len(e.buf) > 0 {
+		e.redrawInput()
+	}
+	e.active.Store(true)
+	e.unlockRender()
 
 	for {
 		select {
 		case ev := <-e.keyCh:
+			e.lockRender()
 			switch ev.Type {
 			case KeyEnter:
+				if e.beforeLeave != nil {
+					e.beforeLeave()
+				}
 				e.finishLine()
 				line = string(e.buf)
 				e.addHistory(line)
+				e.active.Store(false)
+				e.unlockRender()
 				return line, false, nil
 
 			case KeyTab, KeyShiftTab:
@@ -172,12 +187,46 @@ func (e *LineEditor) ReadLine() (line string, canceled bool, err error) {
 				e.pos++
 				e.redrawInput()
 			}
+			e.unlockRender()
 
 		case <-e.cancelCh:
+			e.lockRender()
+			if e.beforeLeave != nil {
+				e.beforeLeave()
+			}
 			e.clearInput()
+			fmt.Fprint(os.Stderr, rawNL)
+			e.active.Store(false)
+			e.unlockRender()
 			return "", true, nil
 		}
 	}
+}
+
+func (e *LineEditor) lockRender() {
+	if e.renderMu != nil {
+		e.renderMu.Lock()
+	}
+}
+
+func (e *LineEditor) unlockRender() {
+	if e.renderMu != nil {
+		e.renderMu.Unlock()
+	}
+}
+
+// suspendInput temporarily removes only the editable region. The buffer,
+// cursor and completion state are untouched. Caller owns renderMu.
+func (e *LineEditor) suspendInput() func() {
+	if !e.active.Load() {
+		return func() {}
+	}
+	if e.cursorLineIdx > 0 {
+		fmt.Fprintf(os.Stderr, "\033[%dA", e.cursorLineIdx)
+	}
+	fmt.Fprint(os.Stderr, "\r\033[J")
+	e.renderedRows, e.cursorLineIdx, e.popupRows = 0, 0, 0
+	return e.redrawInput
 }
 
 // historyPrev 上一条历史。
@@ -284,9 +333,10 @@ func (e *LineEditor) dropPopup() {
 func (e *LineEditor) resetPopup() {
 	e.acList = nil
 	e.acIdx = 0
+	e.popupOffset = 0
 }
 
-// maxPopupRows 候选区最多展示的行数，超出部分以计数提示收尾。
+// maxPopupRows limits visible candidates, not the candidate set.
 const maxPopupRows = 8
 
 // popupLines 渲染候选区各行：当前 cycle 候选反白，描述灰色弱化，超宽截断。
@@ -294,16 +344,23 @@ func (e *LineEditor) popupLines() []string {
 	if len(e.acList) == 0 {
 		return nil
 	}
-	shown := e.acList
-	hidden := 0
-	if len(shown) > maxPopupRows {
-		shown, hidden = shown[:maxPopupRows], len(shown)-maxPopupRows
+	// Keep the selected candidate inside a stable scrolling window. Redraws
+	// caused by asynchronous session output do not reset the window.
+	count := len(e.acList)
+	visible := min(count, maxPopupRows)
+	start := min(max(e.popupOffset, 0), count-visible)
+	if e.acIdx < start {
+		start = e.acIdx
+	} else if e.acIdx >= start+visible {
+		start = e.acIdx - visible + 1
 	}
+	e.popupOffset = start
+	shown := e.acList[start : start+visible]
 	width := e.width()
 	lines := make([]string, 0, len(shown)+1)
 	for i, c := range shown {
 		name := c.completion
-		if i == e.acIdx {
+		if start+i == e.acIdx {
 			name = "\033[7m" + name + "\033[0m" // 反白当前候选
 		}
 		// 描述预算：总宽 - 名字 - 分隔两列 - 1 列余量（防 word wrap 换行）
@@ -314,8 +371,8 @@ func (e *LineEditor) popupLines() []string {
 		}
 		lines = append(lines, "  "+name+desc)
 	}
-	if hidden > 0 {
-		lines = append(lines, "  "+thinkingColor+fmt.Sprintf("… (+%d more)", hidden)+ansiReset)
+	if count > visible {
+		lines = append(lines, "  "+thinkingColor+fmt.Sprintf("… (%d–%d / %d)", start+1, start+visible, count)+ansiReset)
 	}
 	return lines
 }

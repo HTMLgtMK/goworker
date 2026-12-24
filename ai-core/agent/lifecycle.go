@@ -9,11 +9,11 @@ import (
 	"github.com/tinguo/goworker/ai-core/core"
 )
 
-func (a *Agent) prepareIteration(ctx context.Context, iter int, messages []core.Message, input, inputMsgID string) core.PreparedModelInput {
+func (a *Agent) prepareIteration(ctx context.Context, iter int, messages []core.Message, input core.AgentInput, inputMsgID string) core.PreparedModelInput {
 	ctx, finish := core.BeginLifecycle(ctx, a.middlewares, core.LifecycleEvent{Phase: core.LifecycleModelInput, Iteration: iter})
 	result := core.LifecycleResult{Outcome: core.OutcomeError}
 	defer func() { finish(result) }()
-	ev := &core.BeforeModelEvent{Ctx: ctx, Iteration: iter, History: messages, Input: input, InputMsgID: inputMsgID}
+	ev := &core.BeforeModelEvent{Ctx: ctx, Iteration: iter, History: messages, Input: input.Snapshot(), InputMsgID: inputMsgID}
 	a.fireMiddlewareEvent(ev)
 	prepared := a.prepareModelInput(ev)
 	result.Err = ctx.Err()

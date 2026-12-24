@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 
 	aiacp "github.com/tinguo/goworker/ai-acp"
 	"github.com/tinguo/goworker/ai-runtime/observe"
-
+	"github.com/tinguo/goworker/daemon/internal/app/config"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	acpservice "github.com/tinguo/goworker/daemon/internal/core/service/acp"
+	"github.com/tinguo/goworker/daemon/internal/scheduler"
 	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
@@ -22,6 +24,7 @@ type serviceRegistration struct {
 }
 
 var serviceRegistrations = []serviceRegistration{
+	{name: "scheduler", register: registerSchedulerService},
 	{name: "acp", register: registerACPService},
 	{name: "status", register: registerStatusService},
 }
@@ -184,4 +187,53 @@ func newACPConnectionListenerFactory(conn io.ReadWriteCloser, logger *slog.Logge
 		}
 		return listener, nil
 	}
+}
+
+// The host supplies both execution and local notification adapters. Register
+// before ACP so shutdown first closes frontend admission, then the scheduler,
+// then the Agent plugin/runtime.
+func registerSchedulerService(a *Application, _ applicationOptions) error {
+	// Cron is a built-in capability of the persistent Agent host, not an
+	// independently configurable service. In-memory and no-agent variants
+	// cannot provide its durable admission and recovery guarantees.
+	if !a.Config.Session.Enabled {
+		return nil
+	}
+	sessions, err := resolveACPSessions(a)
+	if err != nil {
+		return err
+	}
+	host, ok := sessions.(interface {
+		scheduler.RunExecutor
+		SetScheduler(*scheduler.Service)
+		SchedulerUpdated(string)
+		SchedulerPersistenceAvailable() bool
+	})
+	if !ok {
+		return nil
+	}
+	if !host.SchedulerPersistenceAvailable() {
+		slog.Warn("scheduler unavailable: session persistence unavailable")
+		return nil
+	}
+	service := scheduler.New(filepath.Join(config.DefaultDir(), "scheduler"), host, host.SchedulerUpdated)
+	if err := a.Services.Register(&isolatedSchedulerService{Service: service}); err != nil {
+		return err
+	}
+	// Keep the reference even on startup failure: without an authoritative
+	// scheduler snapshot the Agent must not garbage-collect potential targets.
+	host.SetScheduler(service)
+	return nil
+}
+
+// Cron is durable but optional to ordinary Agent execution. Keep failure
+// isolation at the application composition boundary, not in the registry or
+// in scheduler.Service.Start (whose standalone callers still get the error).
+type isolatedSchedulerService struct{ *scheduler.Service }
+
+func (s *isolatedSchedulerService) Start() error {
+	if err := s.Service.Start(); err != nil {
+		slog.Error("scheduler unavailable: startup failed; ordinary Agent remains available", "err", err)
+	}
+	return nil
 }

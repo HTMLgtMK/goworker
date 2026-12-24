@@ -19,6 +19,7 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/acpmapping"
 	"github.com/tinguo/goworker/daemon/internal/core/acpworker"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
+	"github.com/tinguo/goworker/daemon/internal/scheduler"
 	xgwprotocol "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
@@ -84,7 +85,8 @@ type FrontendHandler struct {
 	// 对 sessions type-assert 获得)。nil = 后端无 run control 能力(纯
 	// SessionSource 插件/测试桩):全部 x-goworker 方法诚实报错,与 loader/lister
 	// 降级同型。
-	runs model.RunControlSource
+	runs      model.RunControlSource
+	scheduler *scheduler.Service
 	// security is optional and exposes only revision-fenced, session-scoped controls.
 	// securityNotifications is true only for sources that emit invalidations after their
 	// documented revision-fenced ACP security writes succeed.
@@ -193,6 +195,9 @@ func NewObservedFrontendHandlerFactory(evaluate Evaluator, commands func() []mod
 			toolsReady:           make(chan struct{}),
 		}
 		if sessions != nil {
+			if source, ok := sessions.(interface{ Scheduler() *scheduler.Service }); ok {
+				handler.scheduler = source.Scheduler()
+			}
 			if legacyRules, ok := sessions.(legacyRulesPreviewSource); ok {
 				handler.legacyRules = legacyRules
 			}

@@ -113,7 +113,11 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (res
 		runHooks.Started()
 		defer func() { runHooks.Finished(result) }()
 	}
-	input := strings.TrimSpace(req.Input)
+	req.Input = req.Input.Snapshot()
+	input, inputErr := req.Input.PlainText()
+	if inputErr != nil {
+		return RunResult{State: RunFailed, Err: inputErr}, inputErr
+	}
 	if input == "" {
 		if cb.Write != nil {
 			cb.Write("用法: /agent <你的问题>\n")
@@ -237,7 +241,7 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (res
 	conv := s.conversation
 	s.mu.Unlock()
 
-	tokenCh, msgCh, err := agent.Run(agentCtx, conv, input)
+	tokenCh, msgCh, err := agent.Run(agentCtx, conv, req.Input)
 	if err != nil {
 		if cb.Write != nil {
 			cb.Write(fmt.Sprintf("✘ %v\n", err))

@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/tinguo/goworker/ai-core/core"
 )
 
 // RunJournalStore aggregates per-run state and event journals for one session. It
@@ -218,4 +220,50 @@ func (s *RunJournalStore) walkEventRecords(visit func(rec EventRecord)) error {
 		}
 	}
 	return nil
+}
+
+// FindRunByInputMetadata matches the complete origin of a durably admitted
+// input in this session and returns that Run's latest state. A RequestID is
+// required to avoid ambiguously looking up ordinary uncorrelated inputs.
+// Missing or duplicate correlation cannot prove a unique acceptance.
+func (s *RunJournalStore) FindRunByInputMetadata(metadata core.InputMetadata) (RunStateRecord, bool, error) {
+	if metadata.Source == "" || metadata.RequestID == "" {
+		return RunStateRecord{}, false, fmt.Errorf("session: input lookup requires source and request id")
+	}
+	dir := filepath.Join(s.st.dir, "runs")
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return RunStateRecord{}, false, nil
+	}
+	if err != nil {
+		return RunStateRecord{}, false, err
+	}
+	var found RunStateRecord
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+			continue
+		}
+		records, _, err := loadStateRecords(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return RunStateRecord{}, false, err
+		}
+		matched := false
+		var last RunStateRecord
+		for _, r := range records {
+			if r.Kind != stateKind {
+				continue
+			}
+			if r.State == "queued" && r.InputMetadata != nil && *r.InputMetadata == metadata {
+				matched = true
+			}
+			last = r
+		}
+		if matched {
+			if found.RunID != "" {
+				return RunStateRecord{}, false, fmt.Errorf("session: duplicate input correlation")
+			}
+			found = last
+		}
+	}
+	return found, found.RunID != "", nil
 }

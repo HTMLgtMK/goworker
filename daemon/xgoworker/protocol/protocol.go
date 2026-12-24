@@ -580,6 +580,9 @@ func ProviderMethods() []string {
 	}
 }
 
+// InputMetadataKey identifies typed input provenance in session/update._meta.
+const InputMetadataKey = "x-goworker.input"
+
 // SessionGreetingKey identifies optional session/new draft metadata (version 1).
 const SessionGreetingKey = "x-goworker.session-greeting"
 const SessionGreetingVersion = 1

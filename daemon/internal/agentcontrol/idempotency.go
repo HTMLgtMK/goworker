@@ -2,10 +2,12 @@ package agentcontrol
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 
+	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 )
 
@@ -92,7 +94,7 @@ func NewRequestRegistry() *RequestRegistry {
 // Submit deduplicates by (sessionID, requestID); empty RequestID bypasses the registry.
 // Matching concurrent callers share one leader's result; different inputs conflict.
 // A panic clears the flight, wakes waiters with errFlightAborted, then propagates.
-func (r *RequestRegistry) Submit(key RequestKey, input string, start StartFunc) (h runtimeagent.RunHandle, fresh bool, err error) {
+func (r *RequestRegistry) Submit(key RequestKey, input core.AgentInput, start StartFunc) (h runtimeagent.RunHandle, fresh bool, err error) {
 	if key.RequestID == "" {
 		h, err = start()
 		return h, true, err
@@ -213,6 +215,9 @@ func (r *RequestRegistry) byRun(sessionID, runID string) (runtimeagent.RunHandle
 }
 
 // inputFingerprint 计算 input 的 sha256 指纹。
-func inputFingerprint(input string) [sha256.Size]byte {
-	return sha256.Sum256([]byte(input))
+func inputFingerprint(input core.AgentInput) [sha256.Size]byte {
+	// Hash the whole serialized input, not a lossy text projection. The
+	// metadata and content blocks contain only JSON-native scalar fields.
+	data, _ := json.Marshal(input.Snapshot())
+	return sha256.Sum256(data)
 }

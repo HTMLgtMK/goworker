@@ -49,7 +49,7 @@ func TestAutoDecisionPublishFailureDoesNotChangeDenial(t *testing.T) {
 	if err := manager.Register(rt); err != nil {
 		t.Fatal(err)
 	}
-	handle, err := manager.StartRun("failure-session", RunRequest{Input: "run"}, RunCallbacks{})
+	handle, err := manager.StartRun("failure-session", RunRequest{Input: core.TextInput("run")}, RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestAutoDecisionOnInvalidPolicySnapshot(t *testing.T) {
 	if err := manager.Register(NewSessionRuntime("invalid-policy", s)); err != nil {
 		t.Fatal(err)
 	}
-	handle, err := manager.StartRun("invalid-policy", RunRequest{Input: "run"}, RunCallbacks{})
+	handle, err := manager.StartRun("invalid-policy", RunRequest{Input: core.TextInput("run")}, RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestManagedAutoDecisionEventIsReplayed(t *testing.T) {
 	if err := manager.Register(rt); err != nil {
 		t.Fatal(err)
 	}
-	handle, err := manager.StartRun(store.SessionID(), RunRequest{Input: "run"}, RunCallbacks{})
+	handle, err := manager.StartRun(store.SessionID(), RunRequest{Input: core.TextInput("run")}, RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}

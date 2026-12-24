@@ -179,7 +179,7 @@ func (p *unknownToolThenFinalProvider) ChatStream(context.Context, *core.ChatReq
 
 func TestAgentRun_ToolTokensKeepCallCorrelation(t *testing.T) {
 	a := NewAgent(&toolThenFinalProvider{}, "", testToolSet(t, testTools()), nil)
-	tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
+	tokenCh, msgCh, err := a.Run(context.Background(), nil, core.TextInput("do it"))
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
 	}
@@ -208,7 +208,7 @@ func TestAgentRun_ToolTokensKeepCallCorrelation(t *testing.T) {
 
 func TestAgentRun_UnknownToolTokensKeepCallCorrelation(t *testing.T) {
 	a := NewAgent(&unknownToolThenFinalProvider{}, "", testToolSet(t, nil), nil)
-	tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
+	tokenCh, msgCh, err := a.Run(context.Background(), nil, core.TextInput("do it"))
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
 	}
@@ -274,7 +274,7 @@ func TestAgentRun_FailedToolTokensKeepCallCorrelation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			a := NewAgent(&singleToolThenFinalProvider{call: tt.call}, "", testToolSet(t, tt.tools), tt.mws)
-			tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
+			tokenCh, msgCh, err := a.Run(context.Background(), nil, core.TextInput("do it"))
 			if err != nil {
 				t.Fatalf("Run err = %v", err)
 			}
@@ -318,7 +318,7 @@ func TestAgentRun_MultipleToolCallsKeepIndependentCorrelation(t *testing.T) {
 		{Name: "error", Execute: func(context.Context, map[string]any) (string, error) { return "", errors.New("execution failed") }},
 	}
 	a := NewAgent(&multiToolThenFinalProvider{calls: calls}, "", testToolSet(t, tools), []core.Middleware{abortNamedToolMiddleware{name: "abort"}})
-	tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
+	tokenCh, msgCh, err := a.Run(context.Background(), nil, core.TextInput("do it"))
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
 	}
@@ -445,7 +445,7 @@ func TestAgentRun_CancelledToolKeepsResultCorrelation(t *testing.T) {
 		Function: core.ToolCallFunction{Name: "wait", Arguments: `{}`},
 	}
 	a := NewAgent(&singleToolThenFinalProvider{call: call}, "", testToolSet(t, []core.Tool{tool}), nil)
-	tokenCh, msgCh, err := a.Run(ctx, nil, "do it")
+	tokenCh, msgCh, err := a.Run(ctx, nil, core.TextInput("do it"))
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
 	}
@@ -468,7 +468,7 @@ func TestAgentRun_CancelledToolKeepsResultCorrelation(t *testing.T) {
 
 func TestAgentRun_MessagesAllStamped(t *testing.T) {
 	a := NewAgent(&toolThenFinalProvider{}, "", testToolSet(t, testTools()), nil)
-	tokenCh, msgCh, err := a.Run(context.Background(), nil, "do it")
+	tokenCh, msgCh, err := a.Run(context.Background(), nil, core.TextInput("do it"))
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
 	}
@@ -509,7 +509,7 @@ func TestAgentRun_MessagesAllStamped(t *testing.T) {
 
 func TestAgentRun_ProviderErrorMessagesStamped(t *testing.T) {
 	a := NewAgent(errProvider{}, "", testToolSet(t, nil), nil)
-	tokenCh, msgCh, err := a.Run(context.Background(), nil, "hi")
+	tokenCh, msgCh, err := a.Run(context.Background(), nil, core.TextInput("hi"))
 	if err != nil {
 		t.Fatalf("Run err = %v", err)
 	}

@@ -370,7 +370,7 @@ func TestSessionRun_HidesThinkingWithoutDroppingHistory(t *testing.T) {
 			output.WriteString(content)
 		},
 	}
-	if _, err := s.Run(context.Background(), RunRequest{Input: "hello"}, callbacks); err != nil {
+	if _, err := s.Run(context.Background(), RunRequest{Input: core.TextInput("hello")}, callbacks); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	for _, kind := range kinds {
@@ -399,7 +399,7 @@ func TestSessionRun_ShowsThinkingByDefault(t *testing.T) {
 	callbacks := RunCallbacks{
 		WriteToken: func(kind RenderKind, _ string, _ bool) { kinds = append(kinds, kind) },
 	}
-	if _, err := s.Run(context.Background(), RunRequest{Input: "hello"}, callbacks); err != nil {
+	if _, err := s.Run(context.Background(), RunRequest{Input: core.TextInput("hello")}, callbacks); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if len(kinds) < 2 || kinds[0] != KindThinking || kinds[1] != KindText {
@@ -413,7 +413,7 @@ func TestSessionRun_MergesToolSourceTools(t *testing.T) {
 
 	var probes int
 	_, err := s.Run(context.Background(), RunRequest{
-		Input: "hello",
+		Input: core.TextInput("hello"),
 		ToolSource: func(context.Context) []core.Tool {
 			probes++
 			return []core.Tool{{
@@ -453,7 +453,7 @@ func TestSessionRun_WritesBackConversation(t *testing.T) {
 	s, _ := testSession(&captureProvider{})
 
 	var buf strings.Builder
-	if _, err := s.Run(context.Background(), RunRequest{Input: "hello"}, testRunCallbacks(&buf)); err != nil {
+	if _, err := s.Run(context.Background(), RunRequest{Input: core.TextInput("hello")}, testRunCallbacks(&buf)); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -479,7 +479,7 @@ func TestSessionRun_AccumulatesUsageAcrossRuns(t *testing.T) {
 	}
 
 	var buf strings.Builder
-	if _, err := s.Run(context.Background(), RunRequest{Input: "hello"}, testRunCallbacks(&buf)); err != nil {
+	if _, err := s.Run(context.Background(), RunRequest{Input: core.TextInput("hello")}, testRunCallbacks(&buf)); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	// 本轮 captureProvider 记 1 次 → 累计 2 次

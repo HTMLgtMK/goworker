@@ -14,18 +14,22 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tinguo/goworker/ai-core/core"
 )
 
 // RunStateRecord is a persisted run-state entry. State is a string to avoid an
 // import cycle with agent; StateInterrupted is specific to recovery.
 type RunStateRecord struct {
-	Kind      string    `json:"kind"`       // 恒 "state"
-	SessionID string    `json:"session_id"` // 诊断字段（Archive 换 id 后的归属可辨）
-	RunID     string    `json:"run_id"`
-	State     string    `json:"state"` // agent.RunState 字符串化；另有 StateInterrupted
-	Err       string    `json:"err,omitempty"`
-	Persisted bool      `json:"persisted,omitempty"`
-	At        time.Time `json:"at"`
+	// InputMetadata is captured once in the durable queued admission record.
+	InputMetadata *core.InputMetadata `json:"input_metadata,omitempty"`
+	Kind          string              `json:"kind"`       // 恒 "state"
+	SessionID     string              `json:"session_id"` // 诊断字段（Archive 换 id 后的归属可辨）
+	RunID         string              `json:"run_id"`
+	State         string              `json:"state"` // agent.RunState 字符串化；另有 StateInterrupted
+	Err           string              `json:"err,omitempty"`
+	Persisted     bool                `json:"persisted,omitempty"`
+	At            time.Time           `json:"at"`
 }
 
 // stateKind 是 RunStateRecord 的 kind 值。恢复扫描只认 kind=="state" 的记录

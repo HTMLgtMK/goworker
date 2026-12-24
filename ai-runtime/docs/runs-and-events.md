@@ -16,7 +16,7 @@
 
 状态沿 `queued`、`running`、`waiting_input`、`waiting_capability` 到 `completed`、`failed` 或 `cancelled` 变化。等待审批或外部能力期间，Run 保持 active，因此不能并发启动同一会话的第二个 Run。状态变化由 supervisor 统一记账；终态收敛会先完成 active 清理，再关闭 Run 的 done 信号并通知宿主生命周期 hook。
 
-同步 prompt 的 `StartRunSync` **不是 `ai-runtime/agent` 的通用 API**，而是 daemon `agentcontrol.Service` 在受限的 `InternalRunner` 面提供的宿主入口，daemon 插件再委托它；该入口最终也调用 `SessionManager.StartRun`，因此共享同会话 admission、全局槽、pending、journal 和终态化。runtime 面本身提供后台 `SessionManager.StartRun`，`RecordRun` 仅是已持有执行权时保留的底层记账方法，不是 daemon 同步请求入口。
+宿主内部的 `SubmitRun`（交互 Prompt 和 Scheduler 共用） **不是 `ai-runtime/agent` 的通用 API**，而是 daemon `agentcontrol.Service` 在受限的 `InternalRunner` 面提供的宿主入口，daemon 插件再委托它；该入口只提交并返回 RunHandle，不等待 Run 终态，最终也调用 `SessionManager.StartRun`，因此共享同会话 admission、全局槽、pending、journal 和终态化。runtime 面本身提供后台 `SessionManager.StartRun`，`RecordRun` 仅是已持有执行权时保留的底层记账方法，不是 daemon 同步请求入口。
 
 Run 事件和状态持久化由 `SessionDeps` 中的 `RunJournal` / `RunEvents` 接口注入。没有注入 journal 时，当前进程内执行仍可工作，但不可假定 Run 状态能够跨进程恢复。后台 `StartRun` 接受前先接通事件 hub，再严格追加 `queued` 状态记录；该写失败会回滚 active/pending 并拒绝提交。运行中状态和终态记录写失败只告警，重启扫描会把未观察到终态的 Run 标为 `interrupted`。
 

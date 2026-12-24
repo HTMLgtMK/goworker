@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -60,8 +61,11 @@ type StdinFrontend struct {
 
 	cancelledByUser atomic.Bool // 用户按了 Esc/Ctrl+C
 
-	sb     *statusbar.Bar
-	stream *streamRenderer // 流式 token 增量渲染器
+	uiMu          sync.Mutex // serializes stream state, terminal output and line editing
+	events        *sessionEventStream
+	liveSessionID string // resumed selections replay history, then attach at its cursor
+	sb            *statusbar.Bar
+	stream        *streamRenderer // 流式 token 增量渲染器
 }
 
 func NewStdinFrontend(engine *engine.Engine, config *config.StdinConfig) *StdinFrontend {
@@ -110,21 +114,44 @@ func (f *StdinFrontend) dispatchStdin() {
 // isHITL 返回当前是否处于 HITL 会话中（栈顶为 HITL 消费者）。
 // HITL 期间的输出独占一行，不重绘状态栏。
 func (f *StdinFrontend) isHITL() bool {
-	return f.stack.Top() == f.hitlConsumer
+	return f.hitlConsumer != nil && f.stack.Top() == f.hitlConsumer
 }
 
 // Write 实现 model.Context 的 Writer 回调。
 // raw mode 下 \n 不回车，手动补 \r。先清掉已有的 \r 避免双倍。
 // 如果有 status bar 在底部，先清再写最后重绘，确保新内容在状态栏上方。
 func (f *StdinFrontend) Write(s string) {
+	f.withTerminal(func() {
+		f.stream.finish()
+		f.writeRaw(s)
+	})
+}
+
+// withTerminal owns the input region and stream cursor for one render operation.
+func (f *StdinFrontend) withTerminal(fn func()) {
+	f.uiMu.Lock()
+	defer f.uiMu.Unlock()
+	if f.editor != nil {
+		restore := f.editor.suspendInput()
+		defer restore()
+	}
+	fn()
+}
+
+// writeRaw is used only while uiMu is held (or by the serial stream renderer).
+func (f *StdinFrontend) writeRaw(s string) {
 	content := strings.ReplaceAll(strings.ReplaceAll(s, "\r", ""), "\n", rawNL)
+	// The editable line must be redrawn at column zero, below every output block.
+	if f.editor != nil && f.editor.active.Load() && content != "" && !strings.HasSuffix(content, rawNL) {
+		content += rawNL
+	}
 	f.sb.WithLock(func() {
 		if f.sb.Active() && !f.isHITL() {
 			f.sb.Clear()
 		}
-		fmt.Print(content)
+		fmt.Fprint(f.stream.out, content)
 		if f.sb.Active() && !f.isHITL() {
-			fmt.Fprint(os.Stderr, "\r\n")
+			fmt.Fprint(f.stream.errOut, rawNL)
 			f.sb.Draw()
 		}
 	})
@@ -133,6 +160,10 @@ func (f *StdinFrontend) Write(s string) {
 // handleToken 处理 WriteToken 回调：text/thinking 走流式增量渲染，
 // tool 类 token 先定稿未完成的流式段落再按整块渲染。done 定稿全部。
 func (f *StdinFrontend) handleToken(kind model.RenderKind, content string, done bool) {
+	f.withTerminal(func() { f.renderToken(kind, content, done) })
+}
+
+func (f *StdinFrontend) renderToken(kind model.RenderKind, content string, done bool) {
 	switch kind {
 	case model.KindText, model.KindThinking:
 		if content != "" {
@@ -189,7 +220,7 @@ func (f *StdinFrontend) writeToolCall(content string) {
 	if content == "" {
 		return
 	}
-	f.Write("\n" + block(markerText, content))
+	f.writeRaw("\n" + block(markerText, content) + "\n")
 }
 
 // writeToolResult 渲染工具结果 token。
@@ -200,7 +231,7 @@ func (f *StdinFrontend) writeToolResult(content string) {
 	if content == "" {
 		return
 	}
-	f.Write("\n\033[38;5;244m" + block(markerTool, content) + "\033[0m")
+	f.writeRaw("\n\033[38;5;244m" + block(markerTool, content) + "\033[0m\n")
 }
 
 // decide 执行一次 HITL 决策会话，实现 model.Context 的 Decide 契约。
@@ -209,9 +240,10 @@ func (f *StdinFrontend) writeToolResult(content string) {
 func (f *StdinFrontend) decide(req *hitl.InterruptRequest) hitl.Decision {
 	// 先定稿未完成的流式段落：HITL 提示会移动光标，悬挂的原始行会让
 	// 之后的擦除偏移错位（擦掉 HITL 输出或残留半截内容）
-	f.stream.finish()
-
-	f.stack.Push(f.hitlConsumer)
+	f.withTerminal(func() {
+		f.stream.finish()
+		f.stack.Push(f.hitlConsumer)
+	})
 	defer func() {
 		f.stack.Pop()
 		// 清掉 HITL 会话内已敲未消费的残留，避免污染下次输入
@@ -244,6 +276,13 @@ func (f *StdinFrontend) Run() error {
 		return fmt.Errorf("line editor: %w", err)
 	}
 	f.editor = editor
+	editor.renderMu = &f.uiMu
+	editor.beforeLeave = func() {
+		// Committing the editable line would invalidate streamRenderer.rows.
+		restore := editor.suspendInput()
+		f.stream.finish()
+		restore()
+	}
 	defer editor.Close()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -254,7 +293,9 @@ func (f *StdinFrontend) Run() error {
 	}()
 
 	// 命令补全候选：Commands() 在运行期不变（全部 Init 时注册），启动时缓存一次
-	editor.SetCompleter(newCompleter(f.engine.Commands()))
+	commands := append([]model.Command(nil), f.engine.Commands()...)
+	commands = append(commands, model.Command{Name: "/approval", Description: "List or resolve pending session approvals"})
+	editor.SetCompleter(newCompleter(commands))
 
 	f.hitlConsumer = NewHITLConsumer(f.cancelCh, f.Write)
 	f.keyWatcher = &keyWatcher{cancelCh: f.cancelCh}
@@ -288,6 +329,7 @@ func (f *StdinFrontend) Run() error {
 	// 非活跃时空转。ctx 与前端同生命周期。
 	sbCtx, sbCancel := context.WithCancel(context.Background())
 	defer sbCancel()
+	defer f.stopSessionEvents()
 	go f.sb.Run(sbCtx, func() bool { return f.stack.Top() == f.hitlConsumer })
 
 	for {
@@ -298,7 +340,7 @@ func (f *StdinFrontend) Run() error {
 
 		// Esc 取消当前输入
 		if canceled {
-			fmt.Print("\r\n") // 换行，准备下一次输入
+			// ReadLine has already committed the cancelled line.
 			continue
 		}
 
@@ -307,7 +349,8 @@ func (f *StdinFrontend) Run() error {
 		case line == "":
 			continue
 		case line == "/quit" || line == "/exit" || line == "/q":
-			fmt.Print("bye\r\n")
+			f.stopSessionEvents()
+			f.Write("bye\n")
 			return nil
 		}
 
@@ -319,12 +362,43 @@ func (f *StdinFrontend) Run() error {
 			}
 		}
 
+		if err := f.ensureSessionEvents(); err != nil {
+			f.Write(fmt.Sprintf("error: %v\n", err))
+			if isDraftPrompt(line) {
+				f.editor.PreserveInput(line)
+				continue
+			}
+		}
+		// Approval decisions come only from a local user input, never through
+		// Engine.Eval (which Agents can invoke as a tool).
+		if f.handleApprovalCommand(line) {
+			continue
+		}
 		commandCtx := agentcontrol.WithBinding(context.Background(), f.binding)
 		commandCtx = agentcontrol.WithCLISecurityClientID(commandCtx, f.connectionID)
-		ctx := model.NewContext(commandCtx, f.Write, f.decide, nil)
-
-		// 注入 WriteToken — 所有渲染逻辑收敛至此
-		ctx.WriteToken = f.handleToken
+		// Capture the selected subscription for this command, rather than reading
+		// mutable frontend binding from a delayed callback.
+		events := f.events
+		writer := func(s string) {
+			if events != nil && f.binding.Get() == events.sessionID {
+				if !events.waitLatest() && f.binding.Get() == events.sessionID {
+					f.Write("[session event output delayed; use /history if needed]\n")
+				}
+			}
+			f.Write(s)
+		}
+		decide := func(req *hitl.InterruptRequest) hitl.Decision {
+			if events != nil {
+				events.waitLatest()
+			}
+			return f.decide(req)
+		}
+		ctx := model.NewContext(commandCtx, writer, decide, nil)
+		ctx.Paginate = f.paginate
+		// No-persistence mode has no hub. The old callback is its only renderer.
+		if events == nil {
+			ctx.WriteToken = f.handleToken
+		}
 
 		// 所有命令（含斜杠命令）统一走取消监听 + 状态栏事件驱动：
 		// 长耗时命令（/compact /new 的固化与压缩）期间 Esc 可取消，
@@ -363,7 +437,6 @@ func (k *keyWatcher) Consume(ev KeyEvent) bool {
 	// atomic.Pointer 保证与 attach/detach 并发安全（Consume 在 decoder goroutine）
 	if ca := k.cancelAgent.Load(); ca != nil {
 		// 立即写反馈，不等 agent goroutine 退出（stderr raw mode 要 \r\n）
-		fmt.Fprint(os.Stderr, "\r\n  ⏹ cancelling...\r\n")
 		(*ca)()
 	}
 	return true
@@ -444,16 +517,34 @@ func (f *StdinFrontend) runWithCancel(ctx *model.Context, line string) {
 	f.agentCtx, f.agentCancel = context.WithCancel(parentCtx)
 
 	// 注入事件总线：命令（Session.Compact / handleNew 等）经此发阶段事件
-	ctx.Publish = f.sb.Publish
-	ctx.Publish(runtimeconfig.EventPhase, runtimeconfig.PhaseEvent{Kind: runtimeconfig.PhaseBegin})
+	ctx.Publish = func(event string, data any) {
+		f.uiMu.Lock()
+		defer f.uiMu.Unlock()
+		f.sb.Publish(event, data)
+	}
+	f.withTerminal(func() {
+		f.stream.finish()
+		f.sb.Publish(runtimeconfig.EventPhase, runtimeconfig.PhaseEvent{Kind: runtimeconfig.PhaseBegin})
+	})
 	defer func() {
-		ctx.Publish(runtimeconfig.EventPhase, runtimeconfig.PhaseEvent{Kind: runtimeconfig.PhaseEnd})
+		if f.events != nil {
+			f.events.waitLatest()
+			if f.events.integrity != nil {
+				f.reportReplayIntegrity(f.events, f.events.integrity())
+			}
+		}
+		f.withTerminal(func() {
+			f.stream.finish()
+			f.sb.Publish(runtimeconfig.EventPhase, runtimeconfig.PhaseEvent{Kind: runtimeconfig.PhaseEnd})
+		})
 	}()
 
 	// 包装取消回调：用户取消时置 cancelledByUser，避免 Eval 返回的取消错误被当异常打印
+	cancel := f.agentCancel
 	f.keyWatcher.attach(func() {
 		f.cancelledByUser.Store(true)
-		f.agentCancel()
+		cancel()
+		f.Write("\n  ⏹ cancelling...\n")
 	})
 	defer func() {
 		f.keyWatcher.detach()
@@ -468,11 +559,27 @@ func (f *StdinFrontend) runWithCancel(ctx *model.Context, line string) {
 	boundSessionID := f.binding.Get()
 
 	err := f.engine.Eval(ctx, line)
+	next := f.binding.Get()
+	fields := strings.Fields(line)
+	// Re-selecting the current persisted session explicitly is also a recovery
+	// operation: repaint durable history instead of relying on a damaged stream.
+	replayCurrent := err == nil && next != "" && len(fields) == 2 && fields[0] == "/resume" && fields[1] == next
+	if boundSessionID != next || replayCurrent {
+		f.stopSessionEvents()
+		f.liveSessionID = next
+		if next != "" {
+			f.Write(fmt.Sprintf("Resumed session %s. Loading conversation history...\n", terminalText(next)))
+			// Attach immediately, including when the user is idle after /resume.
+			if attachErr := f.ensureSessionEventsContext(ctx.Ctx); attachErr != nil {
+				f.Write(fmt.Sprintf("error: %v\n", attachErr))
+			}
+		}
+	}
 	if boundSessionID != "" && f.binding.Get() == "" {
 		f.releaseSessionReference()
 	}
 
 	if !f.cancelledByUser.Load() && err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\r\n", err)
+		f.Write(fmt.Sprintf("error: %v\n", err))
 	}
 }

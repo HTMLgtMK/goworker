@@ -673,7 +673,7 @@ Clients use the canonical `sessionId` for ACP prompts and x-goworker calls. For 
   {"tools":[{"name":"read_file","description":"Read a workspace file","schema":"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}","risk_level":"low"}]}
   ```
 
-  等级从低到高为 `benign`、`low`、`medium`、`elevated`、`high`、`critical`、`unclassified`、`reserved`；后两者表示未知或保留，不是可配置的 reviewer 上下界。Accept Edits 使用设备工具声明的等级参与风险评估；缺失或无效等级按 `unclassified` 处理，除更高优先级的边界及有效 session 授权外走人工审批。服务端不验证扩展声明的真实性：声明低风险可能导致自动放行，工具实现方必须如实声明并自行执行文件、网络和设备权限边界。
+  等级从低到高为 `benign`、`low`、`medium`、`elevated`、`high`、`critical`、`unclassified`、`reserved`；后两者表示未知或保留，不是可配置的 reviewer 上下界。各 session 审批模式统一使用注册设备工具提供方声明的风险等级；缺失或无效等级按 `unclassified` 处理，仍由审批模式、权限门控和更高优先级边界决策。服务端不验证扩展声明的真实性：声明低风险可能导致自动放行，工具实现方必须如实声明并自行执行文件、网络和设备权限边界。
 
   MCP 工具在 `tools/list` 的单个工具 `_meta` 中声明同一等级，字段名是项目扩展 `x-goworker/risk_level`，不是 schema 或工具描述：
 
@@ -681,7 +681,7 @@ Clients use the canonical `sessionId` for ACP prompts and x-goworker calls. For 
   {"name":"example_tool","description":"Example","inputSchema":{"type":"object"},"_meta":{"x-goworker/risk_level":"medium"}}
   ```
 
-  该声明仅供 Accept Edits 分流；缺失、非字符串或无效值按 `unclassified` 处理，不根据名称、描述或 schema 猜测等级。其他 session 模式仍按各自现有策略处理。
+  注册时统一归一为 `risk_level`，各 session 审批模式均使用该声明；缺失、非字符串或无效值按 `unclassified` 处理，不根据名称、描述或 schema 猜测等级。注册提供方负责声明真实性。现有权限门控不变。
 - **兼容旧描述符值**：`never → low`、`mode → unclassified`、`always → critical`，其中 `always` 仍需审批，但不再映射为 `always_hitl`；旧值只在 relay 边界转换。
 
 - **legacy 工具策略参考**：下表的 `mode` 指旧 `sandbox.mode`，不是 session 的 `approvalMode`。它描述 legacy policy 的一般路径，不能单独用于推断已启用 session policy 时的最终结果：
@@ -693,7 +693,7 @@ Clients use the canonical `sessionId` for ACP prompts and x-goworker calls. For 
   | strict / readonly | 放行 | 拒绝 |
   | off | 放行（`always_hitl` 仍询问） | 放行（`always_hitl` 仍询问） |
 
-  `accept_edits` 使用 `sandbox.reviewer_min_risk` / `reviewer_max_risk`（含两端，默认 medium）路由 reviewer；普通有界命令低于下限确定性放行，区间内进入 reviewer；复杂 shell 命令在不高于上限时仍进入 reviewer，即使低于下限；高于上限进入 HITL。设备声明及 MCP tools/list `_meta.x-goworker/risk_level` 在 accept_edits 下作为风险等级输入；缺失或无效按 unknown 进入人工审批，不授予能力。
+  `accept_edits` 使用 `sandbox.reviewer_min_risk` / `reviewer_max_risk`（含两端，默认 medium）路由 reviewer；普通有界命令低于下限确定性放行，区间内进入 reviewer；复杂 shell 命令在不高于上限时仍进入 reviewer，即使低于下限；高于上限进入 HITL。设备及 MCP 的有效风险声明是各模式的风险等级输入；缺失或无效按 unclassified 处理，不授予资源能力。
   `sandbox.mode: strict/readonly` 拒绝未知风险，以及缺少宿主可信能力和副作用证明的外部工具；明确的 `always_hitl` 策略在 Auto
   下拒绝而不请求人工。UI 必须以实际审批请求及其 options 为准，不能拿上表自行批准。
 
@@ -816,3 +816,7 @@ App 打开到无会话草稿或用户显式新建草稿时，生成客户端唯�
 
 `greeting` 是不可变的结果对象，或 null（老会话、未绑定的新会话）；重入、重连、归档、compact、rewind 不重新生成。
 服务端独立写入 session JSONL 的 `kind: "greeting"` 行，而非 message。消息流、LLM 正式上下文、记忆提取、run token 用量不包含欢迎语生成数据。仅有 greeting 的空 session 不因此变成有效历史会话。V1 不包含流式欢迎语、历史编辑、定时刷新及自动执行 suggestions。
+
+## Scheduled tasks (optional)
+
+Cron starts automatically with the persistent Agent host; no additional configuration is needed. When available, `x-goworker/capabilities` lists `x-goworker/cron/*`. See [Scheduler V1 wire contract](../../docs/scheduler-v1.md#ACP-and-Agent-tools). Use an explicitly loaded session; `cron.updated` is a live-only session event (seq=0). `run.started.payload.input_metadata` carries generic `{source,source_id,request_id}` for all managed inputs; scheduled runs set `source:"scheduled"` with Schedule ID and Execution ID as the two identifiers, and also publish `payload.input` (text). History replay includes `_meta["x-goworker.input"]` with the same metadata. The Go host timer is not an Android process-wake guarantee.

@@ -32,7 +32,7 @@ func TestStartRunInjectsTrustedRunIdentity(t *testing.T) {
 	_, _, _ = newSupRuntime(t, m, "identity-session", "reply", false)
 	identityCh := make(chan RunIdentity, 1)
 	h, err := m.StartRun("identity-session", RunRequest{
-		Input: "q",
+		Input: core.TextInput("q"),
 		ToolSource: func(ctx context.Context) []core.Tool {
 			identity, ok := RunIdentityFromContext(ctx)
 			if !ok {
@@ -71,7 +71,7 @@ func TestStartRunRejectsArchivedRuntime(t *testing.T) {
 		t.Fatalf("MarkArchived: %v", err)
 	}
 
-	if _, err := m.StartRun("archived", RunRequest{Input: "q"}, RunCallbacks{}); !errors.Is(err, ErrSessionArchived) {
+	if _, err := m.StartRun("archived", RunRequest{Input: core.TextInput("q")}, RunCallbacks{}); !errors.Is(err, ErrSessionArchived) {
 		t.Fatalf("StartRun after archive = %v, want ErrSessionArchived", err)
 	}
 }
@@ -81,7 +81,7 @@ func TestMarkArchivedRejectsActiveRun(t *testing.T) {
 	defer m.Close()
 
 	_, started, release := newSupRuntime(t, m, "active", "reply", true)
-	h, err := m.StartRun("active", RunRequest{Input: "q"}, RunCallbacks{})
+	h, err := m.StartRun("active", RunRequest{Input: core.TextInput("q")}, RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestRetireRejectsActiveRun(t *testing.T) {
 	defer m.Close()
 
 	_, started, release := newSupRuntime(t, m, "retire-active", "reply", true)
-	h, err := m.StartRun("retire-active", RunRequest{Input: "q"}, RunCallbacks{})
+	h, err := m.StartRun("retire-active", RunRequest{Input: core.TextInput("q")}, RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestStartRunRejectsRetiredRuntime(t *testing.T) {
 	if err := rt.Retire(); err != nil {
 		t.Fatalf("Retire: %v", err)
 	}
-	if _, err := m.StartRun("retired", RunRequest{Input: "q"}, RunCallbacks{}); !errors.Is(err, ErrSessionRetired) {
+	if _, err := m.StartRun("retired", RunRequest{Input: core.TextInput("q")}, RunCallbacks{}); !errors.Is(err, ErrSessionRetired) {
 		t.Fatalf("StartRun after retire = %v, want ErrSessionRetired", err)
 	}
 	if run := rt.Active(); run != nil {
@@ -164,7 +164,7 @@ func TestArchiveFailureRestoresAdmission(t *testing.T) {
 	}
 
 	// 回滚后必须恢复可提交状态:不得残留 archived=true 的只读半状态。
-	h, err := m.StartRun("rollback", RunRequest{Input: "q"}, testRunCallbacks(&strings.Builder{}))
+	h, err := m.StartRun("rollback", RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun after failed archive commit: %v", err)
 	}
@@ -241,7 +241,7 @@ func TestRunWaitImpliesActiveCleared(t *testing.T) {
 	}
 
 	for i := 0; i < 20; i++ {
-		h, err := m.StartRun("seq", RunRequest{Input: "q"}, RunCallbacks{})
+		h, err := m.StartRun("seq", RunRequest{Input: core.TextInput("q")}, RunCallbacks{})
 		if err != nil {
 			t.Fatalf("run #%d rejected right after Wait: %v", i, err)
 		}
@@ -264,7 +264,7 @@ func TestRunSurvivesDisconnect(t *testing.T) {
 	// 提交方 goroutine:StartRun 返回即退出——不 Wait、不再触碰 cb(契约①)。
 	out := make(chan startOutcome, 1)
 	go func() {
-		h, err := m.StartRun("disc", RunRequest{Input: "q-A"}, testRunCallbacks(&strings.Builder{}))
+		h, err := m.StartRun("disc", RunRequest{Input: core.TextInput("q-A")}, testRunCallbacks(&strings.Builder{}))
 		out <- startOutcome{h: h, err: err}
 	}()
 	var h RunHandle
@@ -299,13 +299,13 @@ func TestStartRunQueuedOnGlobalSlot(t *testing.T) {
 	stA, startedA, releaseA := newSupRuntime(t, m, "session-A", "reply-A", true)
 	stB, startedB, _ := newSupRuntime(t, m, "session-B", "reply-B", false)
 
-	hA, err := m.StartRun("session-A", RunRequest{Input: "q-A"}, testRunCallbacks(&strings.Builder{}))
+	hA, err := m.StartRun("session-A", RunRequest{Input: core.TextInput("q-A")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun A: %v", err)
 	}
 	waitStarted(t, startedA) // A 占住唯一 runSlots 槽
 
-	hB, err := m.StartRun("session-B", RunRequest{Input: "q-B"}, testRunCallbacks(&strings.Builder{}))
+	hB, err := m.StartRun("session-B", RunRequest{Input: core.TextInput("q-B")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun B while slot held: %v", err)
 	}
@@ -339,17 +339,17 @@ func TestStartRunPendingBounded(t *testing.T) {
 	_, startedC, _ := newSupRuntime(t, m, "s-C", "reply-C", false)
 	newSupRuntime(t, m, "s-D", "reply-D", false)
 
-	hA, err := m.StartRun("s-A", RunRequest{Input: "q-A"}, testRunCallbacks(&strings.Builder{}))
+	hA, err := m.StartRun("s-A", RunRequest{Input: core.TextInput("q-A")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun A: %v", err)
 	}
 	waitStarted(t, startedA)
 
-	hB, err := m.StartRun("s-B", RunRequest{Input: "q-B"}, testRunCallbacks(&strings.Builder{}))
+	hB, err := m.StartRun("s-B", RunRequest{Input: core.TextInput("q-B")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun B: %v", err)
 	}
-	hC, err := m.StartRun("s-C", RunRequest{Input: "q-C"}, testRunCallbacks(&strings.Builder{}))
+	hC, err := m.StartRun("s-C", RunRequest{Input: core.TextInput("q-C")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun C: %v", err)
 	}
@@ -362,7 +362,7 @@ func TestStartRunPendingBounded(t *testing.T) {
 
 	// pending 容量 2 已被 B/C 的预留占满(预留发生在 StartRun 同步段):第 4 个
 	// 提交立即拒绝。
-	if _, err := m.StartRun("s-D", RunRequest{Input: "q-D"}, testRunCallbacks(&strings.Builder{})); !errors.Is(err, ErrTooManyPending) {
+	if _, err := m.StartRun("s-D", RunRequest{Input: core.TextInput("q-D")}, testRunCallbacks(&strings.Builder{})); !errors.Is(err, ErrTooManyPending) {
 		t.Fatalf("4th StartRun = %v, want ErrTooManyPending", err)
 	}
 	// 被拒的 D 不得占位/开工(拒绝发生在记账占位之前)。
@@ -385,13 +385,13 @@ func TestStartRunSecondRunRejected(t *testing.T) {
 	defer m.Close()
 	_, started, release := newSupRuntime(t, m, "solo", "reply", true)
 
-	h1, err := m.StartRun("solo", RunRequest{Input: "q"}, testRunCallbacks(&strings.Builder{}))
+	h1, err := m.StartRun("solo", RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("first StartRun: %v", err)
 	}
 	waitStarted(t, started)
 
-	if _, err := m.StartRun("solo", RunRequest{Input: "q2"}, testRunCallbacks(&strings.Builder{})); !errors.Is(err, ErrRunActive) {
+	if _, err := m.StartRun("solo", RunRequest{Input: core.TextInput("q2")}, testRunCallbacks(&strings.Builder{})); !errors.Is(err, ErrRunActive) {
 		t.Fatalf("second StartRun = %v, want ErrRunActive", err)
 	}
 
@@ -417,7 +417,7 @@ func TestStartRunAtomicOccupy(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			var buf strings.Builder // 每 goroutine 独立 cb:成功者唯一(契约①),拒绝者的 cb 不会被触碰
-			h, err := m.StartRun("atomic", RunRequest{Input: fmt.Sprintf("q-%d", i)}, testRunCallbacks(&buf))
+			h, err := m.StartRun("atomic", RunRequest{Input: core.TextInput(fmt.Sprintf("q-%d", i))}, testRunCallbacks(&buf))
 			outcomes <- startOutcome{h: h, err: err}
 		}(i)
 	}
@@ -488,7 +488,7 @@ func TestStartRunJournalsQueuedBeforeReturn(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 
-	h, err := m.StartRun("jq", RunRequest{Input: "q"}, testRunCallbacks(&strings.Builder{}))
+	h, err := m.StartRun("jq", RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -557,7 +557,7 @@ func TestStartRunRejectsWhenQueuedJournalFails(t *testing.T) {
 	}
 
 	// 注错提交:拒绝 + 错误链(sentinel 与底层因果都可 errors.Is 判)+ 零句柄。
-	h, err := m.StartRun("journal-reject", RunRequest{Input: "q"}, testRunCallbacks(&strings.Builder{}))
+	h, err := m.StartRun("journal-reject", RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
 	if !errors.Is(err, ErrRunJournalWrite) {
 		t.Fatalf("StartRun with failing journal = %v, want ErrRunJournalWrite", err)
 	}
@@ -584,7 +584,7 @@ func TestStartRunRejectsWhenQueuedJournalFails(t *testing.T) {
 	// 恢复 journal 后同会话重提成功 = active 清退(不撞 ErrRunActive)与 pending
 	// 令牌归还(容量 1 不撞 ErrTooManyPending)的联合证明;随后走完正常生命周期。
 	jr.appendErr = nil
-	h2, err := m.StartRun("journal-reject", RunRequest{Input: "q2"}, testRunCallbacks(&strings.Builder{}))
+	h2, err := m.StartRun("journal-reject", RunRequest{Input: core.TextInput("q2")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun after journal recovery = %v, want nil(failed write left residue: pending token or active)", err)
 	}
@@ -627,7 +627,7 @@ func TestStartRunRejectsWhenEventHubSeedingFails(t *testing.T) {
 	}
 
 	// 注错提交:拒绝 + 错误链 + 零句柄。
-	h, err := m.StartRun("hub-seed-reject", RunRequest{Input: "q"}, testRunCallbacks(&strings.Builder{}))
+	h, err := m.StartRun("hub-seed-reject", RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
 	if err == nil {
 		t.Fatal("StartRun with failing hub seeding = nil, want error(I3:绝不返回看似健康的 run)")
 	}
@@ -655,7 +655,7 @@ func TestStartRunRejectsWhenEventHubSeedingFails(t *testing.T) {
 	// 恢复播种后同会话重提成功 = active 清退(不撞 ErrRunActive)与 pending 令牌
 	// 归还(容量 1 不撞 ErrTooManyPending)的联合证明;随后走完正常生命周期。
 	ej.seqRangeErr = nil
-	h2, err := m.StartRun("hub-seed-reject", RunRequest{Input: "q2"}, testRunCallbacks(&strings.Builder{}))
+	h2, err := m.StartRun("hub-seed-reject", RunRequest{Input: core.TextInput("q2")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun after seeding recovery = %v, want nil(failed wiring left residue: pending token or active)", err)
 	}
@@ -738,13 +738,13 @@ func TestCancelIsolation(t *testing.T) {
 	stA, startedA, releaseA := newCancelRuntime(t, m, "session-A", "reply-A")
 	stB, _, _ := newCancelRuntime(t, m, "session-B", "reply-B") // B 排队取消:provider 不会被调用
 
-	hA, err := m.StartRun("session-A", RunRequest{Input: "q-A"}, testRunCallbacks(&strings.Builder{}))
+	hA, err := m.StartRun("session-A", RunRequest{Input: core.TextInput("q-A")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun A: %v", err)
 	}
 	waitStarted(t, startedA) // A 占住唯一 runSlots 槽
 
-	hB, err := m.StartRun("session-B", RunRequest{Input: "q-B"}, testRunCallbacks(&strings.Builder{}))
+	hB, err := m.StartRun("session-B", RunRequest{Input: core.TextInput("q-B")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun B while slot held: %v", err)
 	}
@@ -800,7 +800,7 @@ func TestCancelRunningRun(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 
-	h, err := m.StartRun("cancel-running", RunRequest{Input: "q"}, testRunCallbacks(&strings.Builder{}))
+	h, err := m.StartRun("cancel-running", RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -834,7 +834,7 @@ func TestCancelUnknownRun(t *testing.T) {
 	_, started, release := newCancelRuntime(t, m, "known", "reply")
 	newCancelRuntime(t, m, "idle", "reply") // 从未运行:无在途 Run
 
-	h, err := m.StartRun("known", RunRequest{Input: "q"}, testRunCallbacks(&strings.Builder{}))
+	h, err := m.StartRun("known", RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -877,7 +877,7 @@ func TestCancelSyncRunRejected(t *testing.T) {
 	done := make(chan RunResult, 1)
 	go func() {
 		done <- rt.RecordRun(func(s *Session) (RunResult, error) {
-			return s.Run(context.Background(), RunRequest{Input: "q"}, testRunCallbacks(&strings.Builder{}))
+			return s.Run(context.Background(), RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
 		})
 	}()
 	waitStarted(t, started)
@@ -1013,7 +1013,7 @@ func TestSlowSubscriber(t *testing.T) {
 	}}}
 	fx := newEventRunRuntime(t, m, pv)
 
-	h, err := m.StartRun(fx.sessionID, RunRequest{Input: "q"}, eventRunCallbacks())
+	h, err := m.StartRun(fx.sessionID, RunRequest{Input: core.TextInput("q")}, eventRunCallbacks())
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -1166,7 +1166,7 @@ func TestStartRunEmitsJournalEvents(t *testing.T) {
 	}}
 	fx := newEventRunRuntime(t, m, pv)
 
-	h, err := m.StartRun(fx.sessionID, RunRequest{Input: "q"}, eventRunCallbacks())
+	h, err := m.StartRun(fx.sessionID, RunRequest{Input: core.TextInput("q")}, eventRunCallbacks())
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -1329,7 +1329,7 @@ func TestStartRunJournalsRealTokens(t *testing.T) {
 
 	// daemon run/start 的提交形态:全 nil 回调(C2 的生产入口形状——修复前本
 	// 测试失败,三类 token 派生事件全部缺席)。
-	h, err := m.StartRun(fx.sessionID, RunRequest{Input: "q"}, RunCallbacks{})
+	h, err := m.StartRun(fx.sessionID, RunRequest{Input: core.TextInput("q")}, RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -1488,7 +1488,7 @@ func TestStartRunInjectsRunContextValues(t *testing.T) {
 		hits = append(hits, probeHit{where: where, a: ctx.Value(probeKeyA{}), b: ctx.Value(probeKeyB{})})
 	}
 
-	req := RunRequest{Input: "q"}
+	req := RunRequest{Input: core.TextInput("q")}
 	req.ToolSource = func(ctx context.Context) []core.Tool {
 		record("toolsource", ctx)
 		return []core.Tool{{
@@ -1620,7 +1620,7 @@ func TestStartRunEmitsRunLifecycleEvents(t *testing.T) {
 		}}
 		fx := newEventRunRuntime(t, m, pv)
 
-		h, err := m.StartRun(fx.sessionID, RunRequest{Input: "q"}, eventRunCallbacks())
+		h, err := m.StartRun(fx.sessionID, RunRequest{Input: core.TextInput("q")}, eventRunCallbacks())
 		if err != nil {
 			t.Fatalf("StartRun: %v", err)
 		}
@@ -1645,7 +1645,7 @@ func TestStartRunEmitsRunLifecycleEvents(t *testing.T) {
 		defer m.Close()
 		fx := newEventRunRuntime(t, m, &captureProvider{chatErr: errors.New("boom provider")})
 
-		h, err := m.StartRun(fx.sessionID, RunRequest{Input: "q"}, eventRunCallbacks())
+		h, err := m.StartRun(fx.sessionID, RunRequest{Input: core.TextInput("q")}, eventRunCallbacks())
 		if err != nil {
 			t.Fatalf("StartRun: %v", err)
 		}
@@ -1689,13 +1689,13 @@ func TestStartRunEmitsRunLifecycleEvents(t *testing.T) {
 		fxA := newEventRunRuntime(t, m, hangPv)                                       // A:占住唯一全局槽挂起中
 		fxB := newEventRunRuntime(t, m, &gatedProvider{replies: []string{"reply-B"}}) // B:排队即取消,provider 不开工
 
-		if _, err := m.StartRun(fxA.sessionID, RunRequest{Input: "q-A"}, eventRunCallbacks()); err != nil {
+		if _, err := m.StartRun(fxA.sessionID, RunRequest{Input: core.TextInput("q-A")}, eventRunCallbacks()); err != nil {
 			t.Fatalf("StartRun A: %v", err)
 		}
-		// StartRun returns on acceptance, not acquisition of a global slot.
-		// Wait for A to actually enter the provider before submitting B.
+		// StartRun returns on admission, not when it acquires the global slot.
+		// Wait for A to occupy it before submitting the run we intend to cancel.
 		waitStarted(t, startedA)
-		hB, err := m.StartRun(fxB.sessionID, RunRequest{Input: "q-B"}, eventRunCallbacks())
+		hB, err := m.StartRun(fxB.sessionID, RunRequest{Input: core.TextInput("q-B")}, eventRunCallbacks())
 		if err != nil {
 			t.Fatalf("StartRun B: %v", err)
 		}
@@ -1777,7 +1777,7 @@ func TestTitleMiddlewareProposesFirstTurn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	h, err := m.StartRun(st.SessionID(), RunRequest{Input: "q"}, eventRunCallbacks())
+	h, err := m.StartRun(st.SessionID(), RunRequest{Input: core.TextInput("q")}, eventRunCallbacks())
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}

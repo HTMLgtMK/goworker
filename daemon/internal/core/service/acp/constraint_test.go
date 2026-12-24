@@ -54,16 +54,16 @@ func TestACPHandlerSurfaceImportConstraint(t *testing.T) {
 	}
 }
 
-// TestRunControlSourceExcludesSyncEntryPoints keeps host-only StartRunSync/CancelRunSync
+// TestRunControlSourceExcludesHostEntryPoints keeps host-only SubmitRun/CancelRunSync
 // off the ACP interface, preventing transport callers from bypassing lease fencing. Reflection
 // verifies the negative constraint (Go has no negative interface assertion); compile-time
 // assertions cover the trusted InternalRunner implementations.
-func TestRunControlSourceExcludesSyncEntryPoints(t *testing.T) {
+func TestRunControlSourceExcludesHostEntryPoints(t *testing.T) {
 	iface := reflect.TypeOf((*model.RunControlSource)(nil)).Elem()
-	// 负向:同步宿主入口的两个方法不得进入 ACP 消费面。
-	for _, m := range []string{"StartRunSync", "CancelRunSync"} {
+	// 负向:宿主内部入口的两个方法不得进入 ACP 消费面。
+	for _, m := range []string{"SubmitRun", "CancelRunSync"} {
 		if _, ok := iface.MethodByName(m); ok {
-			t.Errorf("model.RunControlSource 含 %s(两面的方法集分离被破坏:同步宿主入口是 agentcontrol.InternalRunner 受限面,不得回流 ACP 消费面——ACP 面将结构性绕过 fencing,见 capability.go 方法集纪律)", m)
+			t.Errorf("model.RunControlSource 含 %s(两面的方法集分离被破坏:宿主内部入口是 agentcontrol.InternalRunner 受限面,不得回流 ACP 消费面——ACP 面将结构性绕过 fencing,见 capability.go 方法集纪律)", m)
 		}
 	}
 	// 正向锚点:fencing 面必须仍在,防止接口被改空后本守卫静默通过。

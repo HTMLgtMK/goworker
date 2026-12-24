@@ -151,7 +151,7 @@ func TestManagedRunCapturesSecurityStateAtAcceptance(t *testing.T) {
 	}
 
 	handle, err := manager.StartRun("security-run", RunRequest{
-		Input: "run",
+		Input: core.TextInput("run"),
 		ToolSource: func(ctx context.Context) []core.Tool {
 			state, ok := SecurityStateSnapshotFromContext(ctx)
 			if !ok {
@@ -363,7 +363,7 @@ func TestSessionSecuritySnapshotIsRunScoped(t *testing.T) {
 		},
 	})
 	result, err := s.Run(t.Context(), RunRequest{
-		Input: "run",
+		Input: core.TextInput("run"),
 		ToolSource: func(ctx context.Context) []core.Tool {
 			if err := s.SetApprovalMode(session.ApprovalModeAuto); err != nil {
 				t.Errorf("SetApprovalMode during run: %v", err)
@@ -516,7 +516,7 @@ func TestUnmanagedManualSessionRunExecutesTrustedLowRiskBash(t *testing.T) {
 	})
 
 	var output strings.Builder
-	result, err := s.Run(context.Background(), RunRequest{Input: "run the safe command"}, RunCallbacks{
+	result, err := s.Run(context.Background(), RunRequest{Input: core.TextInput("run the safe command")}, RunCallbacks{
 		WriteToken: func(_ RenderKind, content string, _ bool) { output.WriteString(content) },
 	})
 	if err != nil || result.State != RunCompleted {

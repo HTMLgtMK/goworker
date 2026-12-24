@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
+	xgw "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
 // mapping_test.go 钉 SessionInfoFromDomain 的 wire 形状纪律（Plan A3 三态上 wire）：
@@ -54,5 +56,38 @@ func TestSessionInfoFromDomainStatePassthrough(t *testing.T) {
 	}
 	if string(rawBare) != `{"sessionId":"session_abc","cwd":"","titleVersion":0}` {
 		t.Fatalf("bare wire = %s, want state omitted (omitempty 兼容旧客户端)", rawBare)
+	}
+}
+
+func TestSessionUpdateFromDomainInputMetadata(t *testing.T) {
+	metadata := core.InputMetadata{Source: "event", SourceID: "source", RequestID: "request"}
+	update := model.SessionUpdate{
+		Kind:          model.SessionUpdateUserMessageChunk,
+		Content:       &model.SessionContent{Type: "text", Text: "prompt"},
+		InputMetadata: &metadata,
+	}
+	body := SessionUpdateFromDomain(update)
+	data, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		SessionUpdate string `json:"sessionUpdate"`
+		Content       struct {
+			Type, Text string
+		} `json:"content"`
+		Meta map[string]core.InputMetadata `json:"_meta"`
+	}
+	if err = json.Unmarshal(data, &wire); err != nil || wire.SessionUpdate != update.Kind || wire.Content.Type != "text" || wire.Content.Text != "prompt" || len(wire.Meta) != 1 || wire.Meta[xgw.InputMetadataKey] != metadata {
+		t.Fatalf("wire payload: %s, err %v", data, err)
+	}
+	update.InputMetadata = nil
+	data, err = json.Marshal(SessionUpdateFromDomain(update))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain map[string]json.RawMessage
+	if err = json.Unmarshal(data, &plain); err != nil || plain["_meta"] != nil {
+		t.Fatalf("historical user message unexpectedly got metadata: %s, %v", data, err)
 	}
 }

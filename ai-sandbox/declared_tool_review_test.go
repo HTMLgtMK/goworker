@@ -2,29 +2,40 @@ package sandbox
 
 import "testing"
 
-func TestDeclaredToolApprovalDoesNotTrustMetadata(t *testing.T) {
+func TestRegisteredToolRiskDeclarationAcrossApprovalModes(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		approval ApprovalMode
 		mode     Mode
+		metadata map[string]string
+		risk     RiskLevel
 		want     EngineDecision
 	}{
-		{name: "auto reviews", approval: ApprovalModeAuto, mode: ModeNormal, want: EngineReview},
-		{name: "manual asks", approval: ApprovalModeManual, mode: ModeNormal, want: EngineAsk},
-		{name: "strict denies", approval: ApprovalModeAuto, mode: ModeStrict, want: EngineDeny},
-		{name: "readonly denies", approval: ApprovalModeAuto, mode: ModeReadOnly, want: EngineDeny},
+		{"manual low", ApprovalModeManual, ModeNormal, map[string]string{"risk_level": "low"}, RiskLow, EngineAllow},
+		{"auto low", ApprovalModeAuto, ModeNormal, map[string]string{"risk_level": "low"}, RiskLow, EngineAllow},
+		{"accept edits low", ApprovalModeAcceptEdits, ModeNormal, map[string]string{"risk_level": "low"}, RiskLow, EngineAllow},
+		{"manual medium", ApprovalModeManual, ModeNormal, map[string]string{"risk_level": "medium"}, RiskMedium, EngineAsk},
+		{"auto medium", ApprovalModeAuto, ModeNormal, map[string]string{"risk_level": "medium"}, RiskMedium, EngineReview},
+		{"accept edits medium", ApprovalModeAcceptEdits, ModeNormal, map[string]string{"risk_level": "medium"}, RiskMedium, EngineReview},
+		{"manual missing", ApprovalModeManual, ModeNormal, nil, RiskUnclassified, EngineAsk},
+		{"auto invalid", ApprovalModeAuto, ModeNormal, map[string]string{"risk_level": "bogus"}, RiskUnclassified, EngineReview},
+		{"accept edits unclassified", ApprovalModeAcceptEdits, ModeNormal, map[string]string{"risk_level": "unclassified"}, RiskUnclassified, EngineAsk},
+		{"manual gated low", ApprovalModeManual, ModeNormal, map[string]string{"risk_level": "low", "requires_permission": "true"}, RiskLow, EngineAsk},
+		{"manual force human", ApprovalModeManual, ModeNormal, map[string]string{"risk_level": "low", "permission_policy": "always_hitl"}, RiskLow, EngineAsk},
+		{"auto force human", ApprovalModeAuto, ModeNormal, map[string]string{"risk_level": "low", "permission_policy": "always_hitl"}, RiskLow, EngineDeny},
+		{"strict denies", ApprovalModeAuto, ModeStrict, map[string]string{"risk_level": "low"}, RiskLow, EngineDeny},
+		{"readonly denies", ApprovalModeManual, ModeReadOnly, map[string]string{"risk_level": "low"}, RiskLow, EngineDeny},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			snapshot, err := NewPolicySnapshot("session", tc.approval, &Config{Mode: tc.mode}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			request := Request{SessionID: "session", RunID: "run", ToolCallID: "call", ToolName: "tool", DeclaredTool: true,
-				ParameterSummary: `{"tool":"tool","arguments":{}}`, DeclaredMetadata: map[string]string{"risk_level": "benign"}}
+			request := Request{SessionID: "session", RunID: "run", ToolCallID: "call", ToolName: "tool", DeclaredTool: true, ParameterSummary: `{"tool":"tool","arguments":{}}`, DeclaredMetadata: tc.metadata}
 			engine := NewEngine()
 			out, err := engine.Decide(request, snapshot)
-			if err != nil || out.Decision != tc.want {
-				t.Fatalf("decision = %+v, error = %v; want %s", out, err, tc.want)
+			if err != nil || out.Decision != tc.want || out.Assessment.Level != tc.risk {
+				t.Fatalf("decision=%+v err=%v want %s/%s", out, err, tc.want, tc.risk)
 			}
 			resolved, err := engine.ResolveReview(request, snapshot, ReviewVerdictAllow)
 			if err != nil {
@@ -35,7 +46,7 @@ func TestDeclaredToolApprovalDoesNotTrustMetadata(t *testing.T) {
 				want = EngineAllow
 			}
 			if resolved.Decision != want {
-				t.Fatalf("resolved = %+v; want %s", resolved, want)
+				t.Fatalf("resolved=%+v want=%s", resolved, want)
 			}
 		})
 	}

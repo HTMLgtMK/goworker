@@ -70,3 +70,16 @@ func (a *TestAddon) Name() string             { return "test" }
 func (a *TestAddon) Tick(ctx context.Context) { a.n++ }
 func (a *TestAddon) Render() string           { return "test" }
 func (a *TestAddon) Reset()                   {}
+
+func TestBar_StopClearsDrawnBeforeFirstTick(t *testing.T) {
+	bar := New()
+	bar.Use(NewTestAddon())
+	out := captureStderr(t, func() {
+		bar.Start()
+		bar.WithLock(bar.Draw)
+		bar.Stop()
+	})
+	if !strings.HasSuffix(out, "\033[2K\r") || strings.Contains(out, "\n") {
+		t.Fatalf("transient bar must be cleared without a permanent line: %q", out)
+	}
+}

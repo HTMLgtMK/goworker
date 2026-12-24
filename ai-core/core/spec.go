@@ -48,8 +48,11 @@ type Message struct {
 	ToolCalls  []ToolCall                 `json:"tool_calls,omitempty"`
 	Thinking   Thinking                   `json:"thinking,omitempty"`
 	Custom     map[string]json.RawMessage `json:"custom,omitempty"`
-	MsgID      string                     `json:"-"`
-	CreatedAt  time.Time                  `json:"-"`
+	// InputMetadata is host-side provenance of an input message, not model
+	// request content. Session persistence and replay explicitly carry it.
+	InputMetadata *InputMetadata `json:"-"`
+	MsgID         string         `json:"-"`
+	CreatedAt     time.Time      `json:"-"`
 }
 
 // ToolCall 是 LLM 请求的函数调用。
@@ -206,7 +209,7 @@ type MiddlewareResponse struct {
 // BeforeAgentEvent BeforeAgent 点位的事件。
 type BeforeAgentEvent struct {
 	Ctx   context.Context
-	Input string
+	Input AgentInput
 }
 
 // AfterAgentEvent AfterAgent 点位的事件。
@@ -222,7 +225,7 @@ type BeforeModelEvent struct {
 	Iteration int
 	// History 可由普通 middleware 整体替换；之后 ModelInputPreparer 决定最终历史与本次请求消息。
 	History []Message
-	Input   string
+	Input   AgentInput
 	// InputMsgID 始终标识本次 Run 追加的用户消息。
 	InputMsgID string
 }

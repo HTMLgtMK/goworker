@@ -168,7 +168,7 @@ func TestManagedRunExportsOTLPThroughHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	parent, acp := observe.StartObservation(observe.WithObserver(t.Context(), rt.Observer()), observe.Operation{Name: observe.ObserveACP, SessionID: "session-fixture"})
-	h, err := m.StartRun("session-fixture", runtimeagent.RunRequest{Input: "PRIVATE_PROMPT", LifecycleParent: parent}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
+	h, err := m.StartRun("session-fixture", runtimeagent.RunRequest{Input: core.TextInput("PRIVATE_PROMPT"), LifecycleParent: parent}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
 		return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionApprove}
 	}})
 	if err != nil {

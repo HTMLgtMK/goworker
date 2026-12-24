@@ -69,7 +69,7 @@ func newJournaledSessionWithProvider(st ConversationStore, jr *stubRunJournal, p
 // 自身不再 AcquireRun)。
 func runOnce(rt *SessionRuntime) RunResult {
 	return rt.RecordRun(func(s *Session) (RunResult, error) {
-		return s.Run(context.Background(), RunRequest{Input: "hello"}, testRunCallbacks(&strings.Builder{}))
+		return s.Run(context.Background(), RunRequest{Input: core.TextInput("hello")}, testRunCallbacks(&strings.Builder{}))
 	})
 }
 

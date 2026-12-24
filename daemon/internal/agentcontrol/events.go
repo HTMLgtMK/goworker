@@ -2,11 +2,16 @@ package agentcontrol
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/session"
 )
+
+// ErrEventStreamUnavailable indicates an intentionally unjournaled runtime.
+// Frontends may use legacy callbacks only for this case.
+var ErrEventStreamUnavailable = errors.New("event stream not enabled")
 
 // ACP commits event subscriptions and their lifecycle references together.
 
@@ -29,6 +34,8 @@ type RunSnapshot struct {
 // AttachResult captures the event cursor, replay integrity, active run, and subscription
 // observed for one routed session. A nil CurrentRun means no active run.
 type AttachResult struct {
+	// StartSeq is the requested replay boundary, or the cursor captured before a live-only subscription.
+	StartSeq        uint64
 	LatestSeq       uint64
 	ReplayIntegrity string
 	CurrentRun      *RunSnapshot
@@ -63,6 +70,17 @@ func (s *hubSubscription) Close() error {
 // SubscribeEvents creates a session event subscription independent of the request context.
 // It routes the session, initializes the hub, subscribes after afterSeq, and snapshots state.
 func (s *Service) SubscribeEvents(sessionID string, afterSeq uint64) (AttachResult, error) {
+	return s.subscribeEvents(sessionID, afterSeq, false)
+}
+
+// SubscribeLiveEvents starts at an explicitly captured current cursor. Ordinary
+// replay then bridges the gap between cursor capture and subscription, so any
+// event published after that cursor is still delivered.
+func (s *Service) SubscribeLiveEvents(sessionID string) (AttachResult, error) {
+	return s.subscribeEvents(sessionID, 0, true)
+}
+
+func (s *Service) subscribeEvents(sessionID string, afterSeq uint64, liveOnly bool) (AttachResult, error) {
 	rt := s.route(sessionID)
 	if rt == nil {
 		return AttachResult{}, sessionNotFoundErr(sessionID)
@@ -72,7 +90,10 @@ func (s *Service) SubscribeEvents(sessionID string, afterSeq uint64) (AttachResu
 		return AttachResult{}, fmt.Errorf("agent: session %q: ensure event hub: %w", sessionID, err)
 	}
 	if hub == nil {
-		return AttachResult{}, fmt.Errorf("agent: event stream not enabled for session %q (persistence disabled)", sessionID)
+		return AttachResult{}, fmt.Errorf("agent: %w for session %q (persistence disabled)", ErrEventStreamUnavailable, sessionID)
+	}
+	if liveOnly {
+		afterSeq = hub.LatestSeq()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ch, err := hub.Subscribe(ctx, afterSeq)
@@ -81,6 +102,7 @@ func (s *Service) SubscribeEvents(sessionID string, afterSeq uint64) (AttachResu
 		return AttachResult{}, err
 	}
 	res := AttachResult{
+		StartSeq:        afterSeq,
 		LatestSeq:       hub.LatestSeq(),
 		ReplayIntegrity: hub.ReplayIntegrity(),
 		Subscription:    &hubSubscription{ch: ch, cancel: cancel},

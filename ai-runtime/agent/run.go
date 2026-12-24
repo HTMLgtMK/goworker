@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/tinguo/goworker/ai-core/core"
 )
 
 // 本文件定义运行记账类型。
@@ -39,14 +41,19 @@ type RunResult struct {
 // RunIdentity is the immutable, manager-issued identity for one managed Run.
 // Its context key is private; callers can inspect the identity but cannot forge it.
 type RunIdentity struct {
-	SessionID string
-	RunID     string
+	SessionID            string
+	RunID                string
+	InputMetadata        core.InputMetadata
+	HostDefaultsDisabled bool
 }
 
 type runIdentityContextKey struct{}
 
 func withRunIdentity(ctx context.Context, sessionID, runID string) context.Context {
-	return context.WithValue(ctx, runIdentityContextKey{}, RunIdentity{SessionID: sessionID, RunID: runID})
+	return withManagedRunIdentity(ctx, RunIdentity{SessionID: sessionID, RunID: runID})
+}
+func withManagedRunIdentity(ctx context.Context, identity RunIdentity) context.Context {
+	return context.WithValue(ctx, runIdentityContextKey{}, identity)
 }
 
 // RunIdentityFromContext returns the identity installed by SessionManager for a

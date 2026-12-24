@@ -26,6 +26,10 @@ var (
 	ErrRunNotCancellable = errors.New("session: run not cancellable")
 )
 
+// ErrRunJournalRequired rejects a durability-required submission to a runtime
+// with no RunJournal. No Run is accepted and no admission slot is consumed.
+var ErrRunJournalRequired = errors.New("agent: run requires persistent journal")
+
 // ErrRunJournalWrite rejects StartRun when the queued acceptance record cannot be
 // persisted. The error wraps both this sentinel and the journal error; no handle or
 // tracking is produced. Other state writes remain best-effort.

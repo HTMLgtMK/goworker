@@ -179,3 +179,21 @@ func TestSessionEventHubDisconnectsSlowSubscribers(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCronUpdatedEventName(t *testing.T) {
+	p := &AgentPlugin{}
+	sub, cancel, err := p.sessionEvents.subscribe("cron-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	p.SchedulerUpdated("cron-session")
+	select {
+	case ev := <-sub.events:
+		if ev.Type != "cron.updated" || ev.SessionID != "cron-session" || ev.Seq != 0 {
+			t.Fatalf("unexpected cron event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cron.updated event not delivered")
+	}
+}

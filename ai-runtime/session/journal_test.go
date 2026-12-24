@@ -11,11 +11,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tinguo/goworker/ai-core/core"
 )
 
 // TestRunJournalRoundTrip 验证 journal 的字节往返：Open→Append×2→Close→重读，
@@ -818,5 +821,58 @@ func TestReadEventsFiltersBySessionID(t *testing.T) {
 	}
 	if len(fEvents) != 2 || fEvents[0].SessionID != foreign || fEvents[1].SessionID != foreign {
 		t.Fatalf("foreign file records = %+v, want 2 records of %q", fEvents, foreign)
+	}
+}
+
+// A generic lookup must compare the entire input origin, not merely the request ID.
+func TestFindRunByInputMetadata(t *testing.T) {
+	ctx := context.Background()
+	repo, err := OpenRepository(tempDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	store, err := repo.Create(ctx, CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := NewRunJournalStore(repo, store)
+	origins := []core.InputMetadata{
+		{Source: "event", SourceID: "source-a", RequestID: "request"},
+		{Source: "event", SourceID: "source-b", RequestID: "request"},
+		{Source: core.InputSourceUser, RequestID: "request"},
+		{Source: "webhook", SourceID: "source-a", RequestID: "request"},
+	}
+	appendRun := func(id string, metadata core.InputMetadata) {
+		t.Helper()
+		queued := RunStateRecord{Kind: "state", SessionID: store.SessionID(), RunID: id, State: "queued", At: time.Now(), InputMetadata: &metadata}
+		if err := journal.AppendState(queued); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.AppendState(RunStateRecord{Kind: "state", SessionID: store.SessionID(), RunID: id, State: "completed", At: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, metadata := range origins {
+		appendRun(fmt.Sprintf("run-9000-%d", i+1), metadata)
+	}
+	for i, metadata := range origins {
+		id := fmt.Sprintf("run-9000-%d", i+1)
+		record, found, err := journal.FindRunByInputMetadata(metadata)
+		if err != nil || !found || record.RunID != id || record.State != "completed" {
+			t.Fatalf("lookup %+v: %+v, %v, %v", metadata, record, found, err)
+		}
+	}
+	if _, found, err := journal.FindRunByInputMetadata(core.InputMetadata{Source: "event", SourceID: "missing", RequestID: "request"}); err != nil || found {
+		t.Fatalf("unexpected correlation: %v, %v", found, err)
+	}
+	for _, invalid := range []core.InputMetadata{{Source: "event"}, {RequestID: "request"}} {
+		if _, found, err := journal.FindRunByInputMetadata(invalid); err == nil || found {
+			t.Fatalf("uncorrelated lookup accepted: %+v", invalid)
+		}
+	}
+	appendRun("run-9000-5", origins[0])
+	if _, found, err := journal.FindRunByInputMetadata(origins[0]); err == nil || found {
+		t.Fatalf("ambiguous correlation accepted: %v, %v", found, err)
 	}
 }

@@ -42,7 +42,7 @@ func TestToolLifecyclePairsForAllDispatchExits(t *testing.T) {
 		{Name: "deny", Execute: never},
 	}
 	a := NewAgent(&multiToolThenFinalProvider{calls: calls}, "", testToolSet(t, tools), []core.Middleware{rec, abortNamedToolMiddleware{name: "deny"}})
-	tokenCh, msgCh, err := a.Run(t.Context(), nil, "fixture")
+	tokenCh, msgCh, err := a.Run(t.Context(), nil, core.TextInput("fixture"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestToolLifecycleCancellationAndBusinessFailure(t *testing.T) {
 			}}
 			call := core.ToolCall{ID: "c", Type: "function", Function: core.ToolCallFunction{Name: "fixture", Arguments: "{}"}}
 			a := NewAgent(&singleToolThenFinalProvider{call: call}, "", testToolSet(t, []core.Tool{tool}), []core.Middleware{rec})
-			tokens, messages, err := a.Run(ctx, nil, "fixture")
+			tokens, messages, err := a.Run(ctx, nil, core.TextInput("fixture"))
 			if err != nil {
 				t.Fatal(err)
 			}

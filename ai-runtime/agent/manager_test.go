@@ -247,7 +247,7 @@ func TestManagerCloseWaitsActiveRun(t *testing.T) {
 		}
 		defer rel()
 		done <- rt.RecordRun(func(s *Session) (RunResult, error) {
-			return s.Run(context.Background(), RunRequest{Input: "q"}, testRunCallbacks(&strings.Builder{}))
+			return s.Run(context.Background(), RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
 		})
 	}()
 	waitStarted(t, started) // provider 挂起中:run 在途,active 已记账
@@ -297,7 +297,7 @@ func TestManagerCloseClosesEventHubs(t *testing.T) {
 	startedA := make(chan struct{})
 	pvA := &cancelAwareProvider{started: startedA}
 	fxA := newEventRunRuntime(t, m, pvA)
-	hA, err := m.StartRun(fxA.sessionID, RunRequest{Input: "q-A"}, eventRunCallbacks())
+	hA, err := m.StartRun(fxA.sessionID, RunRequest{Input: core.TextInput("q-A")}, eventRunCallbacks())
 	if err != nil {
 		t.Fatalf("StartRun A: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestManagerCloseClosesEventHubs(t *testing.T) {
 		}}
 	}}}
 	fxB := newEventRunRuntime(t, m, pvB)
-	hB, err := m.StartRun(fxB.sessionID, RunRequest{Input: "q-B"}, eventRunCallbacks())
+	hB, err := m.StartRun(fxB.sessionID, RunRequest{Input: core.TextInput("q-B")}, eventRunCallbacks())
 	if err != nil {
 		t.Fatalf("StartRun B: %v", err)
 	}
@@ -385,7 +385,7 @@ func TestManagerCloseWaitsForReservationRollbackNotification(t *testing.T) {
 		t.Fatalf("register runtime: %v", err)
 	}
 
-	if _, err := manager.StartRun(runtime.ID, RunRequest{Input: "rejected"}, RunCallbacks{}); !errors.Is(err, ErrRunJournalWrite) {
+	if _, err := manager.StartRun(runtime.ID, RunRequest{Input: core.TextInput("rejected")}, RunCallbacks{}); !errors.Is(err, ErrRunJournalWrite) {
 		t.Fatalf("StartRun error = %v, want ErrRunJournalWrite", err)
 	}
 	select {

@@ -48,6 +48,7 @@ type Stopper interface {
 type Bar struct {
 	mu     sync.Mutex
 	active bool
+	drawn  bool // whether the transient bar occupies the current terminal line
 	ticked bool // Start 以来是否刷新过至少一轮；瞬时命令 Stop 时据此静默
 	addons []Addon
 
@@ -114,6 +115,7 @@ func (b *Bar) Start() {
 	defer b.mu.Unlock()
 	b.active = true
 	b.ticked = false
+	b.drawn = false
 	for _, a := range b.addons {
 		a.Reset()
 	}
@@ -128,6 +130,11 @@ func (b *Bar) Stop() {
 	defer b.mu.Unlock()
 	b.active = false
 	if !b.ticked {
+		// Output may draw the bar before the first timer tick. Do not leave
+		// that transient line under the next editable prompt.
+		if b.drawn {
+			b.Clear()
+		}
 		return
 	}
 
@@ -138,6 +145,7 @@ func (b *Bar) Stop() {
 		}
 	}
 
+	b.drawn = false
 	// 把最终状态栏提交为永久输出行
 	if line := b.render(); line != "" {
 		fmt.Fprintf(os.Stderr, "\r%s\r\n", line)
@@ -183,20 +191,20 @@ func (b *Bar) Run(ctx context.Context, pause PauseFunc) {
 // Clear 清除当前终端行（状态栏所在行）。须在 WithLock 回调内调用。
 func (b *Bar) Clear() {
 	fmt.Fprint(os.Stderr, "\033[2K\r")
+	b.drawn = false
 }
 
 // Draw 清除当前行并绘制组合后的状态栏。须在 WithLock 回调内调用。
 func (b *Bar) Draw() {
 	if line := b.render(); line != "" {
 		fmt.Fprintf(os.Stderr, "\033[2K\r%s", line)
+		b.drawn = true
 	}
 }
 
 // draw 内部版本，与 Draw 相同但假设调用者已持有锁。
 func (b *Bar) draw() {
-	if line := b.render(); line != "" {
-		fmt.Fprintf(os.Stderr, "\033[2K\r%s", line)
-	}
+	b.Draw()
 }
 
 // render 遍历 addon 合并渲染内容，各段之间用 " | " 隔开。

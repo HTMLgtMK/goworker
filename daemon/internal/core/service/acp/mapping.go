@@ -7,6 +7,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
+	xgw "github.com/tinguo/goworker/daemon/xgoworker/protocol"
 )
 
 // Domain-to-wire mapping for ACP session summaries, updates, modes, tokens, and commands.
@@ -60,6 +61,18 @@ func SessionUpdateFromDomain(update model.SessionUpdate) protocol.SessionUpdateB
 			Type: update.Content.Type,
 			Text: update.Content.Text,
 		}
+	}
+	// Raw extensions are already wire payloads; only typed user replay
+	// updates carry input metadata. Serialize it here, at the transport edge.
+	if update.InputMetadata != nil && update.Kind == model.SessionUpdateUserMessageChunk && len(body.Raw) == 0 {
+		body.Raw, _ = json.Marshal(struct {
+			SessionUpdate string                 `json:"sessionUpdate"`
+			Content       *protocol.ContentBlock `json:"content,omitempty"`
+			Meta          map[string]any         `json:"_meta"`
+		}{
+			SessionUpdate: body.SessionUpdate, Content: body.Content,
+			Meta: map[string]any{xgw.InputMetadataKey: update.InputMetadata},
+		})
 	}
 	return body
 }

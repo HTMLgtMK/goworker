@@ -63,12 +63,13 @@ type SessionContent struct {
 // adapter. Raw carries extension fields without exposing map[string]any as a
 // capability API.
 type SessionUpdate struct {
-	Kind       string
-	Content    *SessionContent
-	ToolCallID string
-	Title      string
-	Status     string
-	Raw        json.RawMessage
+	InputMetadata *core.InputMetadata
+	Kind          string
+	Content       *SessionContent
+	ToolCallID    string
+	Title         string
+	Status        string
+	Raw           json.RawMessage
 }
 
 const (
@@ -105,13 +106,14 @@ type CurrentSessionHistoryLoader interface {
 
 // PendingApprovalInfo is a protocol-neutral summary of a pending approval.
 type PendingApprovalInfo struct {
-	RequestID string
-	SessionID string
-	RunID     string
-	ToolName  string
-	Command   string
-	RiskLevel string
-	ExpiresAt time.Time
+	RequestID  string
+	SessionID  string
+	RunID      string
+	ToolName   string
+	Command    string
+	RiskLevel  string
+	RiskReason string
+	ExpiresAt  time.Time
 }
 
 // ToolCollectionOptions is shared with the runtime so frontend, protocol, and run requests

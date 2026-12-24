@@ -67,7 +67,7 @@ func TestXGWDeviceCallCarriesRuntimeSessionAndRunIdentity(t *testing.T) {
 			return errors.New("ACP prompt has no runtime session binding")
 		}
 		handle, err := control.m.StartRun(binding.Get(), runtimeagent.RunRequest{
-			Input:      input,
+			Input:      core.TextInput(input),
 			ToolSource: ctx.FrontendContext.ToolSource,
 		}, runtimeagent.RunCallbacks{
 			Write:     ctx.Writer,

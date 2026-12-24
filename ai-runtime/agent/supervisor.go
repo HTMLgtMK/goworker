@@ -62,6 +62,19 @@ func (h RunHandle) Wait(ctx context.Context) (RunResult, error) {
 // active/pending and return no handle. SubmitState is the acceptance snapshot;
 // caller ctx does not control execution, and callback ownership transfers to execute.
 func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallbacks) (RunHandle, error) {
+	// Freeze the complete input before asynchronous admission and validate
+	// its current content projection, independent of its origin.
+	req.Input = req.Input.Snapshot()
+	inputText, err := req.Input.PlainText()
+	if err != nil {
+		return RunHandle{}, err
+	}
+	// Only externally displayed inputs need the validated projection in the
+	// event stream; the managed Run still owns the typed AgentInput.
+	if !req.PublishInputOnStart {
+		inputText = ""
+	}
+
 	// ① manager 查找:m.mu 内快照 closed 与 runtime 后立即释放(锁内不做等待)。
 	m.mu.RLock()
 	closed := m.closed
@@ -96,6 +109,11 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// The accepted run keeps this revision even if the approval mode changes before execute gets the gate.
 	req.securitySnapshot = &securitySnapshot
 
+	if req.RequirePersistentJournal && sess.deps.RunJournal == nil {
+		rt.releaseRunReservation(run)
+		<-m.pending
+		return RunHandle{}, ErrRunJournalRequired
+	}
 	// Capture one immutable global config generation before acceptance. A later /model
 	// update affects new runs only; this request carries its snapshot through execute.
 	req.Config = sess.configSnapshot()
@@ -114,11 +132,12 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// write: on failure, release active/pending and return ErrRunJournalWrite without
 	// starting execution; other state writes remain best-effort.
 	if err := appendRunState(sess, session.RunStateRecord{
-		Kind:      "state",
-		SessionID: run.SessionID,
-		RunID:     run.ID,
-		State:     string(RunQueued),
-		At:        time.Now(),
+		InputMetadata: &req.Input.Metadata,
+		Kind:          "state",
+		SessionID:     run.SessionID,
+		RunID:         run.ID,
+		State:         string(RunQueued),
+		At:            time.Now(),
 	}); err != nil {
 		rt.releaseRunReservation(run)
 		<-m.pending // ③ 预留的令牌原路归还(锁外,同 ②/⑥ 的拒绝路径)
@@ -140,7 +159,8 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	}
 	// The identity is created after configurable values so only this manager-owned
 	// context binding can identify the admitted runtime and its accepted Run.
-	runCtx = withRunIdentity(runCtx, run.SessionID, run.ID)
+	identity := RunIdentity{SessionID: run.SessionID, RunID: run.ID, InputMetadata: req.Input.Metadata, HostDefaultsDisabled: req.ToolOptions.DisableDefaultTools}
+	runCtx = withManagedRunIdentity(runCtx, identity)
 	runCtx, runHooks := sess.beginRunLifecycle(runCtx, RunLifecycleEvent{SessionID: run.SessionID, RunID: run.ID, Queued: true, ParentContext: req.LifecycleParent})
 	req.LifecycleParent = nil
 	runCtx, cancel := context.WithCancel(runCtx)
@@ -162,14 +182,14 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// accepted state is captured in the synchronous section, where it is deterministically queued.
 	submitState := run.snapshot().State
 
-	go m.execute(rt, run, runCtx, cancel, req, cb, hub, runHooks)
+	go m.execute(rt, run, runCtx, cancel, req, inputText, cb, hub, runHooks)
 	return RunHandle{SessionID: sessionID, RunID: run.ID, run: run, submitState: submitState}, nil
 }
 
 // execute runs one background Run on a dedicated goroutine: acquire gate, then runSlots,
 // dequeue, mark running, run the session, close events, and finalize. Every exit releases
 // pending/gate/runSlots/active exactly once; a nil hub disables all event work.
-func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx context.Context, cancel context.CancelFunc, req RunRequest, cb RunCallbacks, hub *EventHub, runHooks *runLifecycle) {
+func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx context.Context, cancel context.CancelFunc, req RunRequest, inputText string, cb RunCallbacks, hub *EventHub, runHooks *runLifecycle) {
 	defer cancel()
 
 	// 事件收口兜底:早退路径(①/② 失败)从未产生事件,EndRun 是幂等
@@ -197,13 +217,21 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 		return
 	}
 
+	// Publish the read-only history boundary as soon as this Run owns the
+	// gate, even if it is still queued for a global slot. Keep it until all
+	// Run events and terminal state have been published.
+	endHistory := rt.beginHistoryBoundary(hub)
+	defer func() {
+		endHistory()
+		releaseGate()
+	}()
+
 	// ② 全局 runSlots:获取次序固定 gate → runSlots(全序无环)。失败(runCtx
-	// 取消,如并发槽被占满时宿主停机)→ 释放 gate → 归还 pending → 终态化取消
-	// → return(pending 归还恰一次,gate 内联释放恰一次,runSlots 未获取)。
+	// 取消,如并发槽被占满时宿主停机)→ 归还 pending → 终态化取消
+	// → defer 清理 history boundary 并释放 gate(runSlots 未获取)。
 	select {
 	case m.runSlots <- struct{}{}:
 	case <-runCtx.Done():
-		releaseGate()
 		<-m.pending
 		// run.finished{cancelled}(同 ① 早退出口的次序铁律)。
 		emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{"state": string(RunCancelled)})
@@ -213,7 +241,6 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 	}
 	// 注册次序即释放次序(defer LIFO):runSlots 先于 gate 释放——两把「锁」
 	// 释放逆序(runSlots → gate,与获取次序互为逆),无环。
-	defer releaseGate() // gate 由 defer 释放(⑦)
 	defer func() { <-m.runSlots }()
 
 	// ③ 离开排队:归还 pending 预留令牌(此后不再占用排队面)。
@@ -224,7 +251,14 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 	// 非 nil)紧随 transition 产出——run 生命周期的起点事件。
 	run.transition(RunRunning)
 	runHooks.Started()
-	emitRunEvent(hub, run.ID, session.EventRunStarted, map[string]any{"state": string(RunRunning)})
+	started := map[string]any{
+		"state":          string(RunRunning),
+		"input_metadata": req.Input.Metadata,
+	}
+	if req.PublishInputOnStart {
+		started["input"] = inputText
+	}
+	emitRunEvent(hub, run.ID, session.EventRunStarted, started)
 	journalRunState(rt.Session(), session.RunStateRecord{
 		Kind:      "state",
 		SessionID: run.SessionID,
