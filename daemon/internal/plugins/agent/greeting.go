@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 	_ "time/tzdata"
+	"unicode/utf8"
 
+	memory "github.com/tinguo/goworker/ai-memory"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	"github.com/tinguo/goworker/daemon/internal/greeting"
@@ -52,58 +53,52 @@ func (p *AgentPlugin) GenerateDraftGreeting(ctx context.Context, connectionID st
 		defer cancel()
 		fallback := greeting.Fallback(req.Locale)
 		fallback.GeneratedAt = fallback.GeneratedAt.In(loc)
+		fallbackReason := ""
+		defer func() {
+			if fallbackReason != "" {
+				// Log only stable reason codes, never provider errors or private
+				// input/response bodies. Source is also exposed on the result.
+				slog.Debug("greeting generation completed", "source", "fallback", "reason", fallbackReason)
+			}
+		}()
 		cfg := p.configSnapshot()
-		if cfg == nil || p.providerFactory == nil {
+		if cfg == nil {
+			fallbackReason = "configuration_unavailable"
+			return fallback
+		}
+		var reader greeting.MemoryReader
+		if p.memory != nil {
+			reader = p.memory
+		}
+		builder := greeting.ContextBuilder{
+			ConfigDir: p.paths.ConfigDir, Enabled: cfg.Memory.Enabled,
+			Caps:   memory.Cap{UserMaxChars: cfg.Memory.UserMaxChars, AgentsMaxChars: cfg.Memory.AgentsMaxChars},
+			Memory: reader, IsDefaultWorkspace: isTmpWorkspacePath,
+		}
+		material := builder.Build(cwd, req.Locale, time.Now().In(loc))
+		slog.Debug("greeting context built", "memory_enabled", cfg.Memory.Enabled,
+			"profile_chars", utf8.RuneCountInString(material.Profile),
+			"agent_chars", utf8.RuneCountInString(material.AgentInstructions),
+			"facts", len(material.Facts), "open_tasks", len(material.OpenTasks))
+		if p.providerFactory == nil {
+			fallbackReason = "provider_unavailable"
 			return fallback
 		}
 		provider, err := p.providerFactory(cfg)
 		if err != nil {
+			fallbackReason = "provider_unavailable"
 			return fallback
 		}
-		material := p.greetingContext(resources, cwd, req.Locale, time.Now().In(loc))
 		value, err := greeting.Generate(ctx, provider, cfg.LLM.Current.Model, material)
 		if err != nil {
-			// Provider errors can contain private inputs; do not log their content.
-			slog.Debug("greeting generation failed; using fallback")
+			fallbackReason = greeting.FailureReason(err)
 			return fallback
 		}
+		slog.Debug("greeting generation completed", "source", value.Source)
 		value.GeneratedAt = value.GeneratedAt.In(loc)
 		return value
 	})
 	return result.ID, result.Greeting, err
-}
-
-// This adapter is deliberately read-only. Project tasks are limited to the
-// declared workspace; the global user profile is bounded separately.
-func (p *AgentPlugin) greetingContext(resources *sessionResources, cwd, locale string, now time.Time) greeting.Context {
-	material := greeting.Context{Locale: locale, LocalTime: now.Format(time.RFC3339)}
-	if resources != nil && resources.instruction != nil && resources.instruction.Profile() != nil {
-		material.Profile = greetingLimit(resources.instruction.Profile().Content(), 1200)
-	}
-	if p.memory != nil && cwd != "" {
-		// OpenTasks is globally ordered; limit only after workspace filtering,
-		// otherwise recent tasks in other projects can hide relevant tasks.
-		if tasks, err := p.memory.OpenTasks(0); err == nil {
-			for _, task := range tasks {
-				if task.Cwd == "" || normalizeSessionCWDSilent(task.Cwd) != cwd {
-					continue
-				}
-				material.OpenTasks = append(material.OpenTasks, greetingLimit(strings.TrimSpace(task.Title+" "+task.Summary), 240))
-				if len(material.OpenTasks) == 5 {
-					break
-				}
-			}
-		}
-	}
-	return material
-}
-
-func greetingLimit(value string, limit int) string {
-	runes := []rune(value)
-	if len(runes) > limit {
-		return string(runes[:limit])
-	}
-	return value
 }
 
 func (p *AgentPlugin) GetSessionGreeting(sessionID string) (*session.GreetingState, error) {

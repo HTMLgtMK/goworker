@@ -18,6 +18,7 @@ import (
 	aisession "github.com/tinguo/goworker/ai-session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
+	"github.com/tinguo/goworker/daemon/internal/greeting"
 )
 
 func TestDraftGreetingBindsWithoutConversationOrRun(t *testing.T) {
@@ -216,8 +217,8 @@ func TestGreetingContextFiltersWorkspaceBeforeLimit(t *testing.T) {
 		}
 	}
 
-	p := &AgentPlugin{memory: m}
-	got := p.greetingContext(nil, cwd, "en", time.Now())
+	builder := greeting.ContextBuilder{Enabled: true, Memory: m}
+	got := builder.Build(cwd, "en", time.Now())
 	if len(got.OpenTasks) != 5 {
 		t.Fatalf("workspace tasks = %v, want five", got.OpenTasks)
 	}
@@ -226,7 +227,7 @@ func TestGreetingContextFiltersWorkspaceBeforeLimit(t *testing.T) {
 			t.Fatalf("workspace task %d = %q, want %q", i, value, want)
 		}
 	}
-	if got := p.greetingContext(nil, "", "en", time.Now()); len(got.OpenTasks) != 0 {
+	if got := builder.Build("", "en", time.Now()); len(got.OpenTasks) != 0 {
 		t.Fatalf("unspecified workspace exposed project tasks: %v", got.OpenTasks)
 	}
 }

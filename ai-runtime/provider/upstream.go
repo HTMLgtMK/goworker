@@ -1,12 +1,15 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
+
+	"github.com/tinguo/goworker/ai-runtime/observe"
 )
 
 // APIError preserves the status and sanitized diagnostic returned by an upstream API.
@@ -38,6 +41,17 @@ const upstreamErrorMaxLen = 300
 // as a rune-safe truncated string, and to logs as structured data. The provider name
 // is only used for log attribution.
 func UpstreamErrorDetail(resp *http.Response, name string) string {
+	return UpstreamErrorDetailContext(context.Background(), resp, name)
+}
+
+// UpstreamErrorDetailContext preserves only status/metadata for requests
+// carrying private payloads, since even structured upstream error messages may
+// echo sensitive request material. Ordinary callers retain existing diagnostics.
+func UpstreamErrorDetailContext(ctx context.Context, resp *http.Response, name string) string {
+	if !observe.PayloadLoggingAllowed(ctx) {
+		slog.Warn("provider: upstream API error", "provider", name, "status", resp.StatusCode, "payload_redacted", true)
+		return ""
+	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrorLimit))
 	if len(body) == 0 {
 		return ""
