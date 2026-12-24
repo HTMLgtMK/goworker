@@ -1,6 +1,7 @@
 package stdin
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -345,5 +346,71 @@ func TestRedrawInput_RendersGhost(t *testing.T) {
 	// 光标回到行尾输入处（提示不改变光标语义）
 	if ed.cursorLineIdx != 0 {
 		t.Errorf("cursorLineIdx = %d, want 0 (single row input)", ed.cursorLineIdx)
+	}
+}
+
+// A scrolling viewport must track the real cycle index in both directions,
+// including wrap-around; terminal redraws must not change that selection.
+func TestEditor_CompletionViewportFollowsSelection(t *testing.T) {
+	ed, _ := testLineEditor()
+	var commands []model.Command
+	for i := 0; i < 12; i++ {
+		commands = append(commands, model.Command{Name: fmt.Sprintf("/test%02d", i)})
+	}
+	ed.SetCompleter(newCompleter(commands))
+	ed.termWidth = 80
+	ed.buf, ed.pos = []rune("/test"), len("/test")
+	check := func(index, offset int) {
+		t.Helper()
+		want := fmt.Sprintf("/test%02d", index)
+		lines := ed.popupLines()
+		if ed.acIdx != index || ed.popupOffset != offset || string(ed.buf) != want {
+			t.Fatalf("index=%d offset=%d buf=%q; want %d/%d/%s", ed.acIdx, ed.popupOffset, ed.buf, index, offset, want)
+		}
+		if len(lines) != maxPopupRows+1 || ed.popupRows != len(lines) {
+			t.Fatalf("rows=%d/%d", len(lines), ed.popupRows)
+		}
+		if !strings.Contains(lines[index-offset], "\033[7m"+want+"\033[0m") {
+			t.Fatalf("selected candidate not highlighted: %q", lines)
+		}
+		for i, line := range lines[:maxPopupRows] {
+			if !strings.Contains(line, fmt.Sprintf("/test%02d", offset+i)) {
+				t.Fatalf("unexpected candidate: %q", line)
+			}
+		}
+		if !strings.Contains(lines[maxPopupRows], fmt.Sprintf("%d–%d / 12", offset+1, offset+maxPopupRows)) {
+			t.Fatalf("incorrect range hint: %q", lines[maxPopupRows])
+		}
+	}
+	tab := func(forward bool) { captureEditorStderr(t, func() { ed.handleTab(forward) }) }
+	for i := 0; i < 12; i++ {
+		tab(true)
+		check(i, max(0, i-maxPopupRows+1))
+	}
+	tab(true)
+	check(0, 0)
+	tab(false)
+	check(11, 4)
+	for i := 10; i >= 0; i-- {
+		tab(false)
+		check(i, min(4, i))
+	}
+	tab(true)
+	check(1, 0)
+	// Async output removes/repaints the editable region without modifying the cycle.
+	for i := 2; i <= 9; i++ {
+		tab(true)
+	}
+	check(9, 2)
+	ed.active.Store(true)
+	captureEditorStderr(t, func() {
+		restore := ed.suspendInput()
+		restore()
+	})
+	ed.active.Store(false)
+	check(9, 2)
+	captureEditorStderr(t, ed.dropPopup)
+	if ed.popupOffset != 0 || ed.popupRows != 0 || ed.acList != nil {
+		t.Fatal("editing must reset viewport")
 	}
 }

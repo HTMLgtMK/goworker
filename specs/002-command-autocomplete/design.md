@@ -59,7 +59,7 @@
 - 候选列表渲染在输入行下方（输入行内容 + 候选多行），复用 `redrawInput()` 的多行擦除机制（`renderedRows` 已支持多行光标回溯）：
   - `redrawInput` 改为绘制 `prompt + buf + ghost` 后追加候选块（cycle 激活时），擦除行数 = 输入行（含 ghost 换行）+ 候选行数。
   - 候选行格式：`命令名  描述`，描述用灰色弱化（复用 thinking 的 `\033[38;5;244m`）；当前 cycle 指向的候选高亮（反白或青色）。
-  - 候选超过终端剩余行数时截断 + `… (+N more)` 计数提示。
+  - 候选区最多显示 8 个候选；Tab / Shift-Tab 使选中项始终位于滚动窗口内，末行显示当前范围与总数（如 `… (2–9 / 20)`）。候选集本身不截断，异步输出重绘时保留滚动位置。
 - 与 statusbar 互不干扰：候选块属于输入区，由 editor 自管擦除；statusbar 在底部独立清/绘（`Write()` 已有 WithLock 协议）。但注意：cycle 激活期间若 statusbar 在刷（agent 不可能同时跑，主 goroutine 串行——实际不冲突）。
 
 ## 5. 模块边界

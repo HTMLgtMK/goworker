@@ -38,10 +38,11 @@ type LineEditor struct {
 
 	// autocomplete（specs/002）：ac 为纯逻辑状态机，acList/acIdx 是当前展示的
 	// 候选区（nil = 无弹层），popupRows 是上一次渲染落在输入行下方的候选行数。
-	ac        *completer
-	acList    []candidate
-	acIdx     int
-	popupRows int
+	ac          *completer
+	acList      []candidate
+	acIdx       int
+	popupOffset int // first visible candidate in the scrolling window
+	popupRows   int
 }
 
 // NewLineEditor 创建并进入 raw mode。
@@ -332,9 +333,10 @@ func (e *LineEditor) dropPopup() {
 func (e *LineEditor) resetPopup() {
 	e.acList = nil
 	e.acIdx = 0
+	e.popupOffset = 0
 }
 
-// maxPopupRows 候选区最多展示的行数，超出部分以计数提示收尾。
+// maxPopupRows limits visible candidates, not the candidate set.
 const maxPopupRows = 8
 
 // popupLines 渲染候选区各行：当前 cycle 候选反白，描述灰色弱化，超宽截断。
@@ -342,16 +344,23 @@ func (e *LineEditor) popupLines() []string {
 	if len(e.acList) == 0 {
 		return nil
 	}
-	shown := e.acList
-	hidden := 0
-	if len(shown) > maxPopupRows {
-		shown, hidden = shown[:maxPopupRows], len(shown)-maxPopupRows
+	// Keep the selected candidate inside a stable scrolling window. Redraws
+	// caused by asynchronous session output do not reset the window.
+	count := len(e.acList)
+	visible := min(count, maxPopupRows)
+	start := min(max(e.popupOffset, 0), count-visible)
+	if e.acIdx < start {
+		start = e.acIdx
+	} else if e.acIdx >= start+visible {
+		start = e.acIdx - visible + 1
 	}
+	e.popupOffset = start
+	shown := e.acList[start : start+visible]
 	width := e.width()
 	lines := make([]string, 0, len(shown)+1)
 	for i, c := range shown {
 		name := c.completion
-		if i == e.acIdx {
+		if start+i == e.acIdx {
 			name = "\033[7m" + name + "\033[0m" // 反白当前候选
 		}
 		// 描述预算：总宽 - 名字 - 分隔两列 - 1 列余量（防 word wrap 换行）
@@ -362,8 +371,8 @@ func (e *LineEditor) popupLines() []string {
 		}
 		lines = append(lines, "  "+name+desc)
 	}
-	if hidden > 0 {
-		lines = append(lines, "  "+thinkingColor+fmt.Sprintf("… (+%d more)", hidden)+ansiReset)
+	if count > visible {
+		lines = append(lines, "  "+thinkingColor+fmt.Sprintf("… (%d–%d / %d)", start+1, start+visible, count)+ansiReset)
 	}
 	return lines
 }
