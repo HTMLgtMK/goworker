@@ -63,9 +63,12 @@ func TestScheduleACPWireLifecycle(t *testing.T) {
 	if err = client.Call(ctx, xgw.MethodCapabilities, nil, &caps); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range []string{xgw.MethodScheduleCreate, xgw.MethodScheduleList, xgw.MethodScheduleGet, xgw.MethodScheduleUpdate, xgw.MethodSchedulePause, xgw.MethodScheduleResume, xgw.MethodScheduleDelete, xgw.MethodScheduleRunNow, xgw.MethodScheduleExecutions} {
-		if !slices.Contains(caps.Methods, m) {
+	for _, action := range []string{"create", "list", "get", "update", "pause", "resume", "delete", "run-now", "executions"} {
+		if m := "x-goworker/cron/" + action; !slices.Contains(caps.Methods, m) {
 			t.Fatalf("missing %s", m)
+		}
+		if m := "x-goworker/schedule/" + action; slices.Contains(caps.Methods, m) {
+			t.Fatalf("obsolete method still advertised: %s", m)
 		}
 	}
 	var created struct {
@@ -80,39 +83,39 @@ func TestScheduleACPWireLifecycle(t *testing.T) {
 	}
 	def := xgw.ScheduleDefinition{Name: "test", Prompt: "check weather", Trigger: xgw.ScheduleTrigger{Type: "once", At: time.Now().Add(time.Hour)}}
 	var v xgw.ScheduleInfo
-	if err = client.Call(ctx, xgw.MethodScheduleCreate, xgw.ScheduleCreateParams{SessionID: "other", Definition: def}, &v); err == nil {
+	if err = client.Call(ctx, xgw.MethodCronCreate, xgw.ScheduleCreateParams{SessionID: "other", Definition: def}, &v); err == nil {
 		t.Fatal("unauthorized target accepted")
 	}
-	if err = client.Call(ctx, xgw.MethodScheduleCreate, xgw.ScheduleCreateParams{SessionID: sid, Definition: def}, &v); err != nil {
+	if err = client.Call(ctx, xgw.MethodCronCreate, xgw.ScheduleCreateParams{SessionID: sid, Definition: def}, &v); err != nil {
 		t.Fatal(err)
 	}
 	if v.ID == "" || v.SessionID != sid || v.Revision != 1 {
 		t.Fatal(v)
 	}
 	var list xgw.ScheduleListResult
-	if err = client.Call(ctx, xgw.MethodScheduleList, xgw.ScheduleListParams{SessionID: sid}, &list); err != nil || len(list.Schedules) != 1 {
+	if err = client.Call(ctx, xgw.MethodCronList, xgw.ScheduleListParams{SessionID: sid}, &list); err != nil || len(list.Schedules) != 1 {
 		t.Fatal(list, err)
 	}
 	ref := xgw.ScheduleRefParams{SessionID: sid, ScheduleID: v.ID}
-	if err = client.Call(ctx, xgw.MethodSchedulePause, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 99}, &v); err == nil {
+	if err = client.Call(ctx, xgw.MethodCronPause, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 99}, &v); err == nil {
 		t.Fatal("stale revision accepted")
 	}
-	if err = client.Call(ctx, xgw.MethodSchedulePause, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 1}, &v); err != nil || v.Enabled || v.Revision != 2 {
+	if err = client.Call(ctx, xgw.MethodCronPause, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 1}, &v); err != nil || v.Enabled || v.Revision != 2 {
 		t.Fatal(v, err)
 	}
-	if err = client.Call(ctx, xgw.MethodScheduleResume, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 2}, &v); err != nil || !v.Enabled {
+	if err = client.Call(ctx, xgw.MethodCronResume, xgw.ScheduleMutationParams{ScheduleRefParams: ref, ExpectedRevision: 2}, &v); err != nil || !v.Enabled {
 		t.Fatal(v, err)
 	}
 	var e xgw.ScheduleExecutionInfo
-	if err = client.Call(ctx, xgw.MethodScheduleRunNow, xgw.ScheduleRunNowParams{ScheduleRefParams: ref, RequestID: "now"}, &e); err != nil || e.ID == "" {
+	if err = client.Call(ctx, xgw.MethodCronRunNow, xgw.ScheduleRunNowParams{ScheduleRefParams: ref, RequestID: "now"}, &e); err != nil || e.ID == "" {
 		t.Fatal(e, err)
 	}
 	var repeat xgw.ScheduleExecutionInfo
-	if err = client.Call(ctx, xgw.MethodScheduleRunNow, xgw.ScheduleRunNowParams{ScheduleRefParams: ref, RequestID: "now"}, &repeat); err != nil || repeat.ID != e.ID {
+	if err = client.Call(ctx, xgw.MethodCronRunNow, xgw.ScheduleRunNowParams{ScheduleRefParams: ref, RequestID: "now"}, &repeat); err != nil || repeat.ID != e.ID {
 		t.Fatal(repeat, err)
 	}
 	var es xgw.ScheduleExecutionsResult
-	if err = client.Call(ctx, xgw.MethodScheduleExecutions, ref, &es); err != nil || len(es.Executions) != 1 {
+	if err = client.Call(ctx, xgw.MethodCronExecutions, ref, &es); err != nil || len(es.Executions) != 1 {
 		t.Fatal(es, err)
 	}
 }

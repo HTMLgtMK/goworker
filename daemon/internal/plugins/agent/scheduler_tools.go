@@ -72,18 +72,18 @@ func scheduleTools(s *scheduler.Service, readOnly bool) []core.Tool {
 	}
 	ref := map[string]any{"schedule_id": str, "expected_revision": number}
 	tools := []core.Tool{
-		makeTool("schedule_create", "Create a one-time or recurring task in the current session, only when the user explicitly requests it. Use an explicit timezone for cron.", []string{"definition"}, map[string]any{"definition": definition}, true, func(ctx context.Context, _ string, a args) (any, error) { return s.Create(ctx, a.Definition) }),
-		makeTool("schedule_list", "List scheduled tasks belonging to the current session.", []string{}, map[string]any{}, false, func(_ context.Context, sid string, _ args) (any, error) { return s.List(sid) }),
-		makeTool("schedule_update", "Replace a schedule's definition, with its current revision.", []string{"schedule_id", "expected_revision", "definition"}, map[string]any{"schedule_id": str, "expected_revision": number, "definition": definition}, true, func(ctx context.Context, sid string, a args) (any, error) {
+		makeTool("cron_create", "Create a one-time or recurring task in the current session, only when the user explicitly requests it. Use an explicit timezone for cron.", []string{"definition"}, map[string]any{"definition": definition}, true, func(ctx context.Context, _ string, a args) (any, error) { return s.Create(ctx, a.Definition) }),
+		makeTool("cron_list", "List scheduled tasks belonging to the current session.", []string{}, map[string]any{}, false, func(_ context.Context, sid string, _ args) (any, error) { return s.List(sid) }),
+		makeTool("cron_update", "Replace a schedule's definition, with its current revision.", []string{"schedule_id", "expected_revision", "definition"}, map[string]any{"schedule_id": str, "expected_revision": number, "definition": definition}, true, func(ctx context.Context, sid string, a args) (any, error) {
 			return s.Update(ctx, sid, a.ScheduleID, a.Revision, a.Definition)
 		}),
-		makeTool("schedule_pause", "Pause future executions of a schedule.", []string{"schedule_id", "expected_revision"}, ref, true, func(_ context.Context, sid string, a args) (any, error) {
+		makeTool("cron_pause", "Pause future executions of a schedule.", []string{"schedule_id", "expected_revision"}, ref, true, func(_ context.Context, sid string, a args) (any, error) {
 			return s.Pause(sid, a.ScheduleID, a.Revision)
 		}),
-		makeTool("schedule_resume", "Resume future executions of a schedule.", []string{"schedule_id", "expected_revision"}, ref, true, func(ctx context.Context, sid string, a args) (any, error) {
+		makeTool("cron_resume", "Resume future executions of a schedule.", []string{"schedule_id", "expected_revision"}, ref, true, func(ctx context.Context, sid string, a args) (any, error) {
 			return s.Resume(ctx, sid, a.ScheduleID, a.Revision)
 		}),
-		makeTool("schedule_delete", "Delete future executions of a schedule, retaining completed history.", []string{"schedule_id", "expected_revision"}, ref, true, func(_ context.Context, sid string, a args) (any, error) {
+		makeTool("cron_delete", "Delete future executions of a schedule, retaining completed history.", []string{"schedule_id", "expected_revision"}, ref, true, func(_ context.Context, sid string, a args) (any, error) {
 			return s.Delete(sid, a.ScheduleID, a.Revision)
 		}),
 	}

@@ -54,7 +54,7 @@ func TestApplicationSchedulerOptInAndRestart(t *testing.T) {
 	}
 	var v xgw.ScheduleInfo
 	req := xgw.ScheduleCreateParams{SessionID: created.SessionID, Definition: xgw.ScheduleDefinition{Name: "app schedule", Prompt: "test", Trigger: xgw.ScheduleTrigger{Type: "once", At: time.Now().Add(time.Hour)}}}
-	if err = client.Call(ctx, xgw.MethodScheduleCreate, req, &v); err != nil {
+	if err = client.Call(ctx, xgw.MethodCronCreate, req, &v); err != nil {
 		t.Fatal(err)
 	}
 	if !actual.ProtectsSession(created.SessionID) {

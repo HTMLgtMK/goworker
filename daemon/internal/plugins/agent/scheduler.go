@@ -30,7 +30,7 @@ func (p *AgentPlugin) SchedulerPersistenceAvailable() bool { return p.repo != ni
 func (p *AgentPlugin) Scheduler() *scheduler.Service       { return p.scheduler.Load() }
 func (p *AgentPlugin) SetScheduler(s *scheduler.Service)   { p.scheduler.Store(s) }
 func (p *AgentPlugin) SchedulerUpdated(sessionID string) {
-	p.sessionEventPublisher(sessionID)("schedule.updated", map[string]string{"session_id": sessionID})
+	p.sessionEventPublisher(sessionID)("cron.updated", map[string]string{"session_id": sessionID})
 }
 
 // retainScheduledSession retains a host-internal reference, not a transport

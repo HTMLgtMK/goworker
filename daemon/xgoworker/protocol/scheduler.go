@@ -3,15 +3,15 @@ package protocol
 import "time"
 
 const (
-	MethodScheduleCreate     = "x-goworker/schedule/create"
-	MethodScheduleList       = "x-goworker/schedule/list"
-	MethodScheduleGet        = "x-goworker/schedule/get"
-	MethodScheduleUpdate     = "x-goworker/schedule/update"
-	MethodSchedulePause      = "x-goworker/schedule/pause"
-	MethodScheduleResume     = "x-goworker/schedule/resume"
-	MethodScheduleDelete     = "x-goworker/schedule/delete"
-	MethodScheduleRunNow     = "x-goworker/schedule/run-now"
-	MethodScheduleExecutions = "x-goworker/schedule/executions"
+	MethodCronCreate     = "x-goworker/cron/create"
+	MethodCronList       = "x-goworker/cron/list"
+	MethodCronGet        = "x-goworker/cron/get"
+	MethodCronUpdate     = "x-goworker/cron/update"
+	MethodCronPause      = "x-goworker/cron/pause"
+	MethodCronResume     = "x-goworker/cron/resume"
+	MethodCronDelete     = "x-goworker/cron/delete"
+	MethodCronRunNow     = "x-goworker/cron/run-now"
+	MethodCronExecutions = "x-goworker/cron/executions"
 )
 
 type ScheduleTrigger struct {

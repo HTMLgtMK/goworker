@@ -213,7 +213,7 @@ func (*scheduleToolProvider) ChatStream(context.Context, *core.ChatRequest) (<-c
 func (p *scheduleToolProvider) Chat(_ context.Context, req *core.ChatRequest) (*core.ChatResponse, error) {
 	if len(req.Tools) > 0 && p.calls.Add(1) == 1 {
 		raw, _ := json.Marshal(map[string]any{"definition": map[string]any{"name": "test", "prompt": "weather", "trigger": map[string]any{"type": "once", "at": time.Now().Add(time.Hour).Format(time.RFC3339)}}})
-		return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Role: "assistant", ToolCalls: []core.ToolCall{{ID: "tool_schedule", Type: "function", Function: core.ToolCallFunction{Name: "schedule_create", Arguments: string(raw)}}}}}}}, nil
+		return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Role: "assistant", ToolCalls: []core.ToolCall{{ID: "tool_schedule", Type: "function", Function: core.ToolCallFunction{Name: "cron_create", Arguments: string(raw)}}}}}}}, nil
 	}
 	return &core.ChatResponse{Choices: []core.ResponseChoice{{Message: core.Message{Role: "assistant", Content: "done"}}}}, nil
 }
@@ -229,7 +229,7 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 	sid := p.CurrentSessionID()
 	var approvals atomic.Int32
 	h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("schedule weather tomorrow")}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
-		if req.ToolName != "schedule_create" || !req.ForceHITL {
+		if req.ToolName != "cron_create" || !req.ForceHITL {
 			t.Errorf("unexpected approval: %+v", req)
 			return hitl.Decision{Type: hitl.DecisionReject, InterruptID: req.ID}
 		}
@@ -248,7 +248,17 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].SessionID != sid || approvals.Load() != 1 {
 		t.Fatal(list, err, approvals.Load())
 	}
-	if tools := scheduleTools(s, true); len(tools) != 1 || tools[0].Name != "schedule_list" {
+	tools := scheduleTools(s, false)
+	want := []string{"cron_create", "cron_list", "cron_update", "cron_pause", "cron_resume", "cron_delete"}
+	if len(tools) != len(want) {
+		t.Fatalf("unexpected number of tools: %d", len(tools))
+	}
+	for i, name := range want {
+		if tools[i].Name != name {
+			t.Fatalf("tool %d = %q, want %q", i, tools[i].Name, name)
+		}
+	}
+	if tools := scheduleTools(s, true); len(tools) != 1 || tools[0].Name != "cron_list" {
 		t.Fatal("unattended tools include mutations")
 	}
 	if _, err = scheduleTools(s, false)[0].Execute(context.Background(), map[string]any{}); err == nil {

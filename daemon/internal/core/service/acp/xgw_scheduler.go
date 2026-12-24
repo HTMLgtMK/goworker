@@ -19,15 +19,15 @@ func (h *FrontendHandler) registerScheduleMethods(server *aiacp.Server) {
 		method  string
 		handler func(context.Context, json.RawMessage) (any, error)
 	}{
-		{xgw.MethodScheduleCreate, h.scheduleCreate},
-		{xgw.MethodScheduleList, h.scheduleList},
-		{xgw.MethodScheduleGet, h.scheduleGet},
-		{xgw.MethodScheduleUpdate, h.scheduleUpdate},
-		{xgw.MethodSchedulePause, h.schedulePause},
-		{xgw.MethodScheduleResume, h.scheduleResume},
-		{xgw.MethodScheduleDelete, h.scheduleDelete},
-		{xgw.MethodScheduleRunNow, h.scheduleRunNow},
-		{xgw.MethodScheduleExecutions, h.scheduleExecutions},
+		{xgw.MethodCronCreate, h.scheduleCreate},
+		{xgw.MethodCronList, h.scheduleList},
+		{xgw.MethodCronGet, h.scheduleGet},
+		{xgw.MethodCronUpdate, h.scheduleUpdate},
+		{xgw.MethodCronPause, h.schedulePause},
+		{xgw.MethodCronResume, h.scheduleResume},
+		{xgw.MethodCronDelete, h.scheduleDelete},
+		{xgw.MethodCronRunNow, h.scheduleRunNow},
+		{xgw.MethodCronExecutions, h.scheduleExecutions},
 	} {
 		h.registerXGWMethod(server, registration.method, registration.handler)
 	}

@@ -161,7 +161,7 @@ and pause/delete scheduler metadata; create/update/resume/run-now require a
 writable loaded session. No other session is selected implicitly. Management
 APIs do not permit changing session_id or bypassing session permission policy.
 
-| Method (prefix `x-goworker/schedule/`) | Params |
+| Method (prefix `x-goworker/cron/`) | Params |
 |---|---|
 | create | sessionId, definition |
 | list | sessionId |
@@ -191,11 +191,11 @@ Create example:
 Once trigger: `{"type":"once","at":"2027-01-01T08:00:00+08:00"}`.
 The server returns ID/revision/nextRunAt. Execute lists retain status and
 runId, but no duplicate prompt body. Session-attached clients receive the
-existing session/events live notification with type `schedule.updated` and
+existing session/events live notification with type `cron.updated` and
 seq=0; refresh list/executions. Missed invalidations are recovered by querying
 durable data, not advancing a Run replay cursor.
 
-Agent tools: schedule_create/list/update/pause/resume/delete. The tool target is
+Agent tools: cron_create/list/update/pause/resume/delete. The tool target is
 the immutable manager-issued current Run's session; no model-supplied other
 session. Mutating tools require explicit HITL, even in auto mode; scheduled Run
 tools are prohibited from recursive schedule mutation. ACP's user-initiated
