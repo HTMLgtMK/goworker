@@ -66,7 +66,7 @@ Agent Tools / ACP Cron methods
   `{source:"scheduled",source_id:<schedule ID>,request_id:<execution ID>}`.
   Journal recovery uses `FindRunByInputMetadata` with the complete origin;
   the adapter alone maps Scheduler identities to that metadata and requests
-  durable admission and unattended tools. No legacy Scheduler journal format
+  durable admission. No legacy Scheduler journal format
   or Scheduler-specific runtime branches remain.
 
 ## Schedule / Execution
@@ -198,9 +198,8 @@ durable data, not advancing a Run replay cursor.
 Agent tools: cron_create/list/update/pause/resume/delete. The tool target is
 the immutable manager-issued current Run's session; no model-supplied other
 session. Cron management tools declare low risk and use the normal approval policy
-without forcing HITL. Strict/read-only restrictions remain enforced. Scheduled
-Runs still evaluate actual tool calls using the current session policy and
-cannot recursively mutate schedules. ACP's user-initiated
+without forcing HITL. Strict/read-only restrictions remain enforced. Scheduled and interactive Runs receive the same Cron management tools and
+evaluate actual tool calls using the current session policy. ACP's user-initiated
 management is scoped to its loaded session. Existing session approval/config
 snapshot is taken at actual Run acceptance. Scheduled Runs never manufacture
 a client connection or bypassing existing policy. A mobile input's suppression

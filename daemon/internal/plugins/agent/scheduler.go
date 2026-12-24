@@ -145,7 +145,6 @@ func (p *AgentPlugin) Submit(ctx context.Context, e scheduler.Execution) (schedu
 		RequirePersistentJournal: true,
 		PublishInputOnStart:      true,
 		ToolOptions: runtimeagent.ToolCollectionOptions{
-			Unattended:          true,
 			DisableDefaultTools: e.HostDefaultsDisabled || runtime.GOOS == "android",
 		},
 	}

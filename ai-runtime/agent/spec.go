@@ -43,8 +43,6 @@ type RunRequest struct {
 // The zero value preserves the normal tool set; request-scoped tools are independent.
 type ToolCollectionOptions struct {
 	DisableDefaultTools bool
-	// Unattended is a generic host execution hint for management affordances.
-	Unattended bool
 	// HostTools collects host-owned tools separately from request tool sources.
 	HostTools *core.HostToolCollector
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -207,6 +208,7 @@ type scheduleToolProvider struct {
 	toolName   string
 	toolArgs   map[string]any
 	toolResult atomic.Value
+	cronTools  atomic.Value
 }
 
 func (*scheduleToolProvider) Name() string  { return "schedule-tool-test" }
@@ -216,6 +218,14 @@ func (*scheduleToolProvider) ChatStream(context.Context, *core.ChatRequest) (<-c
 }
 func (p *scheduleToolProvider) Chat(_ context.Context, req *core.ChatRequest) (*core.ChatResponse, error) {
 	if len(req.Tools) > 0 && p.calls.Add(1) == 1 {
+		names := []string{}
+		for _, tool := range req.Tools {
+			if strings.HasPrefix(tool.Name, "cron_") {
+				names = append(names, tool.Name)
+			}
+		}
+		slices.Sort(names)
+		p.cronTools.Store(names)
 		def := p.definition
 		if def == nil {
 			def = map[string]any{"name": "test", "prompt": "weather", "trigger": map[string]any{"type": "once", "at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "timezone": "Asia/Shanghai"}}
@@ -266,7 +276,7 @@ func TestSchedulerAgentToolUsesManagedSessionWithoutHITL(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].SessionID != sid || approvals.Load() != 0 {
 		t.Fatal(list, err, approvals.Load())
 	}
-	tools := scheduleTools(s, false)
+	tools := scheduleTools(s)
 	want := []string{"cron_create", "cron_list", "cron_update", "cron_pause", "cron_resume", "cron_delete"}
 	if len(tools) != len(want) {
 		t.Fatalf("unexpected number of tools: %d", len(tools))
@@ -279,10 +289,7 @@ func TestSchedulerAgentToolUsesManagedSessionWithoutHITL(t *testing.T) {
 	if list[0].Trigger.Timezone != "" || list[0].Trigger.At.Location() != time.UTC {
 		t.Fatalf("once trigger not normalized: %+v", list[0].Trigger)
 	}
-	if tools := scheduleTools(s, true); len(tools) != 1 || tools[0].Name != "cron_list" {
-		t.Fatal("unattended tools include mutations")
-	}
-	if _, err = scheduleTools(s, false)[0].Execute(context.Background(), map[string]any{}); err == nil {
+	if _, err = scheduleTools(s)[0].Execute(context.Background(), map[string]any{}); err == nil {
 		t.Fatal("unmanaged tool invocation allowed")
 	}
 }
@@ -472,5 +479,81 @@ func TestSchedulerInputMetadataRequiresCompleteIdentity(t *testing.T) {
 		if _, err := scheduledInputMetadata(e); err == nil {
 			t.Fatalf("accepted ambiguous occurrence: %+v", e)
 		}
+	}
+}
+
+func TestScheduledRunUsesSameCronToolsAndCanDeleteOwnSchedule(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pv := &scheduleToolProvider{toolName: "cron_list", toolArgs: map[string]any{}}
+	p := newPersistedPlugin(t, pv)
+	s := scheduler.New(t.TempDir(), p, p.SchedulerUpdated)
+	p.SetScheduler(s)
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	sid := p.CurrentSessionID()
+	v, err := s.Create(ctx, scheduler.Definition{
+		Name: "cleanup", SessionID: sid, Prompt: "delete this schedule",
+		Trigger: scheduler.Trigger{Type: "once", At: time.Now().Add(time.Hour)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Observe tools provided to an ordinary user Run.
+	h, err := p.SubmitRun(sid, runtimeagent.RunRequest{Input: core.TextInput("list cron")}, runtimeagent.RunCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := h.Wait(ctx); err != nil || res.State != runtimeagent.RunCompleted {
+		t.Fatal(res, err)
+	}
+	ordinary, _ := pv.cronTools.Load().([]string)
+	want := []string{"cron_create", "cron_delete", "cron_list", "cron_pause", "cron_resume", "cron_update"}
+	if !slices.Equal(ordinary, want) {
+		t.Fatalf("ordinary cron tools = %v, want %v", ordinary, want)
+	}
+
+	// The scheduler uses its normal admission adapter and scheduled input metadata.
+	// A manual occurrence takes exactly that path without a wall-clock test delay.
+	pv.calls.Store(0)
+	pv.toolResult.Store("")
+	pv.toolName = "cron_delete"
+	pv.toolArgs = map[string]any{"schedule_id": v.ID, "expected_revision": v.Revision}
+	if _, err := s.RunNow(sid, v.ID, "self-delete"); err != nil {
+		t.Fatal(err)
+	}
+	var execution scheduler.Execution
+	for {
+		es, err := s.Executions(sid, v.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(es) == 1 && es[0].State.Terminal() {
+			execution = es[0]
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("scheduled run did not finish")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	scheduled, _ := pv.cronTools.Load().([]string)
+	if !slices.Equal(scheduled, ordinary) {
+		t.Fatalf("scheduled tools = %v; ordinary tools = %v", scheduled, ordinary)
+	}
+	if execution.State != scheduler.Completed || execution.RunID == "" {
+		t.Fatalf("scheduled run was not completed: %+v", execution)
+	}
+	if _, err := s.Get(sid, v.ID); !errors.Is(err, scheduler.ErrNotFound) {
+		t.Fatalf("scheduled delete did not take effect: %v, tool response=%v", err, pv.toolResult.Load())
+	}
+	var deleted scheduler.Schedule
+	result, _ := pv.toolResult.Load().(string)
+	if err := json.Unmarshal([]byte(result), &deleted); err != nil || !deleted.Deleted || deleted.Enabled {
+		t.Fatalf("scheduled delete result=%q, err=%v", result, err)
 	}
 }
