@@ -21,7 +21,7 @@ func TestSessionRejectsDuplicateToolsBeforeProviderOrExecution(t *testing.T) {
 		},
 		NewProvider: func(*runtimeconfig.Config) (core.Provider, error) { providerCalls++; return nil, nil },
 	})
-	result, err := s.Run(context.Background(), RunRequest{Input: "run", ToolSource: func(context.Context) []core.Tool {
+	result, err := s.Run(context.Background(), RunRequest{Input: core.TextInput("run"), ToolSource: func(context.Context) []core.Tool {
 		return []core.Tool{{Name: "bash", Execute: exec}}
 	}}, RunCallbacks{})
 	if err != nil || result.State != RunFailed || result.Err == nil || !strings.Contains(result.Err.Error(), "duplicate tool name") {

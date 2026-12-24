@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sync"
 
+	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/daemon/internal/scheduler"
@@ -121,7 +122,10 @@ func (p *AgentPlugin) Submit(ctx context.Context, e scheduler.Execution) (schedu
 	}
 	// No ToolSource means no stale connection-scoped/device tools. Android also
 	// retains its existing suppression of native default host tools.
-	req := runtimeagent.RunRequest{Input: e.Prompt, Scheduled: &session.ScheduledOrigin{ScheduleID: e.ScheduleID, ExecutionID: e.ID},
+	req := runtimeagent.RunRequest{Input: core.AgentInput{
+		Metadata: core.InputMetadata{Source: session.InputSourceScheduled, SourceID: e.ScheduleID, RequestID: e.ID},
+		Content:  []core.ContentBlock{core.TextBlock(e.Prompt)},
+	},
 		ToolOptions: runtimeagent.ToolCollectionOptions{DisableDefaultTools: e.HostDefaultsDisabled || runtime.GOOS == "android"}}
 	h, err := p.StartRunSync(e.SessionID, req, runtimeagent.RunCallbacks{})
 	if err != nil {

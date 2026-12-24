@@ -63,7 +63,7 @@ func TestModelInputPreparerProjectsMemoryOnlyToAnchoredUser(t *testing.T) {
 		{Role: "assistant", Content: "hello"},
 		{Role: "user", Content: "current input <retrieved_context>", MsgID: "current"},
 	}
-	ev := &core.BeforeModelEvent{Ctx: context.Background(), Input: "config", InputMsgID: "current", History: history}
+	ev := &core.BeforeModelEvent{Ctx: context.Background(), Input: core.TextInput("config"), InputMsgID: "current", History: history}
 	prepared := preparer.PrepareModel(ev)
 	if len(prepared.History) != len(history) || prepared.History[3].Content != "current input <retrieved_context>" {
 		t.Fatalf("history mutated: %+v", prepared.History)
@@ -92,7 +92,7 @@ func TestModelInputPreparerSkipsMissingInputAnchor(t *testing.T) {
 	client := seededClient()
 	preparer := NewModelInputPreparer(NewMemoryMiddleware(client, memoryCfg(), 32768), nil)
 	prepared := preparer.PrepareModel(&core.BeforeModelEvent{
-		Ctx: context.Background(), Input: "config", InputMsgID: "compressed-away",
+		Ctx: context.Background(), Input: core.TextInput("config"), InputMsgID: "compressed-away",
 		History: []core.Message{{Role: "user", Content: "other", MsgID: "other"}},
 	})
 	if prepared.RequestMessages != nil {
@@ -114,7 +114,7 @@ func TestModelInputPreparerCompressesHistoryWithoutProjectedMemory(t *testing.T)
 	preparer := NewModelInputPreparer(memory, compressor)
 
 	prepared := preparer.PrepareModel(&core.BeforeModelEvent{
-		Ctx: context.Background(), Input: "config", InputMsgID: "current", History: history,
+		Ctx: context.Background(), Input: core.TextInput("config"), InputMsgID: "current", History: history,
 	})
 	if !compressProvider.called {
 		t.Fatal("retrieved context should bring estimated request above threshold")

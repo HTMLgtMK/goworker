@@ -242,7 +242,7 @@ func TestStartRunCarriesGateReentryMarker(t *testing.T) {
 		t.Fatalf("register hub tool: %v", err)
 	}
 
-	h, err := p.manager.StartRun(rt.ID, runtimeagent.RunRequest{Input: "q"}, runtimeagent.RunCallbacks{
+	h, err := p.manager.StartRun(rt.ID, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{
 		Write:  func(string) {},
 		Decide: approveTestTool,
 	})

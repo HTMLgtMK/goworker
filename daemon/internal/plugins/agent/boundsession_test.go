@@ -841,7 +841,7 @@ func TestConnectionScopedSessionRollbackRefusesActiveRunAndCanRetry(t *testing.T
 		t.Fatalf("CreateBoundSessionWithRollbackFromDraft: %v", err)
 	}
 
-	handle, err := p.manager.StartRun(id, runtimeagent.RunRequest{Input: "run while rollback races"}, runtimeagent.RunCallbacks{})
+	handle, err := p.manager.StartRun(id, runtimeagent.RunRequest{Input: core.TextInput("run while rollback races")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}

@@ -14,7 +14,11 @@ func NewModelInputPreparer(memory *MemoryMiddleware, compression *CompressionMid
 func (p *ModelInputPreparer) PrepareModel(ev *core.BeforeModelEvent) core.PreparedModelInput {
 	var reference string
 	if p.memory != nil {
-		reference = p.memory.SearchOnce(ev.Ctx, ev.Input)
+		// Agent.Run validates the content before emitting lifecycle events.
+		text, err := ev.Input.PlainText()
+		if err == nil {
+			reference = p.memory.SearchOnce(ev.Ctx, text)
+		}
 	}
 
 	prepared := prepareModelInput(ev.History, ev.InputMsgID, reference)

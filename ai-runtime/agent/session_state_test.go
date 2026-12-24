@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinguo/goworker/ai-core/core"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 )
 
@@ -24,7 +25,7 @@ func TestUsageContextWindowTracksAcceptedRunConfig(t *testing.T) {
 
 	for _, window := range []int{32 * 1024, 64 * 1024} {
 		result, err := s.Run(context.Background(), RunRequest{
-			Input:  "question",
+			Input:  core.TextInput("question"),
 			Config: windowConfig(window),
 		}, testRunCallbacks(&strings.Builder{}))
 		if err != nil {
@@ -82,7 +83,7 @@ func TestSessionStateIsolation(t *testing.T) {
 		}
 		defer rel()
 		return rt.RecordRun(func(s *Session) (RunResult, error) {
-			return s.Run(context.Background(), RunRequest{Input: input}, testRunCallbacks(&strings.Builder{}))
+			return s.Run(context.Background(), RunRequest{Input: core.TextInput(input)}, testRunCallbacks(&strings.Builder{}))
 		})
 	}
 

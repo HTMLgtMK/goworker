@@ -77,7 +77,7 @@ func TestStartRunSyncDoesNotResurrectRetiredRuntime(t *testing.T) {
 		t.Fatalf("Retire: %v", err)
 	}
 
-	if _, err := s.StartRunSync("current", runtimeagent.RunRequest{Input: "q"}, runtimeagent.RunCallbacks{}); !errors.Is(err, runtimeagent.ErrSessionNotFound) {
+	if _, err := s.StartRunSync("current", runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{}); !errors.Is(err, runtimeagent.ErrSessionNotFound) {
 		t.Fatalf("StartRunSync after retire = %v, want ErrSessionNotFound", err)
 	}
 	if s.sessions.Get(rt.ID) != nil {
@@ -113,7 +113,7 @@ func waitForRunStatus(t *testing.T, s *Service, sid, runID, want string) (string
 func TestServiceStartRunFencing(t *testing.T) {
 	s, _ := newTestService(t, fixedProvider{content: "svc-done"})
 
-	runID, state, err := s.StartRun("current", "conn-A", "req-1", runtimeagent.RunRequest{Input: "hello"}, runtimeagent.RunCallbacks{})
+	runID, state, err := s.StartRun("current", "conn-A", "req-1", runtimeagent.RunRequest{Input: core.TextInput("hello")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestServiceStartRunFencing(t *testing.T) {
 	waitForRunStatus(t, s, "current", runID, string(runtimeagent.RunCompleted))
 
 	// 未注册会话:路由先于 lease 校验,ErrSessionNotFound 语义。
-	if _, _, err := s.StartRun("bogus", "conn-A", "req-2", runtimeagent.RunRequest{Input: "x"}, runtimeagent.RunCallbacks{}); !errors.Is(err, runtimeagent.ErrSessionNotFound) {
+	if _, _, err := s.StartRun("bogus", "conn-A", "req-2", runtimeagent.RunRequest{Input: core.TextInput("x")}, runtimeagent.RunCallbacks{}); !errors.Is(err, runtimeagent.ErrSessionNotFound) {
 		t.Fatalf("StartRun with unknown session err = %v, want ErrSessionNotFound", err)
 	}
 }
@@ -137,11 +137,11 @@ func TestServiceStartRunFencing(t *testing.T) {
 func TestServiceStartRunIdempotency(t *testing.T) {
 	s, _ := newTestService(t, fixedProvider{content: "svc-idem"})
 
-	id1, _, err := s.StartRun("current", "conn-A", "req-dup", runtimeagent.RunRequest{Input: "q"}, runtimeagent.RunCallbacks{})
+	id1, _, err := s.StartRun("current", "conn-A", "req-dup", runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun #1: %v", err)
 	}
-	id2, _, err := s.StartRun("current", "conn-A", "req-dup", runtimeagent.RunRequest{Input: "q"}, runtimeagent.RunCallbacks{})
+	id2, _, err := s.StartRun("current", "conn-A", "req-dup", runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun retry: %v", err)
 	}
@@ -149,12 +149,12 @@ func TestServiceStartRunIdempotency(t *testing.T) {
 		t.Fatalf("retry runID = %q, want original %q", id2, id1)
 	}
 
-	if _, _, err := s.StartRun("current", "conn-A", "req-dup", runtimeagent.RunRequest{Input: "q-changed"}, runtimeagent.RunCallbacks{}); !errors.Is(err, ErrRequestConflict) {
+	if _, _, err := s.StartRun("current", "conn-A", "req-dup", runtimeagent.RunRequest{Input: core.TextInput("q-changed")}, runtimeagent.RunCallbacks{}); !errors.Is(err, ErrRequestConflict) {
 		t.Fatalf("different-input retry err = %v, want ErrRequestConflict", err)
 	}
 
 	waitForRunStatus(t, s, "current", id1, string(runtimeagent.RunCompleted))
-	id3, _, err := s.StartRun("current", "conn-A", "req-other", runtimeagent.RunRequest{Input: "q"}, runtimeagent.RunCallbacks{})
+	id3, _, err := s.StartRun("current", "conn-A", "req-other", runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun #3: %v", err)
 	}

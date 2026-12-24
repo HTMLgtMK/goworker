@@ -101,7 +101,11 @@ func sessionSandboxConfig(cfg *runtimeconfig.Config) *sandbox.Config {
 // 持久化失败优先返回 Failed 且 Persisted=false，成功时 Completed 且 Persisted=true。
 // 空输入不启动执行；第二返回值仅用于调用层错误。
 func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (RunResult, error) {
-	input := strings.TrimSpace(req.Input)
+	req.Input = req.Input.Snapshot()
+	input, inputErr := req.Input.PlainText()
+	if inputErr != nil {
+		return RunResult{State: RunFailed, Err: inputErr}, inputErr
+	}
 	if input == "" {
 		if cb.Write != nil {
 			cb.Write("用法: /agent <你的问题>\n")
@@ -155,9 +159,6 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	}
 	hostTools := &core.HostToolCollector{}
 	req.ToolOptions.HostTools = hostTools
-	if req.Scheduled != nil {
-		req.ToolOptions.Unattended = true
-	}
 	tools := s.deps.CollectTools(sandboxCfg, req.ToolOptions)
 	// 连接级工具源惰性合并：probe 只在本轮确实收集工具时发生一次，probe 失败
 	// 返回空切片，不影响 bash/mcp 工具。
@@ -203,10 +204,6 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 		coreagent.WithMaxIterations(cfg.LLM.MaxIterations),
 		coreagent.WithModelInputPreparer(s.newModelInputPreparer(provider, cfg)),
 	}
-	if req.Scheduled != nil {
-		raw, _ := json.Marshal(req.Scheduled)
-		opts = append(opts, coreagent.WithInputCustom(map[string]json.RawMessage{session.ScheduledOriginMetadataKey: raw}))
-	}
 	agent := coreagent.NewAgent(provider, systemPrompt, toolSet, mws, opts...)
 
 	// agentCtx 不设硬超时：多轮 tool call 总耗时不可控，5 分钟硬超时只会在工具循环
@@ -220,7 +217,7 @@ func (s *Session) Run(ctx context.Context, req RunRequest, cb RunCallbacks) (Run
 	conv := s.conversation
 	s.mu.Unlock()
 
-	tokenCh, msgCh, err := agent.Run(agentCtx, conv, input)
+	tokenCh, msgCh, err := agent.Run(agentCtx, conv, req.Input)
 	if err != nil {
 		if cb.Write != nil {
 			cb.Write(fmt.Sprintf("✘ %v\n", err))

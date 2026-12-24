@@ -100,7 +100,7 @@ func TestDeviceToolTransportFailures(t *testing.T) {
 				t.Fatalf("got %d tools", len(tools))
 			}
 			h, err := p.manager.StartRun(sid, runtimeagent.RunRequest{
-				Input: "use device", ToolSource: func(context.Context) []core.Tool { return tools },
+				Input: core.TextInput("use device"), ToolSource: func(context.Context) []core.Tool { return tools },
 			}, runtimeagent.RunCallbacks{Decide: approveTestTool})
 			if err != nil {
 				t.Fatal(err)

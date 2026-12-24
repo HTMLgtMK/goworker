@@ -92,7 +92,7 @@ func assertProviderErrorViaCapture(t *testing.T, chatErr error, want RunState) {
 	rt := NewSessionRuntime("errcapture", newFakeStoreSession(st, nil, &captureProvider{chatErr: chatErr}))
 
 	res := rt.RecordRun(func(s *Session) (RunResult, error) {
-		return s.Run(context.Background(), RunRequest{Input: "hello"}, cb)
+		return s.Run(context.Background(), RunRequest{Input: core.TextInput("hello")}, cb)
 	})
 	if res.State != want {
 		t.Fatalf("state = %q, want %q", res.State, want)
@@ -141,7 +141,7 @@ func TestSessionRun_CommitFailureWithProviderErrorStaysFailed(t *testing.T) {
 		newFakeStoreSession(st, nil, &captureProvider{chatErr: errors.New("boom")}))
 
 	res := rt.RecordRun(func(s *Session) (RunResult, error) {
-		return s.Run(context.Background(), RunRequest{Input: "hello"}, testRunCallbacks(&strings.Builder{}))
+		return s.Run(context.Background(), RunRequest{Input: core.TextInput("hello")}, testRunCallbacks(&strings.Builder{}))
 	})
 	if res.State != RunFailed {
 		t.Fatalf("state = %q, want RunFailed (persistence branch wins over provider-error mapping)", res.State)

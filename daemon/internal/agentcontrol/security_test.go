@@ -222,7 +222,7 @@ func TestSecurityModeChangeDoesNotAlterActiveRunSnapshot(t *testing.T) {
 	store := newControlSecurityStore()
 	service, runtime := newSecurityTestService(t, "session-a", store, provider)
 
-	if _, _, err := service.StartRun(runtime.ID, "client-a", "req-1", runtimeagent.RunRequest{Input: "first"}, runtimeagent.RunCallbacks{}); err != nil {
+	if _, _, err := service.StartRun(runtime.ID, "client-a", "req-1", runtimeagent.RunRequest{Input: core.TextInput("first")}, runtimeagent.RunCallbacks{}); err != nil {
 		t.Fatalf("StartRun first: %v", err)
 	}
 	select {
@@ -239,7 +239,7 @@ func TestSecurityModeChangeDoesNotAlterActiveRunSnapshot(t *testing.T) {
 	close(release)
 	waitForSecurityRun(t, service, runtime.ID, "req-1")
 
-	if _, _, err := service.StartRun(runtime.ID, "client-a", "req-2", runtimeagent.RunRequest{Input: "second"}, runtimeagent.RunCallbacks{}); err != nil {
+	if _, _, err := service.StartRun(runtime.ID, "client-a", "req-2", runtimeagent.RunRequest{Input: core.TextInput("second")}, runtimeagent.RunCallbacks{}); err != nil {
 		t.Fatalf("StartRun second: %v", err)
 	}
 	select {

@@ -1041,7 +1041,7 @@ func TestToolBindingDisconnect(t *testing.T) {
 	var toolResults []string
 	cb, _ := waitToolCallUnbound(func() {}, &toolResults) // 只收集 tool_result
 
-	h, err := m.StartRun(sid, RunRequest{Input: "take a photo", ToolSource: func(context.Context) []core.Tool { return tools }}, cb)
+	h, err := m.StartRun(sid, RunRequest{Input: core.TextInput("take a photo"), ToolSource: func(context.Context) []core.Tool { return tools }}, cb)
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -1084,7 +1084,7 @@ func TestToolBindingTimeoutFails(t *testing.T) {
 	var toolResults []string
 	cb, _ := waitToolCallUnbound(func() {}, &toolResults) // 只收集 tool_result
 
-	h, err := m.StartRun(sid, RunRequest{Input: "take a photo", ToolSource: func(context.Context) []core.Tool { return tools }}, cb)
+	h, err := m.StartRun(sid, RunRequest{Input: core.TextInput("take a photo"), ToolSource: func(context.Context) []core.Tool { return tools }}, cb)
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -1148,7 +1148,7 @@ func TestRebindRequiresCapabilityMatch(t *testing.T) {
 	var toolResults []string
 	cb, _ := waitToolCallUnbound(func() {}, &toolResults) // 只收集 tool_result
 
-	h, err := m.StartRun(sid, RunRequest{Input: "take a photo", ToolSource: func(context.Context) []core.Tool { return tools }}, cb)
+	h, err := m.StartRun(sid, RunRequest{Input: core.TextInput("take a photo"), ToolSource: func(context.Context) []core.Tool { return tools }}, cb)
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -1218,7 +1218,7 @@ func TestInvokeFailureAfterHITLDoesNotReplayOnReplacement(t *testing.T) {
 		},
 	}
 
-	h, err := m.StartRun(sid, RunRequest{Input: "take a photo", ToolSource: func(context.Context) []core.Tool { return tools }}, cb)
+	h, err := m.StartRun(sid, RunRequest{Input: core.TextInput("take a photo"), ToolSource: func(context.Context) []core.Tool { return tools }}, cb)
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tinguo/goworker/ai-core/core"
 )
 
 // TestRunJournalRoundTrip 验证 journal 的字节往返：Open→Append×2→Close→重读，
@@ -818,5 +820,43 @@ func TestReadEventsFiltersBySessionID(t *testing.T) {
 	}
 	if len(fEvents) != 2 || fEvents[0].SessionID != foreign || fEvents[1].SessionID != foreign {
 		t.Fatalf("foreign file records = %+v, want 2 records of %q", fEvents, foreign)
+	}
+}
+
+// Recover occurrences from both the unified journal and pre-refactor records.
+func TestFindScheduledRunInputMetadataCompatibility(t *testing.T) {
+	ctx := context.Background()
+	repo, err := OpenRepository(tempDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	store, err := repo.Create(ctx, CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := NewRunJournalStore(repo, store)
+	cases := []RunStateRecord{
+		{RunID: "run-9000-1", InputMetadata: &core.InputMetadata{Source: InputSourceScheduled, SourceID: "schedule-new", RequestID: "new"}},
+		{RunID: "run-9000-2", Scheduled: &ScheduledOrigin{ScheduleID: "schedule-old", ExecutionID: "legacy"}},
+		{RunID: "run-9000-3", InputMetadata: &core.InputMetadata{Source: core.InputSourceUser, RequestID: "user"}},
+	}
+	for _, record := range cases {
+		record.Kind, record.SessionID, record.State, record.At = "state", store.SessionID(), "queued", time.Now()
+		if err := journal.AppendState(record); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.AppendState(RunStateRecord{Kind: "state", SessionID: store.SessionID(), RunID: record.RunID, State: "completed", At: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for occurrence, wantRunID := range map[string]string{"new": "run-9000-1", "legacy": "run-9000-2"} {
+		record, found, err := journal.FindScheduledRun(occurrence)
+		if err != nil || !found || record.RunID != wantRunID || record.State != "completed" {
+			t.Fatalf("occurrence %s: %+v, %v, %v", occurrence, record, found, err)
+		}
+	}
+	if _, found, err := journal.FindScheduledRun("user"); err != nil || found {
+		t.Fatalf("user request matched scheduled occurrence: %v, %v", found, err)
 	}
 }

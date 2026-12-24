@@ -209,7 +209,7 @@ func (f *xgwLiveControl) StartRun(sessionID, connectionID, input, requestID stri
 	}
 	f.startRuns++
 	h, err := f.m.StartRun(f.sid, runtimeagent.RunRequest{
-		Input:       input,
+		Input:       core.TextInput(input),
 		ToolSource:  options.ToolSource,
 		ToolOptions: options.ToolOptions,
 	}, runtimeagent.RunCallbacks{})
@@ -1435,7 +1435,7 @@ func TestXGWIntegrationDeviceToolBinderProbeAndDisconnectUnbind(t *testing.T) {
 			cb.EmitToken = ctx.FrontendContext.EmitToken
 		}
 		h, err := src.m.StartRun(src.sid, runtimeagent.RunRequest{
-			Input:       input,
+			Input:       core.TextInput(input),
 			ToolSource:  ctx.FrontendContext.ToolSource,
 			ToolOptions: ctx.FrontendContext.ToolOptions,
 		}, cb)

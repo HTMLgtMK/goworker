@@ -137,7 +137,7 @@ func TestRelayDeviceToolsForSessionWritesManagedIdentityToWire(t *testing.T) {
 	if err := manager.Register(runtimeagent.NewSessionRuntime(runtimeID, sess)); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	handle, err := manager.StartRun(runtimeID, runtimeagent.RunRequest{Input: "vibrate"}, runtimeagent.RunCallbacks{
+	handle, err := manager.StartRun(runtimeID, runtimeagent.RunRequest{Input: core.TextInput("vibrate")}, runtimeagent.RunCallbacks{
 		Decide: func(req *hitl.InterruptRequest) hitl.Decision {
 			return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionApprove}
 		},
@@ -198,7 +198,7 @@ func TestRelayDeviceToolsForSessionRejectsMismatchedManagedIdentity(t *testing.T
 	if err := manager.Register(runtimeagent.NewSessionRuntime("runtime-A", sess)); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	handle, err := manager.StartRun("runtime-A", runtimeagent.RunRequest{Input: "vibrate"}, runtimeagent.RunCallbacks{
+	handle, err := manager.StartRun("runtime-A", runtimeagent.RunRequest{Input: core.TextInput("vibrate")}, runtimeagent.RunCallbacks{
 		Decide: func(req *hitl.InterruptRequest) hitl.Decision {
 			return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionApprove}
 		},

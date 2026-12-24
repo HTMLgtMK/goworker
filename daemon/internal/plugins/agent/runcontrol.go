@@ -176,8 +176,10 @@ func (p *AgentPlugin) StartRun(sessionID, connectionID, input, requestID string,
 	}
 	// RunCallbacks stays frontend-only; title proposals ride the AfterAgent middleware,
 	// which the runtime mounts from SessionDeps.TitleStore for every run.
+	agentInput := core.TextInput(input)
+	agentInput.Metadata.RequestID = requestID
 	req := runtimeagent.RunRequest{
-		Input:       input,
+		Input:       agentInput,
 		ToolOptions: options.ToolOptions,
 		ToolSource:  options.ToolSource,
 	}

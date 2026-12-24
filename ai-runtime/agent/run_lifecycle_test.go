@@ -227,7 +227,7 @@ func TestConcurrentSessions(t *testing.T) {
 			}
 			defer rel()
 			h.done <- h.rt.RecordRun(func(s *Session) (RunResult, error) {
-				return s.Run(context.Background(), RunRequest{Input: input}, testRunCallbacks(&strings.Builder{}))
+				return s.Run(context.Background(), RunRequest{Input: core.TextInput(input)}, testRunCallbacks(&strings.Builder{}))
 			})
 		}()
 	}
@@ -280,7 +280,7 @@ func TestSameSessionBusy(t *testing.T) {
 		}
 		defer rel()
 		return rt.RecordRun(func(s *Session) (RunResult, error) {
-			return s.Run(context.Background(), RunRequest{Input: input}, testRunCallbacks(&strings.Builder{}))
+			return s.Run(context.Background(), RunRequest{Input: core.TextInput(input)}, testRunCallbacks(&strings.Builder{}))
 		})
 	}
 
@@ -330,7 +330,7 @@ func TestCommitFailureNotCompleted(t *testing.T) {
 		rt := NewSessionRuntime("fail-commit", s)
 
 		res := rt.RecordRun(func(s *Session) (RunResult, error) {
-			return s.Run(context.Background(), RunRequest{Input: "hello"}, testRunCallbacks(&strings.Builder{}))
+			return s.Run(context.Background(), RunRequest{Input: core.TextInput("hello")}, testRunCallbacks(&strings.Builder{}))
 		})
 		if res.State != RunFailed {
 			t.Fatalf("state = %q, want RunFailed (never RunCompleted)", res.State)
@@ -378,7 +378,7 @@ func TestCommitFailureNotCompleted(t *testing.T) {
 		rt := NewSessionRuntime("fail-compact", s)
 
 		res := rt.RecordRun(func(s *Session) (RunResult, error) {
-			return s.Run(context.Background(), RunRequest{Input: "hello"}, testRunCallbacks(&strings.Builder{}))
+			return s.Run(context.Background(), RunRequest{Input: core.TextInput("hello")}, testRunCallbacks(&strings.Builder{}))
 		})
 		st.mu.Lock()
 		calls := st.compactCalls

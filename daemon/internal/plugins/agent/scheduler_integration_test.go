@@ -22,7 +22,7 @@ func TestSchedulerRunsInSpecifiedReleasedSession(t *testing.T) {
 	ctx := context.Background()
 	p := newPersistedPlugin(t, fixedProvider{content: "scheduled answer"})
 	target := p.CurrentSessionID()
-	first, err := p.StartRunSync(target, runtimeagent.RunRequest{Input: "previous conversation"}, runtimeagent.RunCallbacks{})
+	first, err := p.StartRunSync(target, runtimeagent.RunRequest{Input: core.TextInput("previous conversation")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestScheduledAdmissionRespectsActiveSession(t *testing.T) {
 	pv := &gatedProvider{started: make(chan struct{}), release: make(chan struct{})}
 	p := newPersistedPlugin(t, pv)
 	sid := p.CurrentSessionID()
-	h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: "foreground"}, runtimeagent.RunCallbacks{})
+	h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("foreground")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 	defer s.Stop()
 	sid := p.CurrentSessionID()
 	var approvals atomic.Int32
-	h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: "schedule weather tomorrow"}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
+	h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("schedule weather tomorrow")}, runtimeagent.RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
 		if req.ToolName != "schedule_create" || !req.ForceHITL {
 			t.Errorf("unexpected approval: %+v", req)
 			return hitl.Decision{Type: hitl.DecisionReject, InterruptID: req.ID}
@@ -228,5 +228,31 @@ func TestSchedulerAgentToolUsesManagedSessionAndHITL(t *testing.T) {
 	}
 	if _, err = scheduleTools(s, false)[0].Execute(context.Background(), map[string]any{}); err == nil {
 		t.Fatal("unmanaged tool invocation allowed")
+	}
+}
+
+func TestScheduledHistoryReplayCurrentAndLegacyInputMetadata(t *testing.T) {
+	metadata := core.InputMetadata{Source: session.InputSourceScheduled, SourceID: "sched", RequestID: "exec"}
+	origin := session.ScheduledOrigin{ScheduleID: "sched", ExecutionID: "exec"}
+	current, _ := json.Marshal(metadata)
+	legacy, _ := json.Marshal(origin)
+	for _, custom := range []map[string]json.RawMessage{
+		{core.InputMetadataKey: current},
+		{session.ScheduledOriginMetadataKey: legacy},
+	} {
+		updates := roundUpdates([]core.Message{{Role: "user", Content: "prompt", Custom: custom}})
+		if len(updates) != 1 {
+			t.Fatalf("updates: %+v", updates)
+		}
+		var raw struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		}
+		if err := json.Unmarshal(updates[0].Raw, &raw); err != nil {
+			t.Fatal(err)
+		}
+		var got session.ScheduledOrigin
+		if err := json.Unmarshal(raw.Meta[session.ScheduledOriginMetadataKey], &got); err != nil || got != origin || updates[0].Content.Text != "prompt" {
+			t.Fatalf("origin %+v, %v", got, err)
+		}
 	}
 }

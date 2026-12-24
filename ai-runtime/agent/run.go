@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/tinguo/goworker/ai-core/core"
 )
 
 // 本文件定义运行记账类型。
@@ -41,8 +43,7 @@ type RunResult struct {
 type RunIdentity struct {
 	SessionID            string
 	RunID                string
-	ScheduleID           string
-	ExecutionID          string
+	InputMetadata        core.InputMetadata
 	HostDefaultsDisabled bool
 }
 

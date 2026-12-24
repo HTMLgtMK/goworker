@@ -82,7 +82,7 @@ func TestAuthorizationSeesFinalArgsAndSameEntry(t *testing.T) {
 		ev.ToolDef.Name = "spoofed"
 	}}
 	a := NewAgent(&singleToolThenFinalProvider{call: call}, "", set, []core.Middleware{mutator, authorizer})
-	tokens, messages, err := a.Run(context.Background(), nil, "run")
+	tokens, messages, err := a.Run(context.Background(), nil, core.TextInput("run"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestToolIdentityCannotBeSwappedBeforeAuthorization(t *testing.T) {
 	authorized := false
 	authorizer := toolAuthorizationHook{f: func(*core.BeforeToolEvent) { authorized = true }}
 	a := NewAgent(&singleToolThenFinalProvider{call: call}, "", set, []core.Middleware{mutator, authorizer})
-	tokens, messages, err := a.Run(context.Background(), nil, "run")
+	tokens, messages, err := a.Run(context.Background(), nil, core.TextInput("run"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestBeforeToolErrorIsLoggedWithoutLeakingToModel(t *testing.T) {
 				failingToolHook{abort: tc.abort},
 				toolHook{f: func(*core.BeforeToolEvent) { calledNext = true }},
 			})
-			tokens, messages, err := a.Run(context.Background(), nil, "run")
+			tokens, messages, err := a.Run(context.Background(), nil, core.TextInput("run"))
 			if err != nil {
 				t.Fatal(err)
 			}

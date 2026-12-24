@@ -205,7 +205,7 @@ func TestDeviceToolSourceBindsProxyAndExecutes(t *testing.T) {
 
 	var toolResults []string
 	h, err := p.manager.StartRun(sid, runtimeagent.RunRequest{
-		Input:      "vibrate the device",
+		Input:      core.TextInput("vibrate the device"),
 		ToolSource: func(context.Context) []core.Tool { return tools },
 	}, runtimeagent.RunCallbacks{
 		Decide: approveTestTool,
@@ -279,7 +279,7 @@ func TestDeviceToolBindingRebindAfterDisconnect(t *testing.T) {
 	cb, _ := waitToolResultCollect(func() {}, &toolResults) // 只收集 tool_result
 
 	h, err := p.manager.StartRun(sid, runtimeagent.RunRequest{
-		Input:      "vibrate the device",
+		Input:      core.TextInput("vibrate the device"),
 		ToolSource: func(context.Context) []core.Tool { return tools },
 	}, cb)
 	if err != nil {
@@ -336,7 +336,7 @@ func TestDeviceToolBindingTimeoutFails(t *testing.T) {
 	cb, _ := waitToolResultCollect(func() {}, &toolResults) // 只收集 tool_result
 
 	h, err := p.manager.StartRun(sid, runtimeagent.RunRequest{
-		Input:      "vibrate the device",
+		Input:      core.TextInput("vibrate the device"),
 		ToolSource: func(context.Context) []core.Tool { return tools },
 	}, cb)
 	if err != nil {

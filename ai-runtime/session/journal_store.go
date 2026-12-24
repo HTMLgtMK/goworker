@@ -250,7 +250,7 @@ func (s *RunJournalStore) FindScheduledRun(executionID string) (RunStateRecord, 
 			if r.Kind != stateKind {
 				continue
 			}
-			if r.Scheduled != nil && r.Scheduled.ExecutionID == executionID {
+			if origin := r.ScheduledOrigin(); origin != nil && origin.ExecutionID == executionID {
 				matched = true
 			}
 			last = r

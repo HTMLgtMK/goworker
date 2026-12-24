@@ -78,7 +78,7 @@ func TestPluginStopClosesManager(t *testing.T) {
 	if rt := p.manager.Get(sid); rt != nil {
 		t.Fatalf("manager.Get(%q) after Stop = %v, want nil (registry cleared)", sid, rt)
 	}
-	if _, err := p.manager.StartRun(sid, runtimeagent.RunRequest{Input: "x"}, runtimeagent.RunCallbacks{}); !errors.Is(err, runtimeagent.ErrManagerClosed) {
+	if _, err := p.manager.StartRun(sid, runtimeagent.RunRequest{Input: core.TextInput("x")}, runtimeagent.RunCallbacks{}); !errors.Is(err, runtimeagent.ErrManagerClosed) {
 		t.Fatalf("manager.StartRun after Stop = %v, want ErrManagerClosed", err)
 	}
 	if err := p.manager.Register(runtimeagent.NewSessionRuntime("post-stop", nil)); !errors.Is(err, runtimeagent.ErrManagerClosed) {
@@ -132,7 +132,7 @@ func TestStopIdempotentAfterClose(t *testing.T) {
 	if rt := p.manager.Get(sid); rt != nil {
 		t.Fatalf("manager.Get(%q) after second Stop = %v, want nil", sid, rt)
 	}
-	if _, err := p.manager.StartRun("any", runtimeagent.RunRequest{Input: "x"}, runtimeagent.RunCallbacks{}); !errors.Is(err, runtimeagent.ErrManagerClosed) {
+	if _, err := p.manager.StartRun("any", runtimeagent.RunRequest{Input: core.TextInput("x")}, runtimeagent.RunCallbacks{}); !errors.Is(err, runtimeagent.ErrManagerClosed) {
 		t.Fatalf("manager.StartRun after second Stop = %v, want ErrManagerClosed", err)
 	}
 }

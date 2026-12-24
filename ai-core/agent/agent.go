@@ -26,22 +26,6 @@ func WithModelInputPreparer(preparer core.ModelInputPreparer) Option {
 	}
 }
 
-// WithInputCustom supplies generic host metadata for the new user message, not
-// new prompt text. Provider-specific payloads remain their own responsibility.
-func WithInputCustom(custom map[string]json.RawMessage) Option {
-	return func(a *Agent) { a.inputCustom = cloneInputCustom(custom) }
-}
-func cloneInputCustom(custom map[string]json.RawMessage) map[string]json.RawMessage {
-	if len(custom) == 0 {
-		return nil
-	}
-	out := make(map[string]json.RawMessage, len(custom))
-	for k, v := range custom {
-		out[k] = append(json.RawMessage(nil), v...)
-	}
-	return out
-}
-
 // NewAgent uses the assembled tool identities for policy and execution.
 func NewAgent(provider core.Provider, systemPrompt string, set *core.ToolSet, mws []core.Middleware, opts ...Option) *Agent {
 	var err error
@@ -65,12 +49,17 @@ func NewAgent(provider core.Provider, systemPrompt string, set *core.ToolSet, mw
 // Run 执行 Agent 循环，返回 Token 流和最终消息历史。
 // 调用者必须 drain 到 tokenCh 关闭，然后读取 <-msgCh。
 // HITL 决策通过 middleware 的 DecisionProvider 处理，不在 Run 参数中传递。
-func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (<-chan core.Token, <-chan []core.Message, error) {
+func (a *Agent) Run(ctx context.Context, history []core.Message, input core.AgentInput) (<-chan core.Token, <-chan []core.Message, error) {
 	if a.toolSetErr != nil {
 		return nil, nil, a.toolSetErr
 	}
-	a.fireMiddlewareEvent(&core.BeforeAgentEvent{Ctx: ctx, Input: input})
-	messages := a.buildMessages(history, input)
+	input = input.Snapshot()
+	text, err := input.PlainText()
+	if err != nil {
+		return nil, nil, err
+	}
+	a.fireMiddlewareEvent(&core.BeforeAgentEvent{Ctx: ctx, Input: input.Snapshot()})
+	messages := a.buildMessages(history, input, text)
 	inputMsgID := messages[len(messages)-1].MsgID
 
 	ch := make(chan core.Token)
@@ -87,7 +76,7 @@ func (a *Agent) Run(ctx context.Context, history []core.Message, input string) (
 		}()
 
 		for iter := 0; iter < a.maxIterations; iter++ {
-			bmEv := &core.BeforeModelEvent{Ctx: ctx, Iteration: iter, History: messages, Input: input, InputMsgID: inputMsgID}
+			bmEv := &core.BeforeModelEvent{Ctx: ctx, Iteration: iter, History: messages, Input: input.Snapshot(), InputMsgID: inputMsgID}
 			a.fireMiddlewareEvent(bmEv)
 			prepared := a.prepareModelInput(bmEv)
 			messages = prepared.History
@@ -322,12 +311,15 @@ func (a *Agent) fireMiddlewareEvent(event any) {
 	}
 }
 
-func (a *Agent) buildMessages(history []core.Message, input string) []core.Message {
+func (a *Agent) buildMessages(history []core.Message, input core.AgentInput, text string) []core.Message {
 	msgs := make([]core.Message, 0, len(history)+2)
 	sp := a.systemPrompt
 	msgs = append(msgs, core.Message{Role: "system", Content: sp})
 	msgs = append(msgs, history...)
-	msgs = append(msgs, core.Message{Role: "user", Content: input, MsgID: core.NewMsgID(), Custom: cloneInputCustom(a.inputCustom)})
+	// The input metadata is part of this message, not an Agent option. The
+	// typed metadata has no non-serializable fields.
+	raw, _ := json.Marshal(input.Metadata)
+	msgs = append(msgs, core.Message{Role: "user", Content: text, MsgID: core.NewMsgID(), Custom: map[string]json.RawMessage{core.InputMetadataKey: raw}})
 	return msgs
 }
 

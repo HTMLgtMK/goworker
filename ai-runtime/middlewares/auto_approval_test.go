@@ -379,7 +379,7 @@ func runCoreAgent(t *testing.T, provider *toolCallProvider, tools []core.Tool, m
 func runAssembledAgent(t *testing.T, provider *toolCallProvider, set *core.ToolSet, middleware core.Middleware) []core.Token {
 	t.Helper()
 	agent := coreagent.NewAgent(provider, "", set, []core.Middleware{middleware})
-	tokens, messages, err := agent.Run(context.Background(), nil, "run tool")
+	tokens, messages, err := agent.Run(context.Background(), nil, core.TextInput("run tool"))
 	if err != nil {
 		t.Fatalf("Agent.Run: %v", err)
 	}

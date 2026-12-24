@@ -62,7 +62,7 @@ func TestManagedAutoReviewerDenialReachesModelWithoutHuman(t *testing.T) {
 		t.Fatal(err)
 	}
 	var approvals int
-	handle, err := manager.StartRun("session-auto", RunRequest{Input: "run"}, RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
+	handle, err := manager.StartRun("session-auto", RunRequest{Input: core.TextInput("run")}, RunCallbacks{Decide: func(req *hitl.InterruptRequest) hitl.Decision {
 		approvals++
 		return hitl.Decision{InterruptID: req.ID, Type: hitl.DecisionReject}
 	}})

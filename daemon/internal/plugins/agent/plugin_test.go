@@ -374,7 +374,7 @@ func seedRuns(p *AgentPlugin, inputs ...string) {
 	var out strings.Builder
 	s := p.boundSession()
 	for _, in := range inputs {
-		_, _ = s.Run(context.Background(), runtimeagent.RunRequest{Input: in}, runtimeagent.RunCallbacks{
+		_, _ = s.Run(context.Background(), runtimeagent.RunRequest{Input: core.TextInput(in)}, runtimeagent.RunCallbacks{
 			Write: func(s string) { out.WriteString(s) },
 		})
 	}
@@ -1251,7 +1251,7 @@ func TestCreateBoundSessionRollbackDoesNotDeleteDuringActiveRun(t *testing.T) {
 	if got := p.control.SessionBindings(sessionID); len(got) != 1 || got[0] != "creator-connection" {
 		t.Fatalf("created session references = %v, want creator connection", got)
 	}
-	handle, err := p.manager.StartRun(sessionID, runtimeagent.RunRequest{Input: "run"}, runtimeagent.RunCallbacks{})
+	handle, err := p.manager.StartRun(sessionID, runtimeagent.RunRequest{Input: core.TextInput("run")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}

@@ -39,7 +39,7 @@ func TestGeneratedTitleReachesReattachedPluginSubscriber(t *testing.T) {
 	if _, err := p.mountRuntime(store); err != nil {
 		t.Fatal(err)
 	}
-	run, err := p.manager.StartRun(id, runtimeagent.RunRequest{Input: "hello"}, runtimeagent.RunCallbacks{})
+	run, err := p.manager.StartRun(id, runtimeagent.RunRequest{Input: core.TextInput("hello")}, runtimeagent.RunCallbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}

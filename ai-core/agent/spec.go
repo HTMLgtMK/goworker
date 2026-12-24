@@ -4,10 +4,7 @@
 // 记忆、沙箱策略由上层 ai-runtime 注入。
 package agent
 
-import (
-	"encoding/json"
-	"github.com/tinguo/goworker/ai-core/core"
-)
+import "github.com/tinguo/goworker/ai-core/core"
 
 const defaultMaxIterations = int(^uint(0) >> 1) // math.MaxInt
 
@@ -20,7 +17,6 @@ type Agent struct {
 	maxIterations      int
 	systemPrompt       string
 	modelInputPreparer core.ModelInputPreparer
-	inputCustom        map[string]json.RawMessage
 }
 
 // Option 可配置 Agent 的可选行为。

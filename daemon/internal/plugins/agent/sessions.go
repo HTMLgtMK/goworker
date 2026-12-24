@@ -410,8 +410,20 @@ func roundUpdates(round []core.Message) []model.SessionUpdate {
 				Kind:    model.SessionUpdateUserMessageChunk,
 				Content: &model.SessionContent{Type: "text", Text: msg.Content},
 			}
-			if raw := msg.Custom[session.ScheduledOriginMetadataKey]; len(raw) > 0 && json.Valid(raw) {
-				update.Raw, _ = json.Marshal(map[string]any{"sessionUpdate": update.Kind, "content": map[string]any{"type": "text", "text": msg.Content}, "_meta": map[string]any{session.ScheduledOriginMetadataKey: json.RawMessage(raw), "source": "scheduled"}})
+			// New history stores generic input provenance. Translate to the existing
+			// ACP scheduled source field; keep old stored histories readable.
+			raw := msg.Custom[session.ScheduledOriginMetadataKey]
+			if data := msg.Custom[core.InputMetadataKey]; len(data) > 0 {
+				var metadata core.InputMetadata
+				raw = nil
+				if json.Unmarshal(data, &metadata) == nil {
+					if origin := session.ScheduledOriginForMetadata(metadata); origin != nil {
+						raw, _ = json.Marshal(origin)
+					}
+				}
+			}
+			if len(raw) > 0 && json.Valid(raw) {
+				update.Raw, _ = json.Marshal(map[string]any{"sessionUpdate": update.Kind, "content": map[string]any{"type": "text", "text": msg.Content}, "_meta": map[string]any{session.ScheduledOriginMetadataKey: json.RawMessage(raw), "source": session.InputSourceScheduled}})
 			}
 			out = append(out, update)
 		case "assistant":

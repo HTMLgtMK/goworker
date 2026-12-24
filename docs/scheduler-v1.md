@@ -45,14 +45,23 @@ Agent Tools / ACP schedule methods
 
 - Scheduler has no ACP, Provider or Agent dependency. App composes the narrow
   RunExecutor port. The runtime owns Run identity and authoritative execution
-  state. The generic input Custom metadata option in ai-core has no scheduler
-  dependency.
+  state. Both user and scheduled turns enter through the same serializable
+  `core.AgentInput{Metadata, Content}` in RunRequest. Metadata is generic
+  provenance; Content is an ordered slice of typed blocks. The current model
+  pipeline supports text blocks and rejects other block types explicitly.
+  ai-core has no scheduler dependency or per-input Agent construction option.
+  The ACP/CLI command and worker adapters still parse their current text
+  protocol, then construct a typed input at submission; multimodal provider
+  support is not part of this change. An admitted input is copied before
+  asynchronous execution, and request idempotency hashes the full envelope.
 - The host-internal reference retains a target runtime only while validating or
   executing; it is not a transport connection, device capability, control
   lease, or approval grant. Do not reload an already active runtime.
 - Session history remains the model's context. Source metadata is durably stored
-  on the user message under `custom["x-goworker.schedule"]`, and included in ACP
-  history replay `_meta`. It is not appended to prompt content. A
+  on the user message under `custom["x-goworker.input"]`; queued journals store
+  generic `input_metadata`. ACP history replay preserves the existing
+  `_meta["x-goworker.schedule"]` wire shape, and legacy stored records are read
+  compatibly. It is not appended to prompt content. A
   `run.started` event carries `source: scheduled`, `schedule_id`,
   `execution_id`, and the input text for the attached frontend.
 

@@ -46,7 +46,7 @@ func TestSessionRunRevalidatesExistingCWDAgainstRunSnapshot(t *testing.T) {
 	})
 
 	var output strings.Builder
-	result, err := s.Run(context.Background(), RunRequest{Input: "run"}, RunCallbacks{
+	result, err := s.Run(context.Background(), RunRequest{Input: core.TextInput("run")}, RunCallbacks{
 		Write: func(text string) { output.WriteString(text) },
 	})
 	if err != nil {

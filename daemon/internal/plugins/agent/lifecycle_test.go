@@ -655,7 +655,7 @@ func TestSameIDReplacementDoesNotWaitForeverAfterStartRunReservationFailure(t *t
 			started := make(chan startResult, 1)
 			var callbackCalls atomic.Int32
 			go func() {
-				_, err := p.manager.StartRun(old.ID, runtimeagent.RunRequest{Input: "never executed"}, runtimeagent.RunCallbacks{
+				_, err := p.manager.StartRun(old.ID, runtimeagent.RunRequest{Input: core.TextInput("never executed")}, runtimeagent.RunCallbacks{
 					Write: func(string) { callbackCalls.Add(1) },
 				})
 				started <- startResult{err: err}
@@ -854,7 +854,7 @@ func TestStartRunConcurrentWithRelease(t *testing.T) {
 	runCh := make(chan outcome, 1)
 	go func() {
 		<-start
-		h, err := p.StartRunSync(sidA, runtimeagent.RunRequest{Input: "q"}, runtimeagent.RunCallbacks{})
+		h, err := p.StartRunSync(sidA, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{})
 		runCh <- outcome{h: h, err: err}
 	}()
 	releaseDone := make(chan struct{})

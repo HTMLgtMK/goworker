@@ -422,7 +422,7 @@ func TestApprovalAfterReconnect(t *testing.T) {
 	var out strings.Builder
 	// 提交方即「原控制端」:cb.Decide 为 nil(审批回退接管),StartRun 返回后
 	// 本 goroutine 不再持有任何连接语义(契约:StartRun 无 ctx 参数)。
-	h, err := m.StartRun(sid, RunRequest{Input: "run the pipe"}, testRunCallbacks(&out))
+	h, err := m.StartRun(sid, RunRequest{Input: core.TextInput("run the pipe")}, testRunCallbacks(&out))
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}
@@ -478,7 +478,7 @@ func TestApprovalTimeoutFailsTool(t *testing.T) {
 	sid := newHitlRunRuntime(t, m, "hitl-timeout", pv, nil)
 
 	var out strings.Builder
-	h, err := m.StartRun(sid, RunRequest{Input: "run the pipe"}, RunCallbacks{
+	h, err := m.StartRun(sid, RunRequest{Input: core.TextInput("run the pipe")}, RunCallbacks{
 		Write: func(string) {},
 		WriteToken: func(_ RenderKind, s string, _ bool) {
 			out.WriteString(s)
@@ -520,7 +520,7 @@ func TestStartRunJournalsWaiting(t *testing.T) {
 	}}
 	sid := newHitlRunRuntime(t, m, "hitl-journal", pv, jr)
 
-	h, err := m.StartRun(sid, RunRequest{Input: "run the pipe"}, testRunCallbacks(&strings.Builder{}))
+	h, err := m.StartRun(sid, RunRequest{Input: core.TextInput("run the pipe")}, testRunCallbacks(&strings.Builder{}))
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
 	}

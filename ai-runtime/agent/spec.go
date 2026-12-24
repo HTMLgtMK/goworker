@@ -18,9 +18,7 @@ import (
 )
 
 type RunRequest struct {
-	Input string
-	// Scheduled is host-issued; only the internal scheduler adapter supplies it.
-	Scheduled *session.ScheduledOrigin
+	Input core.AgentInput
 	// Config is captured when a run is accepted; callers normally leave it nil.
 	Config *runtimeconfig.Config
 	// ToolOptions controls runtime default-tool collection for this run. The zero value

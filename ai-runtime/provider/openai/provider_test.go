@@ -468,7 +468,7 @@ func TestProvider_ReplaysThinkingAcrossAgentToolRound(t *testing.T) {
 		t.Fatal(err)
 	}
 	agent := coreagent.NewAgent(provider, "system", set, nil)
-	tokens, history, err := agent.Run(context.Background(), nil, "run tool")
+	tokens, history, err := agent.Run(context.Background(), nil, core.TextInput("run tool"))
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

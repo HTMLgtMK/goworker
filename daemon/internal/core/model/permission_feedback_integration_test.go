@@ -72,7 +72,7 @@ func TestACPFeedbackAbortsToolAndReachesModel(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	result, err := s.Run(ctx, agent.RunRequest{Input: "run tool"}, agent.RunCallbacks{Decide: DecideViaACP(ctx, server, "session-1")})
+	result, err := s.Run(ctx, agent.RunRequest{Input: core.TextInput("run tool")}, agent.RunCallbacks{Decide: DecideViaACP(ctx, server, "session-1")})
 	if err != nil || result.State != agent.RunCompleted {
 		t.Fatalf("run = %+v, err = %v", result, err)
 	}

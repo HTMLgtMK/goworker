@@ -81,7 +81,7 @@ func TestSyncRunSurvivesSubmitterExit(t *testing.T) {
 
 	out := make(chan runtimeagent.RunHandle, 1)
 	go func() {
-		h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: "q-sync"}, runtimeagent.RunCallbacks{
+		h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("q-sync")}, runtimeagent.RunCallbacks{
 			Write: func(string) {},
 		})
 		if err != nil {

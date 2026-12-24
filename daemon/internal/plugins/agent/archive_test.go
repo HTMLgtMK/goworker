@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
@@ -46,7 +47,7 @@ func TestAgentPlugin_ArchiveSessionBusyWhileRunInFlight(t *testing.T) {
 
 	out := make(chan runtimeagent.RunHandle, 1)
 	go func() {
-		h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: "q"}, runtimeagent.RunCallbacks{Write: func(string) {}})
+		h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{Write: func(string) {}})
 		if err != nil {
 			t.Errorf("StartRunSync: %v", err)
 			out <- runtimeagent.RunHandle{}
@@ -98,7 +99,7 @@ func TestArchiveConcurrentWithStartRun(t *testing.T) {
 	archiveResult := make(chan error, 1)
 	go func() {
 		<-start
-		h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: "q"}, runtimeagent.RunCallbacks{})
+		h, err := p.StartRunSync(sid, runtimeagent.RunRequest{Input: core.TextInput("q")}, runtimeagent.RunCallbacks{})
 		runResult <- struct {
 			h   runtimeagent.RunHandle
 			err error

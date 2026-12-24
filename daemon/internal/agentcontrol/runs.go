@@ -35,6 +35,7 @@ func (s *Service) StartRun(sessionID, clientID, requestID string, req runtimeage
 	if rt == nil {
 		return "", "", sessionNotFoundErr(sessionID)
 	}
+	req.Input = req.Input.Snapshot()
 	var key RequestKey
 	if requestID != "" {
 		key = RequestKey{SessionID: rt.ID, RequestID: requestID}

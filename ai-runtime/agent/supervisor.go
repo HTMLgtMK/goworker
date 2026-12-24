@@ -62,14 +62,18 @@ func (h RunHandle) Wait(ctx context.Context) (RunResult, error) {
 // active/pending and return no handle. SubmitState is the acceptance snapshot;
 // caller ctx does not control execution, and callback ownership transfers to execute.
 func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallbacks) (RunHandle, error) {
-	// Freeze caller-owned correlation before acceptance. Scheduled submissions must
-	// have an actual journal, since the scheduler cannot safely recover a volatile Run.
-	if req.Scheduled != nil {
-		origin := *req.Scheduled
+	// Freeze the complete input before asynchronous admission. Validate its
+	// current content projection and require stable scheduled correlation.
+	req.Input = req.Input.Snapshot()
+	if _, err := req.Input.PlainText(); err != nil {
+		return RunHandle{}, err
+	}
+	origin := session.ScheduledOriginForMetadata(req.Input.Metadata)
+	if origin != nil {
 		if origin.ScheduleID == "" || origin.ExecutionID == "" {
 			return RunHandle{}, fmt.Errorf("agent: incomplete scheduled origin")
 		}
-		req.Scheduled = &origin
+		req.ToolOptions.Unattended = true
 	}
 
 	// ① manager 查找:m.mu 内快照 closed 与 runtime 后立即释放(锁内不做等待)。
@@ -106,7 +110,7 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// The accepted run keeps this revision even if the approval mode changes before execute gets the gate.
 	req.securitySnapshot = &securitySnapshot
 
-	if req.Scheduled != nil && sess.deps.RunJournal == nil {
+	if origin != nil && sess.deps.RunJournal == nil {
 		rt.releaseRunReservation(run)
 		<-m.pending
 		return RunHandle{}, fmt.Errorf("agent: scheduled run requires persistent journal")
@@ -129,12 +133,12 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	// write: on failure, release active/pending and return ErrRunJournalWrite without
 	// starting execution; other state writes remain best-effort.
 	if err := appendRunState(sess, session.RunStateRecord{
-		Scheduled: req.Scheduled,
-		Kind:      "state",
-		SessionID: run.SessionID,
-		RunID:     run.ID,
-		State:     string(RunQueued),
-		At:        time.Now(),
+		InputMetadata: &req.Input.Metadata,
+		Kind:          "state",
+		SessionID:     run.SessionID,
+		RunID:         run.ID,
+		State:         string(RunQueued),
+		At:            time.Now(),
 	}); err != nil {
 		rt.releaseRunReservation(run)
 		<-m.pending // ③ 预留的令牌原路归还(锁外,同 ②/⑥ 的拒绝路径)
@@ -156,11 +160,7 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	}
 	// The identity is created after configurable values so only this manager-owned
 	// context binding can identify the admitted runtime and its accepted Run.
-	identity := RunIdentity{SessionID: run.SessionID, RunID: run.ID, HostDefaultsDisabled: req.ToolOptions.DisableDefaultTools}
-	if req.Scheduled != nil {
-		identity.ScheduleID = req.Scheduled.ScheduleID
-		identity.ExecutionID = req.Scheduled.ExecutionID
-	}
+	identity := RunIdentity{SessionID: run.SessionID, RunID: run.ID, InputMetadata: req.Input.Metadata, HostDefaultsDisabled: req.ToolOptions.DisableDefaultTools}
 	runCtx = withManagedRunIdentity(runCtx, identity)
 	runCtx, cancel := context.WithCancel(runCtx)
 	run.mu.Lock()
@@ -243,11 +243,11 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 	// 非 nil)紧随 transition 产出——run 生命周期的起点事件。
 	run.transition(RunRunning)
 	started := map[string]any{"state": string(RunRunning)}
-	if req.Scheduled != nil {
-		started["source"] = "scheduled"
-		started["schedule_id"] = req.Scheduled.ScheduleID
-		started["execution_id"] = req.Scheduled.ExecutionID
-		started["input"] = req.Input
+	if origin := session.ScheduledOriginForMetadata(req.Input.Metadata); origin != nil {
+		started["source"] = req.Input.Metadata.Source
+		started["schedule_id"] = origin.ScheduleID
+		started["execution_id"] = origin.ExecutionID
+		started["input"], _ = req.Input.PlainText() // validated during admission
 	}
 	emitRunEvent(hub, run.ID, session.EventRunStarted, started)
 	journalRunState(rt.Session(), session.RunStateRecord{
