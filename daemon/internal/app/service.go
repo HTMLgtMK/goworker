@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	aiacp "github.com/tinguo/goworker/ai-acp"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/daemon/internal/app/config"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 	acpservice "github.com/tinguo/goworker/daemon/internal/core/service/acp"
@@ -69,6 +70,7 @@ func registerACPService(a *Application, options applicationOptions) error {
 	}
 	acp, err := newACPService(acpServiceOptions{
 		socketPath:              a.Config.Frontend.ACP.Socket,
+		observer:                a.telemetry.Observer(),
 		connection:              options.acpConnection,
 		providerWriteAuthorizer: options.providerWriteAuthorizer,
 		evaluate:                a.Engine.Eval,
@@ -97,6 +99,7 @@ func resolveACPSessions(a *Application) (model.SessionSource, error) {
 }
 
 type acpServiceOptions struct {
+	observer                observe.Observer
 	socketPath              string
 	connection              io.ReadWriteCloser
 	providerWriteAuthorizer acpservice.ProviderWriteAuthorizer
@@ -154,7 +157,7 @@ func newACPService(options acpServiceOptions) (*acpservice.Service, error) {
 	// gate 全 daemon 一份：prompt 执行与会话切换（session/new、load-current）跨
 	// 所有连接互斥。放在工厂闭包里被捕获，每连接 handler 共享同一把门禁。
 	return acpservice.NewService(
-		acpservice.NewFrontendHandlerFactory(options.evaluate, options.commands, options.sessions, acpservice.NewSessionGate(), providerWriteAuthorizer),
+		acpservice.NewObservedFrontendHandlerFactory(options.evaluate, options.commands, options.sessions, acpservice.NewSessionGate(), options.observer, providerWriteAuthorizer),
 		listenerFactory,
 		serverOptions...,
 	), nil

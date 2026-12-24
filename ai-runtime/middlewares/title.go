@@ -10,6 +10,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/ai-runtime/session"
 )
 
@@ -75,7 +76,7 @@ func GenerateTitle(ctx context.Context, provider core.Provider, cfg *runtimeconf
 	if provider == nil {
 		return "", fmt.Errorf("agent: title provider is unavailable")
 	}
-	response, err := provider.Chat(ctx, &core.ChatRequest{
+	response, err := provider.Chat(observe.WithObservationPurpose(ctx, "title"), &core.ChatRequest{
 		Model: cfg.LLM.Current.Model,
 		Messages: []core.Message{
 			{Role: "system", Content: "Create a concise session title in the user's language. Return only the title, with no quotes or explanation. Keep it under 8 words."},

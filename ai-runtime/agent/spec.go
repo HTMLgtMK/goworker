@@ -13,12 +13,14 @@ import (
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/hitl"
 	"github.com/tinguo/goworker/ai-runtime/middlewares"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	sandbox "github.com/tinguo/goworker/ai-sandbox"
 )
 
 type RunRequest struct {
-	Input core.AgentInput
+	LifecycleParent context.Context // optional lifecycle correlation context, never a cancellation source
+	Input           core.AgentInput
 	// RequirePersistentJournal opts into durable admission even on runtimes
 	// with optional persistence. No accepted handle is returned without it.
 	RequirePersistentJournal bool
@@ -119,13 +121,16 @@ type SecurityStateRevisionStore interface {
 // SessionDeps 是会话构造输入包：插件级资源 + 本会话参数，Init 组装后每次 NewSession 复用。
 // 其余字段跨会话不变。可变资源（instructions）的装载在 plugin 层，这里只收最终值。
 type SessionDeps struct {
-	InitialApprovalMode session.ApprovalMode                              // Initial mode for a newly created in-memory session.
-	Config              *runtimeconfig.Config                             // Initial runtime configuration.
-	ConfigSnapshot      func() *runtimeconfig.Config                      // Current global config; called once for each accepted run.
-	ValidateCWD         func(cwd string, cfg *runtimeconfig.Config) error // Revalidates an existing CWD against the immutable config snapshot used by this run.
-	AuditDir            string                                            // sandbox 审计落盘目录
-	CWD                 string                                            // 会话工作目录（client 经 wire 声明、宿主校验后注入）；空 = 未声明，工具回退 cfg.AllowedWorkDir
-	Memory              *memory.Client                                    // nil = 禁用
+	AgentMiddlewareFactories []func() core.Middleware                          // per-run optional feature middleware; policy remains last
+	RunMiddlewares           []RunMiddleware                                   // optional generic run lifecycle hooks
+	Observer                 observe.Observer                                  // Optional host-owned telemetry sink; nil disables observation.
+	InitialApprovalMode      session.ApprovalMode                              // Initial mode for a newly created in-memory session.
+	Config                   *runtimeconfig.Config                             // Initial runtime configuration.
+	ConfigSnapshot           func() *runtimeconfig.Config                      // Current global config; called once for each accepted run.
+	ValidateCWD              func(cwd string, cfg *runtimeconfig.Config) error // Revalidates an existing CWD against the immutable config snapshot used by this run.
+	AuditDir                 string                                            // sandbox 审计落盘目录
+	CWD                      string                                            // 会话工作目录（client 经 wire 声明、宿主校验后注入）；空 = 未声明，工具回退 cfg.AllowedWorkDir
+	Memory                   *memory.Client                                    // nil = 禁用
 	// CollectTools assembles built-in, plugin, and session resources for each run.
 	CollectTools         func(cfg *sandbox.Config, options ToolCollectionOptions) []core.Tool
 	NewProvider          func(cfg *runtimeconfig.Config) (core.Provider, error)            // 按当前 default_provider 构造协议适配器

@@ -186,6 +186,10 @@ Memory (`ai-memory/`):
 - Standalone module with zero external deps — `Retriever` interface leaves room for RAG/embedding backends
 - `/memory` manage facts, `/task` manage task archive, `/new` / `/compact` consolidate the session
 
+## Observability
+
+Optional OpenTelemetry traces and metrics (Run, LLM, Tool, ACP, device RPC) with local Grafana dashboards. Disabled by default. See [OpenTelemetry V1](docs/observability-v1.md).
+
 ## Configuration
 
 Everything lives in a single `~/.config/goworker/config.yaml`, written atomically

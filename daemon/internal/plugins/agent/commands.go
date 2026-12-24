@@ -152,9 +152,10 @@ func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
 		return fmt.Errorf("agent: session %q is archived and read-only", rt.ID)
 	}
 	handle, err := p.SubmitRun(rt.ID, runtimeagent.RunRequest{
-		Input:       core.TextInput(strings.Join(ctx.Args, " ")),
-		ToolSource:  ctx.ToolSource,
-		ToolOptions: ctx.ToolOptions,
+		LifecycleParent: reqCtx,
+		Input:           core.TextInput(strings.Join(ctx.Args, " ")),
+		ToolSource:      ctx.ToolSource,
+		ToolOptions:     ctx.ToolOptions,
 	}, callbacksFromPlugin(ctx))
 	if err != nil {
 		return err

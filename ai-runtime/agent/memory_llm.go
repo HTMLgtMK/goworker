@@ -5,6 +5,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	"github.com/tinguo/goworker/ai-memory"
+	"github.com/tinguo/goworker/ai-runtime/observe"
 )
 
 // llmAdapter 把 core.Provider 适配成本地 memory.LLM 接口。
@@ -21,7 +22,7 @@ func (a *llmAdapter) Chat(ctx context.Context, req *memory.ChatRequest) (*memory
 		Messages: toCoreMessages(req.Messages),
 		JSONMode: req.JSONMode,
 	}
-	resp, err := a.inner.Chat(ctx, coreReq)
+	resp, err := a.inner.Chat(observe.WithObservationPurpose(ctx, "memory"), coreReq)
 	if err != nil {
 		return nil, err
 	}
