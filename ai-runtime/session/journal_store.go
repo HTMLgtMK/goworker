@@ -119,7 +119,7 @@ func (s *RunJournalStore) AppendEvent(rec EventRecord) error {
 }
 
 // ReadEvents returns this session's event records with Seq > afterSeq in sequence order.
-// Serialized run creation makes file order match nonoverlapping Seq ranges. Malformed rows
+// Queued and cancelled followers may interleave with the active run, so sort by Seq. Malformed rows
 // are skipped without truncation, and SessionID filtering excludes legacy mixed-incarnation
 // data; reads tolerate concurrent appends without locking the handle map.
 func (s *RunJournalStore) ReadEvents(afterSeq uint64) ([]EventRecord, error) {

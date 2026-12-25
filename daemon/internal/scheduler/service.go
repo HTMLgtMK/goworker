@@ -7,26 +7,26 @@ import (
 	"time"
 )
 
-// Service is a single-host scheduler. At most one scheduled Run is admitted
-// concurrently; interactive runs continue to use the manager's normal admission.
+// Service serializes durable dispatch claims, not execution. Accepted runs
+// wait independently and share the runtime manager's admission limits.
 // No locks are held while submitting or waiting for a Run.
 type Service struct {
-	dir       string
-	executor  RunExecutor
-	notify    func(string)
-	now       func() time.Time
-	mu        sync.Mutex
-	st        *store
-	data      snapshot
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	wake      chan struct{}
-	running   bool
-	stopped   bool
-	active    bool
-	stopDone  chan struct{}
-	protected atomic.Pointer[map[string]bool]
+	dir         string
+	executor    RunExecutor
+	notify      func(string)
+	now         func() time.Time
+	mu          sync.Mutex
+	st          *store
+	data        snapshot
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	wake        chan struct{}
+	running     bool
+	stopped     bool
+	dispatching bool
+	stopDone    chan struct{}
+	protected   atomic.Pointer[map[string]bool]
 }
 
 func New(dir string, executor RunExecutor, notify func(string)) *Service {

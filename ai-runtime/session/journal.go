@@ -86,6 +86,7 @@ const (
 	EventPermissionResolved        = "permission.resolved"
 	EventAutoDecision              = "security.auto_decision"
 	EventAssistantMessageFinalized = "assistant.message_finalized"
+	EventRunQueued                 = "run.queued"
 	EventRunStarted                = "run.started"
 	EventRunStateChanged           = "run.state_changed"
 	EventRunFinished               = "run.finished"
@@ -121,7 +122,7 @@ func IsKeyEvent(typ string) bool {
 	case EventToolCall, EventToolResult,
 		EventPermissionRequested, EventPermissionResolved, EventAutoDecision,
 		EventAssistantMessageFinalized,
-		EventRunStarted, EventRunStateChanged, EventRunFinished, EventRunError:
+		EventRunQueued, EventRunStarted, EventRunStateChanged, EventRunFinished, EventRunError:
 		return true
 	default:
 		return false

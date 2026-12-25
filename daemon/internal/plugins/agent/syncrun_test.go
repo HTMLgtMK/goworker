@@ -199,64 +199,51 @@ func TestHandleAgentCallerCtxCancelCancelsRun(t *testing.T) {
 	}
 }
 
-// TestHandleAgentBusyRejectedWhileRunInFlight:统一门禁(§二「每个 Session 至多
-// 一个活动 Run」)——同步 run 在飞期间,同会话的第二同步 prompt 与 xgw 后台提交
-// 均被 ErrRunActive 拒绝(同一 active 占位,不是两套门禁);释放后后台提交恢复,
-// xgw 后台 Run 能力不受 PR4 迁移影响。
-func TestHandleAgentBusyRejectedWhileRunInFlight(t *testing.T) {
+// Foreground and detached submissions share the same Session FIFO.
+func TestHandleAgentQueuesBehindRunInFlight(t *testing.T) {
 	gated := &gatedProvider{started: make(chan struct{}), release: make(chan struct{})}
 	p := newPersistedPlugin(t, gated)
 	sid := p.CurrentSessionID()
-
-	done := make(chan error, 1)
+	first := make(chan error, 1)
 	go func() {
-		done <- p.handleAgent(&model.Context{
-			Ctx:             context.Background(),
-			Args:            []string{"first"},
-			FrontendContext: model.FrontendContext{Writer: func(string) {}},
-		})
+		first <- p.handleAgent(&model.Context{Ctx: context.Background(), Args: []string{"first"}, FrontendContext: model.FrontendContext{Writer: func(string) {}}})
 	}()
 	select {
 	case <-gated.started:
 	case <-time.After(5 * time.Second):
 		t.Fatal("run never started")
 	}
-
-	// 同会话第二同步 prompt:统一门禁拒绝(active 占位)。
-	err := p.handleAgent(&model.Context{
-		Ctx:             context.Background(),
-		Args:            []string{"second"},
-		FrontendContext: model.FrontendContext{Writer: func(string) {}},
-	})
-	if !errors.Is(err, runtimeagent.ErrRunActive) {
-		t.Fatalf("second prompt err = %v, want ErrRunActive", err)
+	second := make(chan error, 1)
+	go func() {
+		second <- p.handleAgent(&model.Context{Ctx: context.Background(), Args: []string{"second"}, FrontendContext: model.FrontendContext{Writer: func(string) {}}})
+	}()
+	until := time.Now().Add(5 * time.Second)
+	for len(p.RouteSession(sid).PendingRuns()) == 0 && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
 	}
-
-	// xgw 后台提交(持 lease):同一门禁,同样拒绝。
-
-	_, _, err = p.StartRun(sid, "conn-x", "bg", "req-busy", model.RunToolOptions{})
-	if !errors.Is(err, runtimeagent.ErrRunActive) {
-		t.Fatalf("xgw StartRun while sync run in flight = %v, want ErrRunActive", err)
+	if len(p.RouteSession(sid).PendingRuns()) != 1 {
+		close(gated.release)
+		t.Fatal("second prompt did not queue")
 	}
-
+	runID, state, err := p.StartRun(sid, "conn-x", "bg", "req-queued", model.RunToolOptions{})
+	if err != nil || state != string(runtimeagent.RunQueued) {
+		close(gated.release)
+		t.Fatalf("background submit %q %v", state, err)
+	}
+	if pending := p.RouteSession(sid).PendingRuns(); len(pending) != 2 || pending[1] != runID {
+		close(gated.release)
+		t.Fatal(pending)
+	}
 	close(gated.release)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("first prompt: %v", err)
+	for _, done := range []chan error{first, second} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("prompt not completed")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("first prompt did not finish after release")
-	}
-	waitActiveCleared(t, p)
-
-	// 释放后 xgw 后台提交恢复:queued 接受,随后跑完(后台 Run 不受影响)。
-	runID, state, err := p.StartRun(sid, "conn-x", "bg2", "req-busy-2", model.RunToolOptions{})
-	if err != nil {
-		t.Fatalf("xgw StartRun after release: %v", err)
-	}
-	if state != string(runtimeagent.RunQueued) {
-		t.Fatalf("xgw StartRun state = %q, want queued", state)
 	}
 	waitRunStatusCompleted(t, p, sid, runID)
 }

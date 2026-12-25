@@ -36,13 +36,25 @@ func TestSharedControllersRunAdmissionAndIdempotency(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not start")
 	}
-	if _, _, err := p.StartRun(sid, "b", "different input", "different-request", model.RunToolOptions{}); err == nil {
-		t.Fatal("second active run accepted")
+	queued, state, err := p.StartRun(sid, "b", "different input", "different-request", model.RunToolOptions{})
+	if err != nil || queued == "" || state != "queued" || queued == first.id {
+		t.Fatalf("queued run %q %q %v", queued, state, err)
+	}
+	repeat, state, err := p.StartRun(sid, "a", "different input", "different-request", model.RunToolOptions{})
+	if err != nil || repeat != queued || state != "queued" {
+		t.Fatalf("queued retry %q %q %v", repeat, state, err)
+	}
+	if got, _, _, err := p.RunStatus(sid, queued); err != nil || got != "queued" {
+		t.Fatalf("queued status %s %v", got, err)
+	}
+	if pending := p.RouteSession(sid).PendingRuns(); len(pending) != 1 || pending[0] != queued {
+		t.Fatal(pending)
 	}
 	if _, _, err := p.StartRun(sid, "b", "different input", "same-request", model.RunToolOptions{}); err == nil {
 		t.Fatal("conflicting request ID accepted")
 	}
 	close(provider.release)
+	waitRunStatusCompleted(t, p, sid, queued)
 }
 
 func TestSharedControllersResolveApprovalOnlyOnce(t *testing.T) {

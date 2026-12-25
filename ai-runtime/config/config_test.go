@@ -437,7 +437,7 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Memory != wantMemory {
 		t.Errorf("Memory = %#v, want %#v", cfg.Memory, wantMemory)
 	}
-	if cfg.Session != (SessionConfig{Enabled: true, MaxConcurrentRuns: 4, MaxPendingRuns: 16, CapabilityWaitTimeout: 45}) {
+	if cfg.Session != (SessionConfig{Enabled: true, MaxConcurrentRuns: 4, MaxPendingRuns: 16, MaxSessionPendingRuns: 4, CapabilityWaitTimeout: 45}) {
 		t.Errorf("Session = %#v", cfg.Session)
 	}
 	if cfg.Sandbox.Mode != "normal" {

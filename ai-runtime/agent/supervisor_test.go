@@ -378,37 +378,19 @@ func TestStartRunPendingBounded(t *testing.T) {
 	waitHandle(t, hC)
 }
 
-// TestStartRunSecondRunRejected:同会话第二 StartRun 被拒(ErrRunActive)——
-// 会话级不排队,排队只发生在全局槽一级(总方案第四节)。
-func TestStartRunSecondRunRejected(t *testing.T) {
-	m := NewSessionManager()
-	defer m.Close()
-	_, started, release := newSupRuntime(t, m, "solo", "reply", true)
-
-	h1, err := m.StartRun("solo", RunRequest{Input: core.TextInput("q")}, testRunCallbacks(&strings.Builder{}))
-	if err != nil {
-		t.Fatalf("first StartRun: %v", err)
-	}
-	waitStarted(t, started)
-
-	if _, err := m.StartRun("solo", RunRequest{Input: core.TextInput("q2")}, testRunCallbacks(&strings.Builder{})); !errors.Is(err, ErrRunActive) {
-		t.Fatalf("second StartRun = %v, want ErrRunActive", err)
-	}
-
-	close(release)
-	waitHandle(t, h1)
-}
-
-// TestStartRunAtomicOccupy 验证并发提交时 active 检查与占位原子化：200 个请求恰有一个成功，
-// 成功 run 可被 Active/CancelRun 定位，且 provider 与 store 仅执行一次。
-// provider 挂起以稳定断言窗口；取消后释放 provider，确认 run 收敛为 RunCancelled。
+// Concurrent admission cannot exceed the per-session follower limit. The head
+// remains the unique current run while all accepted followers are addressable.
 func TestStartRunAtomicOccupy(t *testing.T) {
-	m := NewSessionManager()
+	m := NewSessionManager(WithRunLimits(4, 16), WithSessionQueueLimit(4))
 	defer m.Close()
 	st, started, release := newSupRuntime(t, m, "atomic", "reply", true)
 	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(release) }) // 失败路径放行挂起的 provider,防 m.Close 死等在途 run
-
+	defer releaseOnce.Do(func() { close(release) })
+	head, err := m.StartRun("atomic", RunRequest{Input: core.TextInput("head")}, RunCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStarted(t, started)
 	const submitters = 200
 	outcomes := make(chan startOutcome, submitters)
 	var wg sync.WaitGroup
@@ -416,50 +398,45 @@ func TestStartRunAtomicOccupy(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			var buf strings.Builder // 每 goroutine 独立 cb:成功者唯一(契约①),拒绝者的 cb 不会被触碰
-			h, err := m.StartRun("atomic", RunRequest{Input: core.TextInput(fmt.Sprintf("q-%d", i))}, testRunCallbacks(&buf))
+			h, err := m.StartRun("atomic", RunRequest{Input: core.TextInput(fmt.Sprintf("q-%d", i))}, RunCallbacks{})
 			outcomes <- startOutcome{h: h, err: err}
 		}(i)
 	}
 	wg.Wait()
 	close(outcomes)
-
-	var winners []RunHandle
+	var accepted []RunHandle
 	for out := range outcomes {
 		if out.err == nil {
-			winners = append(winners, out.h)
-			continue
-		}
-		if !errors.Is(out.err, ErrRunActive) && !errors.Is(out.err, ErrTooManyPending) {
-			t.Fatalf("concurrent StartRun error = %v, want ErrRunActive or ErrTooManyPending", out.err)
+			accepted = append(accepted, out.h)
+		} else if !errors.Is(out.err, ErrTooManyPending) {
+			t.Fatal(out.err)
 		}
 	}
-	if len(winners) != 1 {
-		t.Fatalf("concurrent StartRun successes = %d, want exactly 1(检查/占位原子性被破坏)", len(winners))
+	if len(accepted) != 4 {
+		t.Fatalf("accepted %d followers, want 4", len(accepted))
 	}
-	winner := winners[0]
-
-	waitStarted(t, started) // 成功 run 真实在跑(provider 挂起中)
-
 	rt := m.Get("atomic")
-	if rt == nil {
-		t.Fatal("runtime deregistered unexpectedly")
+	if rt.Active().ID != head.RunID {
+		t.Fatal("follower replaced active head")
 	}
-	if act := rt.Active(); act == nil || act.ID != winner.RunID {
-		t.Fatalf("Active() = %+v, want the winning run %s(CancelRun 的定位面被覆盖)", act, winner.RunID)
+	for _, h := range accepted {
+		if rt.Run(h.RunID) == nil || h.State() != RunQueued {
+			t.Fatal("follower not addressable")
+		}
+		if err := m.CancelRun("atomic", h.RunID); err != nil {
+			t.Fatal(err)
+		}
+		waitCancelled(t, h)
 	}
-	if err := m.CancelRun("atomic", winner.RunID); err != nil {
-		t.Fatalf("CancelRun winning run = %v, want nil(成功 run 必须可定位取消)", err)
+	if len(m.pending) != 0 {
+		t.Fatal("cancelled followers leaked slots")
 	}
-
-	releaseOnce.Do(func() { close(release) }) // 放行 provider → 取消归一收敛终态
-	waitCancelled(t, winner)
-
+	releaseOnce.Do(func() { close(release) })
+	waitHandle(t, head)
 	st.mu.Lock()
-	commits := len(st.commits)
-	st.mu.Unlock()
-	if commits != 1 {
-		t.Fatalf("store commits = %d, want 1(被拒的提交不得执行)", commits)
+	defer st.mu.Unlock()
+	if len(st.commits) != 1 {
+		t.Fatalf("cancelled followers committed: %d", len(st.commits))
 	}
 }
 

@@ -285,9 +285,14 @@ func (f *StdinFrontend) renderSessionEvent(ev session.SessionEvent) {
 		}
 	case session.EventRunFinished:
 		var data struct {
-			State string `json:"state"`
+			State   string `json:"state"`
+			Started *bool  `json:"started"`
 		}
 		_ = json.Unmarshal(ev.Payload, &data)
+		// A cancelled/failed follower must not close the active Run's stream.
+		if data.Started != nil && !*data.Started {
+			return
+		}
 		f.withTerminal(func() {
 			f.stream.finish()
 			if data.State != "" && data.State != "completed" {

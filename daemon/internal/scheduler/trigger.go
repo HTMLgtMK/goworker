@@ -51,7 +51,7 @@ func (s *Service) nextDelay() time.Duration {
 			continue
 		}
 		consider(e.Deadline)
-		if !s.active {
+		if !s.dispatching {
 			consider(e.RetryAt)
 		}
 	}
@@ -76,7 +76,7 @@ func (s *Service) tick(ctx context.Context) {
 	}
 	if !due {
 		for _, e := range s.data.Executions {
-			if e.State == Pending && (now.After(e.Deadline) || (!s.active && !now.Before(e.RetryAt))) {
+			if e.State == Pending && (now.After(e.Deadline) || (!s.dispatching && !now.Before(e.RetryAt))) {
 				due = true
 				break
 			}
@@ -139,7 +139,7 @@ func (s *Service) tick(ctx context.Context) {
 		}
 		changed = append(changed, v.SessionID)
 	}
-	if !s.active {
+	if !s.dispatching {
 		var selected Execution
 		for _, e := range next.Executions {
 			if e.State == Pending && !now.Before(e.RetryAt) && (selected.ID == "" || e.ScheduledAt.Before(selected.ScheduledAt) || (e.ScheduledAt.Equal(selected.ScheduledAt) && e.ID < selected.ID)) {
@@ -155,7 +155,7 @@ func (s *Service) tick(ctx context.Context) {
 				slog.Error("scheduler: claim failed", "err", err)
 				return
 			}
-			s.active = true
+			s.dispatching = true
 			s.wg.Add(1)
 			go s.execute(ctx, selected)
 			return

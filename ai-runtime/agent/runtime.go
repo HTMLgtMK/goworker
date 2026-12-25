@@ -36,6 +36,11 @@ type SessionRuntime struct {
 	session *Session
 	gate    chan struct{}
 	active  *AgentRun
+	// queueMu serializes durable admission, cancellation, and FIFO handoff.
+	// Never held while taking the gate, running the agent or invoking host lifecycle hooks.
+	queueMu   sync.Mutex
+	pending   []*queuedRun
+	drainDone chan struct{} // protected by mu; non-nil while managed head or followers exist
 	// A managed Run publishes its pre-run history boundary while holding gate.
 	historyMu       sync.Mutex
 	historyBoundary *HistoryBoundary
@@ -80,40 +85,50 @@ func NewSessionRuntime(id string, s *Session) *SessionRuntime {
 	}
 }
 
-// reserveRun atomically checks the admission state, records a queued run, and captures
-// its security state before a concurrent approval-mode update can take effect.
-func (r *SessionRuntime) reserveRun(run *AgentRun) (*Session, session.SecurityState, error) {
+// reserveRun is called with queueMu held. An active managed head pins the runtime
+// throughout follower admission; legacy RecordRun is not a queue consumer.
+func (r *SessionRuntime) reserveRun(run *AgentRun) (*Session, bool, error) {
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
-
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.archived {
-		return nil, session.SecurityState{}, ErrSessionArchived
+		return nil, false, ErrSessionArchived
 	}
 	if r.retired {
-		return nil, session.SecurityState{}, ErrSessionRetired
+		return nil, false, ErrSessionRetired
 	}
 	if r.readOnlyErr != nil {
-		return nil, session.SecurityState{}, fmt.Errorf("%w: %v", ErrSessionReadOnly, r.readOnlyErr)
-	}
-	if r.active != nil {
-		return nil, session.SecurityState{}, ErrRunActive
+		return nil, false, fmt.Errorf("%w: %v", ErrSessionReadOnly, r.readOnlyErr)
 	}
 	if r.session == nil {
-		return nil, session.SecurityState{}, ErrSessionNotBound
+		return nil, false, ErrSessionNotBound
 	}
-
-	r.session.securityMu.Lock()
-	securitySnapshot := normalizedSecurityState(r.session.securityState)
-	if r.session.deps.SecurityStore != nil {
-		securitySnapshot = normalizedSecurityState(r.session.deps.SecurityStore.SecurityState())
-		r.session.securityState = securitySnapshot
+	if r.active != nil {
+		if r.drainDone == nil {
+			return nil, false, ErrRunActive
+		}
+		return r.session, false, nil
 	}
-	r.session.securityMu.Unlock()
-
 	r.active = run
-	return r.session, securitySnapshot, nil
+	r.drainDone = make(chan struct{})
+	return r.session, true, nil
+}
+
+// DrainDone is an immutable completion barrier for the current managed queue.
+// Call after retirement to wait for all accepted work before closing the hub.
+func (r *SessionRuntime) DrainDone() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.drainDone != nil {
+		return r.drainDone
+	}
+	if r.active != nil {
+		return r.active.Done()
+	}
+	done := make(chan struct{})
+	close(done)
+	return done
 }
 
 // releaseRunReservation removes and terminalizes a run that failed before execution started.
@@ -129,6 +144,10 @@ func (r *SessionRuntime) releaseRunReservation(run *AgentRun) {
 	released := r.active == run
 	if released {
 		r.active = nil
+		if r.drainDone != nil {
+			close(r.drainDone)
+			r.drainDone = nil
+		}
 	}
 	r.mu.Unlock()
 	r.admissionMu.Unlock()
@@ -481,15 +500,12 @@ func journalRunState(s *Session, rec session.RunStateRecord) {
 	}
 }
 
-// finalizeRun is shared terminalization: normalize the result, durably journal it, clear
-// active only if still ours, then close done. Journal before done and active before done are
-// invariants; journal I/O runs outside rt.mu. Cancellation maps to cancelled, other errors
-// to failed, and a non-terminal success to completed.
-func finalizeRun(r *SessionRuntime, run *AgentRun, res RunResult, lifecycles ...*runLifecycle) RunResult {
+// normalizeRunResult establishes one outcome for both events and journal records.
+func normalizeRunResult(res RunResult) RunResult {
 	switch {
 	case res.Err != nil:
 		state := RunFailed
-		if errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded) {
+		if errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded) || errors.Is(res.Err, ErrQueueExpired) {
 			state = RunCancelled
 		}
 		res = RunResult{State: state, Err: res.Err, Persisted: res.Persisted}
@@ -497,15 +513,16 @@ func finalizeRun(r *SessionRuntime, run *AgentRun, res RunResult, lifecycles ...
 		res.State = RunCompleted
 	}
 
+	return res
+}
+
+// persistRunResult finishes the journal and hooks before any waiter is notified.
+func persistRunResult(sess *Session, run *AgentRun, res RunResult, lifecycles ...*runLifecycle) RunResult {
+	res = normalizeRunResult(res)
 	termErr := ""
 	if res.Err != nil {
 		termErr = res.Err.Error()
 	}
-	// 会话指针在 rt.mu 内快照(锁内不做 I/O):execute 失败出口未持 gate,不能
-	// 像 RecordRun 那样依赖「调用方已持 gate」直读 r.session。
-	r.mu.Lock()
-	sess := r.session
-	r.mu.Unlock()
 	journalRunState(sess, session.RunStateRecord{
 		Kind:      "state",
 		SessionID: run.SessionID,
@@ -520,6 +537,11 @@ func finalizeRun(r *SessionRuntime, run *AgentRun, res RunResult, lifecycles ...
 	for _, lifecycle := range lifecycles {
 		lifecycle.Finished(res)
 	}
+	return res
+}
+
+func finalizeRun(r *SessionRuntime, run *AgentRun, res RunResult, lifecycles ...*runLifecycle) RunResult {
+	res = persistRunResult(r.Session(), run, res, lifecycles...)
 	r.mu.Lock()
 	if r.active == run { // 防御:不覆盖后续记账(当前 gate 独占下不会发生)
 		r.active = nil
@@ -547,6 +569,10 @@ func (r *SessionRuntime) RecordRun(fn func(*Session) (RunResult, error)) RunResu
 	run := newAgentRun(newRunID(), r.ID)
 	run.transition(RunRunning)
 	r.mu.Lock()
+	if r.active != nil {
+		r.mu.Unlock()
+		return RunResult{State: RunFailed, Err: ErrRunActive}
+	}
 	r.active = run
 	r.mu.Unlock()
 

@@ -39,11 +39,12 @@ var ErrRunJournalWrite = errors.New("session: queued run journal write failed (r
 const (
 	defaultMaxConcurrentRuns = 4
 	defaultMaxPendingRuns    = 16
+	defaultMaxSessionPending = 4
 )
 
 // SessionManager 是 SessionRuntime 的进程内注册表:一个 SessionID 至多一个
 // runtime,互斥执行权由各 runtime 自持的 gate 保证;全局并发配额由
-// runSlots/pending 两级 channel 承担,manager 不参与会话内排队。
+// runSlots/pending 两级 channel 承担; 各 runtime 的 FIFO 由 manager 驱动。
 type SessionManager struct {
 	mu       sync.RWMutex
 	runtimes map[string]*SessionRuntime
@@ -59,8 +60,10 @@ type SessionManager struct {
 	// 容量 = 最大排队数;StartRun 同步段非阻塞预留(满即拒 ErrTooManyPending),
 	// execute 进入运行前(③)或失败出口归还。通道获取次序固定 gate → runSlots、
 	// 释放逆序(supervisor.go 的锁次序论证),两把「锁」全序无环。
-	runSlots chan struct{}
-	pending  chan struct{}
+	runSlots          chan struct{}
+	pending           chan struct{}
+	maxSessionPending int
+	managed           sync.WaitGroup // admitted runs and submissions; Add ordered with Close under mu
 	// approvals 是 HITL 审批决策管理器:进程内存量、全局单例,不随
 	// runtime 增删联动——Wait/Resolve/Pending 以 SessionID/RunID/requestID
 	// 寻址。V1 审批不持久化:重启清空,无跨重启 requestID 碰撞(interrupt
@@ -88,6 +91,15 @@ type SessionManager struct {
 
 // ManagerOption 是 NewSessionManager 的配置选项。
 type ManagerOption func(*SessionManager)
+
+// WithSessionQueueLimit bounds waiting followers of each session (the active head is separate).
+func WithSessionQueueLimit(maxPending int) ManagerOption {
+	return func(m *SessionManager) {
+		if maxPending > 0 {
+			m.maxSessionPending = maxPending
+		}
+	}
+}
 
 // WithRunLimits 设置全局并发槽与排队上限。超限的后台 Run 在队列满时以
 // ErrTooManyPending 拒绝；非正参数使用默认值。
@@ -133,11 +145,12 @@ func WithRunDoneHook(hook func(sessionID string)) ManagerOption {
 // NewSessionManager 创建注册表、宿主生命周期 context 和默认全局配额。
 func NewSessionManager(opts ...ManagerOption) *SessionManager {
 	m := &SessionManager{
-		runtimes:     make(map[string]*SessionRuntime),
-		runSlots:     make(chan struct{}, defaultMaxConcurrentRuns),
-		pending:      make(chan struct{}, defaultMaxPendingRuns),
-		approvals:    NewApprovalManager(),
-		capabilities: NewCapabilityRegistry(),
+		runtimes:          make(map[string]*SessionRuntime),
+		runSlots:          make(chan struct{}, defaultMaxConcurrentRuns),
+		pending:           make(chan struct{}, defaultMaxPendingRuns),
+		maxSessionPending: defaultMaxSessionPending,
+		approvals:         NewApprovalManager(),
+		capabilities:      NewCapabilityRegistry(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -336,6 +349,7 @@ func (m *SessionManager) Close() {
 	m.mu.Unlock()
 
 	m.cancel()
+	m.managed.Wait()
 
 	// 逐 runtime 等待其 Active() 的 run 终态(nil 跳过):Close 返回 ⇒ 快照时
 	// 在途的 run 全部 done。等待在两把锁之外进行。
@@ -372,17 +386,5 @@ func (m *SessionManager) CancelRun(sessionID, runID string) error {
 		return ErrRunNotFound
 	}
 
-	// rt.mu 内快照 Active()(Active 自身持 rt.mu)后立即释放:后续判定与
-	// cancel 均在锁外。
-	run := rt.Active()
-	if run == nil || run.ID != runID {
-		return ErrRunNotFound
-	}
-
-	cancel := run.cancelFunc()
-	if cancel == nil {
-		return ErrRunNotCancellable // 同步 RecordRun 路径无 cancel
-	}
-	cancel()
-	return nil
+	return m.cancelRun(rt, runID)
 }

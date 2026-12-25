@@ -119,13 +119,13 @@ history.
   robfig/cron/v3 parser (five fields, IANA zone, embedded timezone data for mobile).
 - Due within grace runs; expired is skipped. Default cron misfire_policy=skip records one missed trigger and advances the cursor. Optional fire_once coalesces one occurrence still within the grace window; never performs an unbounded historical burst. overlap_policy=skip is the sole V1 overlap behavior. The next eligible recurrence
   is not shifted by busy/retry delay.
-- Same Schedule never overlaps. The scheduler admits at most one background
-  execution at a time across schedules. If a Session already has an active Run
-  or global pending capacity is exhausted, StartRun returns a definite
-  rejection and the scheduler retries after 3s within grace.
-- No global priority or per-session queue is added. If a scheduled Run is
-  already accepted, a later interactive prompt still follows existing busy
-  semantics; it is not automatically queued nor preempts the scheduled Run.
+- Same Schedule never overlaps. Durable claims remain serialized, but accepted Runs
+  are waited independently. The SessionRuntime FIFO accepts user and scheduled Runs
+  with the same RunRequest and RunHandle; different sessions can progress independently.
+  Queue capacity exhaustion is a definite rejection and retries after 3s within grace.
+- An occurrence must actually start before its grace deadline; a queued timeout is
+  recorded as skipped. Execution timeout begins at Run start, not at admission.
+  An accepted occurrence is never submitted again. No priority or preemption.
 - Pause/delete/update drop not-yet-claimed pending executions. Dispatching or
   accepted executions already own their admission attempt and are not silently
   cancelled by edits. Cancel an accepted Run via the existing run/cancel API.
@@ -223,7 +223,7 @@ session. Cron management tools declare low risk and use the normal approval poli
 without forcing HITL. Strict/read-only restrictions remain enforced. Scheduled and interactive Runs receive the same Cron management tools and
 evaluate actual tool calls using the current session policy. ACP's user-initiated
 management is scoped to its loaded session. Existing session approval/config
-snapshot is taken at actual Run acceptance. Scheduled Runs never manufacture
+snapshot is taken at actual Run execution. Scheduled Runs never manufacture
 a client connection or bypassing existing policy. A mobile input's suppression
 of default native tools is carried durably into its background execution and
 can only tighten on schedule edits. Android always suppresses default native

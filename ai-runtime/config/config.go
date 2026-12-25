@@ -385,7 +385,7 @@ func Default() *Config {
 		// ai-core toolCtx 60s,ai-core/agent/agent.go:147-153)。daemon app
 		// config 默认块未设的字段为 0,分别由 WithRunLimits /
 		// resolveCapabilityWait 的 <=0 回落兜底(双保险)。
-		Session: SessionConfig{Enabled: true, MaxConcurrentRuns: 4, MaxPendingRuns: 16, CapabilityWaitTimeout: 45},
+		Session: SessionConfig{Enabled: true, MaxConcurrentRuns: 4, MaxPendingRuns: 16, MaxSessionPendingRuns: 4, CapabilityWaitTimeout: 45},
 	}
 }
 

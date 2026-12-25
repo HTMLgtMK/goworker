@@ -146,6 +146,10 @@ func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
 	if rt == nil {
 		return fmt.Errorf("agent: no active session")
 	}
+	// A tool executing in this Run cannot synchronously wait on its own FIFO.
+	if identity, ok := runtimeagent.RunIdentityFromContext(reqCtx); ok && identity.SessionID == rt.ID {
+		return runtimeagent.ErrRunActive
+	}
 	// Archived sessions remain read-only even when a connection has not loaded them.
 	// Reject prompts here; history and usage remain read-only, and /new creates a new session.
 	if st := p.storeFor(rt); st != nil && st.Archived() {
@@ -153,6 +157,7 @@ func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
 	}
 	handle, err := p.SubmitRun(rt.ID, runtimeagent.RunRequest{
 		LifecycleParent: reqCtx,
+		ValidateStart:   reqCtx.Err,
 		Input:           core.TextInput(strings.Join(ctx.Args, " ")),
 		ToolSource:      ctx.ToolSource,
 		ToolOptions:     ctx.ToolOptions,
@@ -194,6 +199,9 @@ func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
 		}
 	}
 	slog.Debug("agent: run finished", "state", res.State, "persisted", res.Persisted, "err", res.Err)
+	if !handle.HasStarted() && res.State == runtimeagent.RunFailed {
+		return res.Err
+	}
 	return nil
 }
 
