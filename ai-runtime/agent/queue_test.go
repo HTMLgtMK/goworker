@@ -304,3 +304,162 @@ func TestSessionQueueReplacementDrainsOldRuntime(t *testing.T) {
 		t.Fatal("old queue did not drain")
 	}
 }
+
+type finishSignalMiddleware struct {
+	once sync.Once
+	done chan struct{}
+}
+
+func (m *finishSignalMiddleware) OnRunAccepted(ctx context.Context, _ RunLifecycleEvent) (context.Context, RunLifecycleHooks) {
+	return ctx, RunLifecycleHooks{Finished: func(RunResult) {
+		m.once.Do(func() { close(m.done) })
+	}}
+}
+
+// TestExecuteHandsOffActiveBeforeReleasingGate pins the invariant that a
+// synchronous RecordRun acquiring the gate after a managed head finishes sees
+// the post-handoff active state, not the finished head.
+func TestExecuteHandsOffActiveBeforeReleasingGate(t *testing.T) {
+	m := NewSessionManager()
+	defer m.Close()
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	sig := &finishSignalMiddleware{done: make(chan struct{})}
+	pv := &gatedProvider{replies: []string{"head"}, starts: []chan struct{}{started}, release: []chan struct{}{release}}
+	sess := newFakeStoreSession(&fakeConversationStore{}, nil, pv)
+	sess.deps.RunMiddlewares = []RunMiddleware{sig}
+	rt := NewSessionRuntime("gate-handoff", sess)
+	if err := m.Register(rt); err != nil {
+		t.Fatal(err)
+	}
+	head := submitQueue(t, m, rt.ID, RunRequest{Input: core.TextInput("head")})
+	waitStarted(t, started)
+
+	// Block the head's handoff in execute. A correct runtime still holds the
+	// gate while blocked here; the waiter must not observe the stale active head.
+	rt.queueMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			rt.queueMu.Unlock()
+		}
+	}()
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-sig.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("head did not finish")
+	}
+
+	type syncOutcome struct {
+		res RunResult
+		err error
+	}
+	acquired := make(chan struct{})
+	outcome := make(chan syncOutcome, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		releaseGate, err := rt.AcquireRun(ctx)
+		if err != nil {
+			outcome <- syncOutcome{err: err}
+			return
+		}
+		defer releaseGate()
+		close(acquired)
+		res := rt.RecordRun(func(*Session) (RunResult, error) {
+			return RunResult{State: RunCompleted, Persisted: true}, nil
+		})
+		outcome <- syncOutcome{res: res}
+	}()
+
+	select {
+	case <-acquired:
+		// Either the waiter is early (the old race) or handoff was already done.
+		// Outcome validation below distinguishes the ErrRunActive failure.
+	case <-time.After(100 * time.Millisecond):
+	}
+	rt.queueMu.Unlock()
+	locked = false
+
+	var out syncOutcome
+	select {
+	case out = <-outcome:
+	case <-time.After(5 * time.Second):
+		t.Fatal("synchronous RecordRun did not finish")
+	}
+	if out.err != nil || out.res.Err != nil || out.res.State != RunCompleted {
+		t.Fatalf("sync RecordRun after managed head = %+v, err=%v; active=%v", out.res, out.err, rt.Active())
+	}
+	waitHandle(t, head)
+}
+
+type blockingFinishMiddleware struct {
+	enteredOnce sync.Once
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (m *blockingFinishMiddleware) OnRunAccepted(ctx context.Context, _ RunLifecycleEvent) (context.Context, RunLifecycleHooks) {
+	return ctx, RunLifecycleHooks{Finished: func(RunResult) {
+		m.enteredOnce.Do(func() { close(m.entered) })
+		<-m.release
+	}}
+}
+
+// TestQueuedCancelRunsLifecycleOutsideQueueLock verifies a slow lifecycle
+// hook on a cancelled follower cannot block other queue observers/operations.
+func TestQueuedCancelRunsLifecycleOutsideQueueLock(t *testing.T) {
+	m := NewSessionManager()
+	defer m.Close()
+	headStarted, headRelease := make(chan struct{}), make(chan struct{})
+	var headReleaseOnce sync.Once
+	defer headReleaseOnce.Do(func() { close(headRelease) })
+	mw := &blockingFinishMiddleware{entered: make(chan struct{}), release: make(chan struct{})}
+	pv := &gatedProvider{replies: []string{"head"}, starts: []chan struct{}{headStarted}, release: []chan struct{}{headRelease}}
+	sess := newFakeStoreSession(&fakeConversationStore{}, nil, pv)
+	sess.deps.RunMiddlewares = []RunMiddleware{mw}
+	rt := NewSessionRuntime("cancel-hook", sess)
+	if err := m.Register(rt); err != nil {
+		t.Fatal(err)
+	}
+	head := submitQueue(t, m, rt.ID, RunRequest{Input: core.TextInput("head")})
+	waitStarted(t, headStarted)
+	follower := submitQueue(t, m, rt.ID, RunRequest{Input: core.TextInput("follower")})
+
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- m.CancelRun(rt.ID, follower.RunID) }()
+	select {
+	case <-mw.entered:
+	case <-time.After(5 * time.Second):
+		close(mw.release)
+		t.Fatal("cancelled follower lifecycle hook did not run")
+	}
+
+	probe := make(chan []string, 1)
+	go func() { probe <- rt.PendingRuns() }()
+	select {
+	case pending := <-probe:
+		if len(pending) != 0 {
+			close(mw.release)
+			t.Fatalf("pending after cancel = %v, want empty", pending)
+		}
+	case <-time.After(300 * time.Millisecond):
+		close(mw.release)
+		t.Fatal("queue lock held while lifecycle hook blocked")
+	}
+
+	close(mw.release)
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("CancelRun: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CancelRun did not return after hook released")
+	}
+	waitCancelled(t, follower)
+	headReleaseOnce.Do(func() { close(headRelease) })
+	waitHandle(t, head)
+}

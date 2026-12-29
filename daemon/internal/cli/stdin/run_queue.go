@@ -50,11 +50,12 @@ func (f *StdinFrontend) canSubmitPrompt(events *sessionEventStream, line string)
 }
 
 // promptText 取输入交给 prompt handler 的文本,与 handleAgent 的
-// strings.Join(ctx.Args, " ") 对齐(空白归一)。
+// strings.Join(ctx.Args, " ") 对齐(空白归一)。只剥离已知的 /agent 命令及别名，
+// 不能把任意以 / 开头的输入都当成命令前缀（否则 /tmp/foo 会被吃掉）。
 func promptText(line string) string {
 	fields := strings.Fields(line)
-	if len(fields) > 0 && strings.HasPrefix(fields[0], "/") {
-		return strings.Join(fields[1:], " ")
+	if len(fields) > 0 && isAgentPromptCommand(fields[0]) {
+		fields = fields[1:]
 	}
 	return strings.Join(fields, " ")
 }

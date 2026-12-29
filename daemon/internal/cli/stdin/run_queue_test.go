@@ -573,3 +573,25 @@ func TestCancelOwnedPromptsClearsQueue(t *testing.T) {
 		t.Fatalf("owned state not cleared: %+v %+v %v", f.ownedRuns, f.queuedOwned, f.ownedPhase)
 	}
 }
+
+func TestPromptTextOnlyStripsAgentCommands(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "plain", input: "fix   this", want: "fix this"},
+		{name: "agent", input: "/agent fix it", want: "fix it"},
+		{name: "ai", input: "/ai fix it", want: "fix it"},
+		{name: "llm", input: "/llm /tmp/foo 帮我分析这个日志", want: "/tmp/foo 帮我分析这个日志"},
+		{name: "leading path", input: "/tmp/foo 帮我分析这个日志", want: "/tmp/foo 帮我分析这个日志"},
+		{name: "unknown slash", input: "/unknown text", want: "/unknown text"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := promptText(tt.input); got != tt.want {
+				t.Fatalf("promptText(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}

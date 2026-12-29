@@ -13,8 +13,15 @@ func isDraftPrompt(input string) bool {
 	if !strings.HasPrefix(fields[0], "/") {
 		return true
 	}
-	if fields[0] != "/agent" && fields[0] != "/ai" && fields[0] != "/llm" {
+	if !isAgentPromptCommand(fields[0]) {
 		return false
 	}
 	return len(fields) > 1
+}
+
+// isAgentPromptCommand reports whether token is the /agent command or one of
+// its aliases. Prompt text stripping must not treat arbitrary leading-slash
+// input (e.g. "/tmp/foo ...") as a command prefix.
+func isAgentPromptCommand(token string) bool {
+	return token == "/agent" || token == "/ai" || token == "/llm"
 }

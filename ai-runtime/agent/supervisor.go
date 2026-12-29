@@ -199,7 +199,7 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 
 // execute owns just the selected head. Pending followers hold neither gate nor
 // global execution slot. Terminal journaling and event flushing precede release.
-func (m *SessionManager) execute(rt *SessionRuntime, item *queuedRun) (res RunResult) {
+func (m *SessionManager) execute(rt *SessionRuntime, item *queuedRun) (res RunResult, next *queuedRun, hook func(string)) {
 	run, req, runCtx, inputText, cb, hub, runHooks := item.run, item.req, item.ctx, item.inputText, item.cb, item.hub, item.hooks
 	defer item.cancel()
 	var releaseGate, endHistory func()
@@ -221,6 +221,10 @@ func (m *SessionManager) execute(rt *SessionRuntime, item *queuedRun) (res RunRe
 			emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{"state": string(res.State), "started": false, "persisted": false})
 		}
 		res = persistRunResult(item.sess, run, res, runHooks)
+		// Handoff and head completion happen while the gate is still held: a
+		// synchronous RecordRun acquiring the gate next must observe the
+		// post-handoff active state, never this finished head.
+		next, hook = m.handoffAfterRun(rt, run, res)
 		if slot {
 			<-m.runSlots
 		}
@@ -241,43 +245,53 @@ func (m *SessionManager) execute(rt *SessionRuntime, item *queuedRun) (res RunRe
 	var err error
 	releaseGate, err = rt.AcquireRun(waitCtx)
 	if err != nil {
-		return queuedFailure(runCtx, req, err)
+		res = queuedFailure(runCtx, req, err)
+		return
 	}
 	endHistory = rt.beginHistoryBoundary(hub)
 	select {
 	case m.runSlots <- struct{}{}:
 		slot = true
 	case <-waitCtx.Done():
-		return queuedFailure(runCtx, req, waitCtx.Err())
+		res = queuedFailure(runCtx, req, waitCtx.Err())
+		return
 	}
 	if err := waitCtx.Err(); err != nil {
-		return queuedFailure(runCtx, req, err)
+		res = queuedFailure(runCtx, req, err)
+		return
 	}
 	if rt.Retired() || rt.Session() != item.sess {
-		return RunResult{State: RunCancelled, Err: context.Canceled}
+		res = RunResult{State: RunCancelled, Err: context.Canceled}
+		return
 	}
 	if reason := rt.ReadOnlyReason(); reason != nil {
-		return RunResult{State: RunFailed, Err: reason}
+		res = RunResult{State: RunFailed, Err: reason}
+		return
 	}
 	if _, err := rt.DeclaredCWD(); err != nil {
-		return RunResult{State: RunFailed, Err: err}
+		res = RunResult{State: RunFailed, Err: err}
+		return
 	}
 	if req.ValidateStart != nil {
 		if err := req.ValidateStart(); err != nil {
-			return RunResult{State: RunFailed, Err: err}
+			res = RunResult{State: RunFailed, Err: err}
+			return
 		}
 	}
 	securitySnapshot, err := rt.SecurityState()
 	if err != nil {
-		return RunResult{State: RunFailed, Err: err}
+		res = RunResult{State: RunFailed, Err: err}
+		return
 	}
 	req.securitySnapshot = &securitySnapshot
 	req.Config = item.sess.configSnapshot()
 	if err := waitCtx.Err(); err != nil {
-		return queuedFailure(runCtx, req, err)
+		res = queuedFailure(runCtx, req, err)
+		return
 	}
 	if !req.QueueDeadline.IsZero() && !time.Now().Before(req.QueueDeadline) {
-		return RunResult{State: RunCancelled, Err: ErrQueueExpired}
+		res = RunResult{State: RunCancelled, Err: ErrQueueExpired}
+		return
 	}
 
 	<-m.pending
@@ -356,7 +370,7 @@ func (m *SessionManager) execute(rt *SessionRuntime, item *queuedRun) (res RunRe
 		res = RunResult{State: RunCancelled, Err: err, Persisted: res.Persisted}
 	}
 
-	return res
+	return
 }
 
 // teeRunCallbacks maps token, middleware and approval callbacks into hub events, publishing

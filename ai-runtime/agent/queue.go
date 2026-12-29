@@ -36,32 +36,40 @@ func queuedFailure(ctx context.Context, req RunRequest, err error) RunResult {
 // never nil while any accepted follower remains. Host hooks run outside queueMu.
 func (m *SessionManager) drain(rt *SessionRuntime, item *queuedRun) {
 	for item != nil {
-		res := m.execute(rt, item)
-		rt.queueMu.Lock()
-		rt.mu.Lock()
-		var next *queuedRun
-		if len(rt.pending) > 0 {
-			next = rt.pending[0]
-			rt.pending = slices.Delete(rt.pending, 0, 1)
-			if next.expiry != nil {
-				next.expiry.Stop()
-			}
-			rt.active = next.run
-		} else {
-			rt.active = nil
-			close(rt.drainDone)
-			rt.drainDone = nil
-		}
-		hook := rt.onRunDone
-		rt.mu.Unlock()
-		item.run.finish(res)
-		rt.queueMu.Unlock()
+		_, next, hook := m.execute(rt, item)
 		if hook != nil {
 			hook(rt.ID)
 		}
 		m.managed.Done()
 		item = next
 	}
+}
+
+// handoffAfterRun installs the next pending head or clears active. execute
+// calls it while still holding the runtime gate, so the gate release happens
+// after the active handoff and a synchronous RecordRun cannot observe a stale
+// finished head.
+func (m *SessionManager) handoffAfterRun(rt *SessionRuntime, run *AgentRun, res RunResult) (*queuedRun, func(string)) {
+	rt.queueMu.Lock()
+	defer rt.queueMu.Unlock()
+	rt.mu.Lock()
+	var next *queuedRun
+	if len(rt.pending) > 0 {
+		next = rt.pending[0]
+		rt.pending = slices.Delete(rt.pending, 0, 1)
+		if next.expiry != nil {
+			next.expiry.Stop()
+		}
+		rt.active = next.run
+	} else {
+		rt.active = nil
+		close(rt.drainDone)
+		rt.drainDone = nil
+	}
+	hook := rt.onRunDone
+	rt.mu.Unlock()
+	run.finish(res)
+	return next, hook
 }
 
 // Run returns a live accepted run by ID, including queued followers.
@@ -90,43 +98,54 @@ func (r *SessionRuntime) PendingRuns() []string {
 	return ids
 }
 
-// finishPending is called only under queueMu after identifying a follower.
-// It never touches the active event scope or consumes a global execution slot.
-func (m *SessionManager) finishPending(rt *SessionRuntime, i int, err error) {
-	item := rt.pending[i]
-	if item.expiry != nil {
-		item.expiry.Stop()
+// takePending removes a waiting follower under queueMu so it can no longer be
+// promoted by drain. All journal, event, and lifecycle work for the removed
+// item must run outside queueMu.
+func (m *SessionManager) takePending(rt *SessionRuntime, runID string) *queuedRun {
+	rt.queueMu.Lock()
+	defer rt.queueMu.Unlock()
+	for i, item := range rt.pending {
+		if item.run.ID != runID {
+			continue
+		}
+		if item.expiry != nil {
+			item.expiry.Stop()
+		}
+		rt.pending = slices.Delete(rt.pending, i, i+1)
+		return item
 	}
+	return nil
+}
+
+// settlePending finishes a removed follower outside queueMu: cancelling its
+// context, publishing the terminal event, persisting state, and invoking
+// lifecycle hooks must never block admission or cancel operations. The pending
+// capacity token is released before persistence so re-entrant hooks can admit.
+func (m *SessionManager) settlePending(item *queuedRun, err error) {
+	<-m.pending
 	item.cancel()
 	emitRunEvent(item.hub, item.run.ID, session.EventRunFinished, map[string]any{"state": string(RunCancelled), "started": false, "persisted": false})
 	res := persistRunResult(item.sess, item.run, RunResult{State: RunCancelled, Err: err}, item.hooks)
-	rt.pending = slices.Delete(rt.pending, i, i+1)
-	<-m.pending
 	item.run.finish(res)
 	m.managed.Done()
 }
 
 func (m *SessionManager) expirePending(rt *SessionRuntime, runID string) {
-	rt.queueMu.Lock()
-	defer rt.queueMu.Unlock()
-	for i, item := range rt.pending {
-		if item.run.ID == runID {
-			m.finishPending(rt, i, ErrQueueExpired)
-			return
-		}
+	item := m.takePending(rt, runID)
+	if item == nil {
+		// A promoted head enforces its deadline when acquiring gate/slots.
+		return
 	}
-	// A promoted head enforces its deadline when acquiring gate/slots.
+	m.settlePending(item, ErrQueueExpired)
 }
 
 func (m *SessionManager) cancelRun(rt *SessionRuntime, runID string) error {
+	if item := m.takePending(rt, runID); item != nil {
+		m.settlePending(item, context.Canceled)
+		return nil
+	}
 	rt.queueMu.Lock()
 	defer rt.queueMu.Unlock()
-	for i, item := range rt.pending {
-		if item.run.ID == runID {
-			m.finishPending(rt, i, context.Canceled)
-			return nil
-		}
-	}
 	if active := rt.Active(); active != nil && active.ID == runID {
 		if !active.Cancel() {
 			return ErrRunNotCancellable
