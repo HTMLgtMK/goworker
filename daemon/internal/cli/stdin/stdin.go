@@ -50,22 +50,30 @@ type StdinFrontend struct {
 	// SIGWINCH goroutine 写、token 消费 goroutine 读，必须 atomic。
 	termWidth atomic.Int32
 
-	stack        *ConsumerStack
-	decoder      *KeyDecoder
-	keyWatcher   *keyWatcher   // 常驻栈底，处理取消键
-	hitlConsumer *HITLConsumer // HITL 会话消费者（decide 时压栈）
-	cancelCh     chan struct{} // keyWatcher → 阻塞的 ReadLine 的取消信号
+	stack         *ConsumerStack
+	decoder       *KeyDecoder
+	keyWatcher    *keyWatcher   // 常驻栈底，处理取消键
+	hitlConsumer  *HITLConsumer // HITL 会话消费者（decide 时压栈）
+	cancelCh      chan struct{} // keyWatcher → LineEditor.ReadLine 的取消信号
+	modalCancelCh chan struct{} // keyWatcher → HITLConsumer.readLine 的取消信号
 
 	agentCtx    context.Context
 	agentCancel context.CancelFunc
 
 	cancelledByUser atomic.Bool // 用户按了 Esc/Ctrl+C
+	modalActive     atomic.Bool // 模态审批已接管输入（覆盖 beginModal 到 readLine 的窗口）
 
 	uiMu          sync.Mutex // serializes stream state, terminal output and line editing
 	events        *sessionEventStream
 	liveSessionID string // resumed selections replay history, then attach at its cursor
 	sb            *statusbar.Bar
 	stream        *streamRenderer // 流式 token 增量渲染器
+
+	// runMu guards the TUI view of this frontend's queued prompts (see run_queue.go).
+	runMu       sync.Mutex
+	ownedRuns   []*ownedPrompt
+	queuedOwned map[string]string
+	ownedPhase  bool
 }
 
 func NewStdinFrontend(engine *engine.Engine, config *config.StdinConfig) *StdinFrontend {
@@ -87,12 +95,13 @@ func NewStdinFrontend(engine *engine.Engine, config *config.StdinConfig) *StdinF
 	})
 
 	f := &StdinFrontend{
-		engine:   engine,
-		binding:  &agentcontrol.SessionBinding{},
-		sb:       sb,
-		stack:    NewConsumerStack(),
-		stream:   newStreamRenderer(nil),
-		cancelCh: make(chan struct{}, 1),
+		engine:        engine,
+		binding:       &agentcontrol.SessionBinding{},
+		sb:            sb,
+		stack:         NewConsumerStack(),
+		stream:        newStreamRenderer(nil),
+		cancelCh:      make(chan struct{}, 1),
+		modalCancelCh: make(chan struct{}, 1),
 	}
 	f.connectionID = fmt.Sprintf("stdin-%p", f)
 	f.stream.bind(f)
@@ -117,6 +126,22 @@ func (f *StdinFrontend) isHITL() bool {
 	return f.hitlConsumer != nil && f.stack.Top() == f.hitlConsumer
 }
 
+// modalOwnsInput reports whether cancel keys belong to the modal approval,
+// including the short window between beginModal and HITLConsumer becoming active.
+func (f *StdinFrontend) modalOwnsInput() bool {
+	return f.modalActive.Load() || f.isHITL()
+}
+
+func drainSignal(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	default:
+	}
+}
+
 // Write 实现 model.Context 的 Writer 回调。
 // raw mode 下 \n 不回车，手动补 \r。先清掉已有的 \r 避免双倍。
 // 如果有 status bar 在底部，先清再写最后重绘，确保新内容在状态栏上方。
@@ -131,7 +156,7 @@ func (f *StdinFrontend) Write(s string) {
 func (f *StdinFrontend) withTerminal(fn func()) {
 	f.uiMu.Lock()
 	defer f.uiMu.Unlock()
-	if f.editor != nil {
+	if f.editor != nil && !f.editor.paused.Load() {
 		restore := f.editor.suspendInput()
 		defer restore()
 	}
@@ -142,7 +167,7 @@ func (f *StdinFrontend) withTerminal(fn func()) {
 func (f *StdinFrontend) writeRaw(s string) {
 	content := strings.ReplaceAll(strings.ReplaceAll(s, "\r", ""), "\n", rawNL)
 	// The editable line must be redrawn at column zero, below every output block.
-	if f.editor != nil && f.editor.active.Load() && content != "" && !strings.HasSuffix(content, rawNL) {
+	if f.editor != nil && f.editor.active.Load() && !f.editor.paused.Load() && content != "" && !strings.HasSuffix(content, rawNL) {
 		content += rawNL
 	}
 	f.sb.WithLock(func() {
@@ -238,28 +263,7 @@ func (f *StdinFrontend) writeToolResult(content string) {
 // 将 HITLConsumer 压栈（栈顶，HITL 期间独占输入），会话结束弹出。
 // 用户按 Esc/Ctrl+C 取消时，一并取消整个 agent 执行。
 func (f *StdinFrontend) decide(req *hitl.InterruptRequest) hitl.Decision {
-	// 先定稿未完成的流式段落：HITL 提示会移动光标，悬挂的原始行会让
-	// 之后的擦除偏移错位（擦掉 HITL 输出或残留半截内容）
-	f.withTerminal(func() {
-		f.stream.finish()
-		f.stack.Push(f.hitlConsumer)
-	})
-	defer func() {
-		f.stack.Pop()
-		// 清掉 HITL 会话内已敲未消费的残留，避免污染下次输入
-		f.editor.DrainInput()
-		f.hitlConsumer.DrainInput()
-	}()
-
-	// 清掉状态栏残留行并换行，给 HITL 提示独占一行，避免和状态栏抢位置
-	f.sb.WithLock(func() {
-		if f.sb.Active() {
-			f.sb.Clear()
-		}
-		fmt.Fprint(os.Stderr, rawNL)
-	})
-
-	decision, canceled := f.hitlConsumer.Run(req)
+	decision, canceled := f.decideModal(req)
 	if canceled {
 		f.cancelledByUser.Store(true)
 		if f.agentCancel != nil {
@@ -267,6 +271,61 @@ func (f *StdinFrontend) decide(req *hitl.InterruptRequest) hitl.Decision {
 		}
 	}
 	return decision
+}
+
+// beginModal takes terminal/input ownership for one modal decision: finalize the
+// active stream, hide and pause the line editor, and put HITLConsumer on top.
+func (f *StdinFrontend) beginModal() {
+	f.uiMu.Lock()
+	defer f.uiMu.Unlock()
+	drainSignal(f.modalCancelCh)
+	f.modalActive.Store(true)
+	f.stream.finish()
+	if f.editor != nil {
+		f.editor.hideForModal()
+	}
+	f.stack.Push(f.hitlConsumer)
+}
+
+// endModal releases modal input ownership and redraws the editable line.
+func (f *StdinFrontend) endModal() {
+	f.uiMu.Lock()
+	defer f.uiMu.Unlock()
+	f.stack.Pop()
+	if f.editor != nil {
+		f.editor.restoreAfterModal()
+	}
+	f.modalActive.Store(false)
+	drainSignal(f.modalCancelCh)
+}
+
+// decideModal owns the terminal interaction for one modal decision and reports
+// whether the user aborted it. The caller decides which run an abort cancels:
+// synchronous commands use the command context; queued prompts cancel the run
+// that requested the decision.
+func (f *StdinFrontend) decideModal(req *hitl.InterruptRequest) (hitl.Decision, bool) {
+	f.beginModal()
+	defer func() {
+		f.endModal()
+		// 清掉 HITL 会话内已敲未消费的残留；活跃 editor 的输入属于用户下一条 prompt,
+		// 不能被这里抢走。
+		f.hitlConsumer.DrainInput()
+		if f.editor != nil && !f.editor.IsActive() {
+			f.editor.DrainInput()
+		}
+	}()
+
+	// 清掉状态栏残留行并换行，给 HITL 提示独占一行，避免和状态栏抢位置
+	f.withTerminal(func() {
+		f.sb.WithLock(func() {
+			if f.sb.Active() {
+				f.sb.Clear()
+			}
+			fmt.Fprint(os.Stderr, rawNL)
+		})
+	})
+
+	return f.hitlConsumer.Run(req)
 }
 
 // Run 启动主事件循环。
@@ -291,14 +350,24 @@ func (f *StdinFrontend) Run() error {
 			fmt.Fprintf(os.Stderr, "warning: session consolidation failed: %v\r\n", err)
 		}
 	}()
+	// Any exit path (including editor errors) must release owned prompts before
+	// session consolidation waits for the session gate.
+	defer f.cancelOwnedPrompts()
 
 	// 命令补全候选：Commands() 在运行期不变（全部 Init 时注册），启动时缓存一次
 	commands := append([]model.Command(nil), f.engine.Commands()...)
 	commands = append(commands, model.Command{Name: "/approval", Description: "List or resolve pending session approvals"})
 	editor.SetCompleter(newCompleter(commands))
 
-	f.hitlConsumer = NewHITLConsumer(f.cancelCh, f.Write)
-	f.keyWatcher = &keyWatcher{cancelCh: f.cancelCh}
+	f.hitlConsumer = NewHITLConsumer(f.modalCancelCh, f.Write)
+	f.hitlConsumer.SetRawWriter(func(s string) {
+		f.withTerminal(func() { fmt.Fprint(os.Stderr, s) })
+	})
+	f.keyWatcher = &keyWatcher{cancelCh: f.cancelCh, modalCancelCh: f.modalCancelCh}
+	f.keyWatcher.isModal = f.modalOwnsInput
+	f.keyWatcher.editorActive = func() bool { return f.editor != nil && f.editor.IsActive() }
+	f.keyWatcher.editorHasInput = func() bool { return f.editor != nil && f.editor.HasInput() }
+	f.keyWatcher.onIdleCancel = f.cancelLastOwnedRun
 	f.decoder = NewKeyDecoder(func(ev KeyEvent) { f.stack.dispatch(ev) })
 
 	f.stack.Push(f.keyWatcher) // keyWatcher 常驻栈底，取消键统一归它
@@ -349,6 +418,7 @@ func (f *StdinFrontend) Run() error {
 		case line == "":
 			continue
 		case line == "/quit" || line == "/exit" || line == "/q":
+			f.cancelOwnedPrompts()
 			f.stopSessionEvents()
 			f.Write("bye\n")
 			return nil
@@ -400,6 +470,13 @@ func (f *StdinFrontend) Run() error {
 			ctx.WriteToken = f.handleToken
 		}
 
+		// Prompts are admitted without waiting when the session event stream is
+		// available, so the editor stays live and later prompts queue behind them.
+		if f.canSubmitPrompt(events, line) {
+			f.submitPrompt(ctx, line, events)
+			continue
+		}
+
 		// 所有命令（含斜杠命令）统一走取消监听 + 状态栏事件驱动：
 		// 长耗时命令（/compact /new 的固化与压缩）期间 Esc 可取消，
 		// 状态栏 begin/end 由 runWithCancel 统一发布，命令内部发阶段事件
@@ -408,11 +485,16 @@ func (f *StdinFrontend) Run() error {
 }
 
 // keyWatcher 常驻责任链栈底，统一处理取消键（Esc/Ctrl+C）。
-// 取消时通知当前阻塞的 ReadLine 放弃输入；若 agent 正在运行则一并取消 agent。
-// 不关注编辑键，一律放行（编辑键已被栈上行消费者吃掉，不会传到它这层）。
+// 模态审批独占取消键；否则 editor 有输入时只清输入，空行时才取消 owned prompt；
+// 同步命令运行（editor 不活跃）时仍走 cancelAgent。
 type keyWatcher struct {
-	cancelCh    chan<- struct{}        // 通知 ReadLine/HITL 放弃当前输入
-	cancelAgent atomic.Pointer[func()] // 取消 agent 的回调（nil 表示无 agent 在运行）
+	cancelCh       chan<- struct{}        // 通知 LineEditor.ReadLine 放弃当前输入
+	modalCancelCh  chan<- struct{}        // 通知 HITLConsumer.readLine 中止审批
+	cancelAgent    atomic.Pointer[func()] // 取消同步命令的回调（nil 表示无命令在运行）
+	isModal        func() bool
+	editorActive   func() bool
+	editorHasInput func() bool
+	onIdleCancel   func()
 }
 
 // attach 挂载 agent 取消回调（runWithCancel 在 main goroutine 调用）。
@@ -425,20 +507,43 @@ func (k *keyWatcher) detach() {
 	k.cancelAgent.Store(nil)
 }
 
+func (k *keyWatcher) signal(ch chan<- struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
 func (k *keyWatcher) Consume(ev KeyEvent) bool {
 	if ev.Type != KeyEsc && ev.Type != KeyCtrlC {
 		return false
 	}
-	// 通知当前阻塞的 ReadLine 放弃输入（非阻塞；无人接收则残留，下次读行前清理）
-	select {
-	case k.cancelCh <- struct{}{}:
-	default:
+	// 模态审批期间取消键只属于模态，不能打断底层 editor。
+	if k.isModal != nil && k.isModal() {
+		k.signal(k.modalCancelCh)
+		return true
 	}
-	// atomic.Pointer 保证与 attach/detach 并发安全（Consume 在 decoder goroutine）
+	// 同步命令执行中（editor 不活跃）：沿用原有取消语义。
 	if ca := k.cancelAgent.Load(); ca != nil {
-		// 立即写反馈，不等 agent goroutine 退出（stderr raw mode 要 \r\n）
+		k.signal(k.cancelCh)
 		(*ca)()
+		return true
 	}
+	// 异步 prompt 运行/排队中，editor 仍然活跃：先清当前输入，空行才取消 prompt。
+	if k.editorActive != nil && k.editorActive() {
+		if k.editorHasInput != nil && k.editorHasInput() {
+			k.signal(k.cancelCh)
+			return true
+		}
+		if k.onIdleCancel != nil {
+			k.onIdleCancel()
+		}
+		return true
+	}
+	k.signal(k.cancelCh)
 	return true
 }
 
@@ -565,6 +670,12 @@ func (f *StdinFrontend) runWithCancel(ctx *model.Context, line string) {
 	// operation: repaint durable history instead of relying on a damaged stream.
 	replayCurrent := err == nil && next != "" && len(fields) == 2 && fields[0] == "/resume" && fields[1] == next
 	if boundSessionID != next || replayCurrent {
+		if boundSessionID != next {
+			// Old-session prompts are cancelled on switch; this frontend no longer
+			// renders their queue/output or opens their approval modals.
+			f.cancelOwnedPrompts()
+			f.resetRunQueue()
+		}
 		f.stopSessionEvents()
 		f.liveSessionID = next
 		if next != "" {

@@ -155,6 +155,13 @@ type RunControlSource interface {
 	CapabilityWaitTimeout() time.Duration
 }
 
+// PromptSubmitSource admits an Agent prompt without waiting for execution.
+// Implementations must apply the same validation and callback wiring as the
+// /agent command so frontend submissions never duplicate admission logic.
+type PromptSubmitSource interface {
+	SubmitPrompt(ctx *Context, input string) (runtimeagent.RunHandle, error)
+}
+
 // SessionAttachmentLifecycle retains a runtime while an event subscription is active.
 // Attachment references are independent of session/new and session/load references.
 // RetainSessionAttachment must reject a runtime other than the subscription's owner.

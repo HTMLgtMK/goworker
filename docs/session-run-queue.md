@@ -60,8 +60,10 @@ A standard ACP session/prompt still awaits completion and uses session/update an
 session/request_permission. The existing single in-flight ACP prompt per Session per
 connection is unchanged; a second connection or detached Run/Cron can submit concurrently.
 The host adapter cancels its own queued Run on request cancellation. Existing x-goworker
-run/start deduplication and run/status, run/cancel remain compatible. Client-side queue
-display/cancel controls and full pending-list protocol are subsequent work.
+run/start deduplication and run/status, run/cancel remain compatible. Queue observation is
+read from the subscribed `SessionRuntime` (`PendingRuns` for followers, `Active` for the head).
+Wire-protocol pending-list and per-item cancel controls for other clients remain subsequent
+work.
 
 The scheduler serializes durable dispatch claims but no longer waits globally for an
 accepted Run to finish before submitting unrelated occurrences. Same-schedule overlap policy
@@ -73,8 +75,16 @@ are not implicitly revoked by later schedule edits (explicit run/cancel remains 
 The scheduler's existing started_at field still denotes dispatch claim; actual Run start
 is recorded by run.started and the Run journal.
 
-**TUI V1 limitation:** the current line editor still waits on a submitted foreground
-prompt, just as ACP does. When a queued foreground prompt is waiting behind a background
-approval, Esc cancels only that foreground request and returns to the line editor, where
-the existing /approval command can resolve the previous Run. A nonblocking queue editor
-and pending-list controls belong to the next frontend phase.
+**TUI queue editor:** prompts are admitted through the model `PromptSubmitSource` capability;
+`AgentPlugin.SubmitPrompt` shares the exact admission path and callbacks of `/agent` and returns
+immediately with a `RunHandle`. The line editor stays live while the active head executes, later
+prompts queue behind it, and admission shows the prompt's FIFO position (`queued (n/m)`) from the
+subscribed runtime's pending snapshot; `run.started` marks when a queued prompt is promoted.
+While editing a non-empty line, Esc clears only the line; on an empty line it cancels the most
+recently submitted live foreground prompt (a queued follower is removed immediately without
+disturbing the active head; an executing head is cancelled cooperatively). Modal approval takes
+exclusive input ownership: the editor is paused/hidden, only the modal receives editing keys,
+and Esc aborts only the modal and the run that requested it. Switching sessions (`/resume` /
+`/new`) cancels this frontend's prompts for the old session and gates callbacks so old runs
+cannot write output or open modals into the new session. Slash commands remain synchronous. A
+full pending-list UI with per-item cancel controls belongs to the next frontend phase.

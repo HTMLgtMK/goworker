@@ -22,6 +22,7 @@ import (
 
 // RunControlSource 编译期断言:AgentPlugin 提供唯一的连接级后台 Run 提交入口。
 var _ model.RunControlSource = (*AgentPlugin)(nil)
+var _ model.PromptSubmitSource = (*AgentPlugin)(nil)
 var _ model.SessionAttachmentLifecycle = (*AgentPlugin)(nil)
 var _ model.SessionTitleSource = (*AgentPlugin)(nil)
 var _ model.SessionSecuritySource = (*AgentPlugin)(nil)
@@ -201,6 +202,13 @@ func (p *AgentPlugin) SubmitRun(sessionID string, req runtimeagent.RunRequest, c
 		return runtimeagent.RunHandle{}, fmt.Errorf("agent: session %q is archived and read-only", sessionID)
 	}
 	return h, err
+}
+
+// SubmitPrompt admits an Agent prompt through the same path as /agent and returns
+// immediately without waiting for execution. Frontends use the returned handle for
+// queue observation, terminal error reporting, and cancellation by RunID.
+func (p *AgentPlugin) SubmitPrompt(ctx *model.Context, input string) (runtimeagent.RunHandle, error) {
+	return p.admitAgent(ctx, input)
 }
 
 // The route pinned at admission must still be writable when its queued Run starts.
