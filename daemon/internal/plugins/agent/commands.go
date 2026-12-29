@@ -121,42 +121,60 @@ func withPluginContext(ctx *model.Context, runCtx context.Context) *model.Contex
 // cancelCleanupTimeout bounds the wait for a canceled run to reach a persisted terminal state.
 const cancelCleanupTimeout = 10 * time.Second
 
-// handleAgent runs a prompt against the resolved session and waits for its run to finish.
-// If the caller cancels, it submits cancellation and waits briefly for terminal persistence;
-// a cleanup timeout returns cancellation_pending while the run continues in the background.
-func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
-	// 最近一次会话 cwd 声明未通过 sandbox 边界校验 → 明确报错（无效声明语义，
-	// 见 SetSession）。/new /compact 等维护命令不受影响，只有真正的 prompt 被挡。
-	// binding 形态解析——prompt 链携带连接级 Binding 时查被路由会话的声明,
-	// 悬空 Binding(session 已被 /new 收口)在此诚实报错。
+// requestContext normalizes a nil model.Context.Ctx to an uncancellable request.
+func requestContext(ctx *model.Context) context.Context {
+	if ctx == nil || ctx.Ctx == nil {
+		return context.Background()
+	}
+	return ctx.Ctx
+}
+
+// admitAgent validates and submits an Agent prompt. handleAgent and the frontend
+// SubmitPrompt capability share this single admission path so checks, callbacks,
+// and security/tool policy can never diverge.
+func (p *AgentPlugin) admitAgent(ctx *model.Context, input string) (runtimeagent.RunHandle, error) {
+	if ctx == nil {
+		return runtimeagent.RunHandle{}, fmt.Errorf("agent: prompt context required")
+	}
 	if err := p.sessionCWDErrorIn(ctx.Ctx); err != nil {
-		return err
+		return runtimeagent.RunHandle{}, err
 	}
-	// nil ctx 归一(既有测试直接构造 Context 不带 Ctx):按不可取消的请求处理。
-	reqCtx := ctx.Ctx
-	if reqCtx == nil {
-		reqCtx = context.Background()
-	}
-	// 解析与提交同源(binding 优先形态解析点):解析出的 runtime 即提交
-	// 目标(rt.ID 经 Service 路由回同一 runtime),闭包内不再重读 current。
+	reqCtx := requestContext(ctx)
 	rt, err := p.sessionRuntimeIn(reqCtx)
 	if err != nil {
-		return err
+		return runtimeagent.RunHandle{}, err
 	}
 	if rt == nil {
-		return fmt.Errorf("agent: no active session")
+		return runtimeagent.RunHandle{}, fmt.Errorf("agent: no active session")
+	}
+	// A tool executing in this Run cannot synchronously wait on its own FIFO.
+	if identity, ok := runtimeagent.RunIdentityFromContext(reqCtx); ok && identity.SessionID == rt.ID {
+		return runtimeagent.RunHandle{}, runtimeagent.ErrRunActive
 	}
 	// Archived sessions remain read-only even when a connection has not loaded them.
 	// Reject prompts here; history and usage remain read-only, and /new creates a new session.
 	if st := p.storeFor(rt); st != nil && st.Archived() {
-		return fmt.Errorf("agent: session %q is archived and read-only", rt.ID)
+		return runtimeagent.RunHandle{}, fmt.Errorf("agent: session %q is archived and read-only", rt.ID)
 	}
 	handle, err := p.SubmitRun(rt.ID, runtimeagent.RunRequest{
 		LifecycleParent: reqCtx,
-		Input:           core.TextInput(strings.Join(ctx.Args, " ")),
+		ValidateStart:   reqCtx.Err,
+		Input:           core.TextInput(input),
 		ToolSource:      ctx.ToolSource,
 		ToolOptions:     ctx.ToolOptions,
 	}, callbacksFromPlugin(ctx))
+	if err != nil {
+		return runtimeagent.RunHandle{}, err
+	}
+	return handle, nil
+}
+
+// handleAgent runs a prompt against the resolved session and waits for its run to finish.
+// If the caller cancels, it submits cancellation and waits briefly for terminal persistence;
+// a cleanup timeout returns cancellation_pending while the run continues in the background.
+func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
+	reqCtx := requestContext(ctx)
+	handle, err := p.admitAgent(ctx, strings.Join(ctx.Args, " "))
 	if err != nil {
 		return err
 	}
@@ -166,7 +184,7 @@ func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
 		// Legacy 取消语义显式落地(Adapter 形态)。取消结果分类:只有
 		// 「取消已发出(成功)」与「可证实的幂等空操作」才继续收尾等待,其余
 		// 失败不假设取消已发出。
-		if cerr := p.CancelRunSync(rt.ID, handle.RunID); cerr != nil {
+		if cerr := p.CancelRunSync(handle.SessionID, handle.RunID); cerr != nil {
 			switch {
 			case errors.Is(cerr, runtimeagent.ErrRunNotFound):
 				// 取消与完成竞争落败:对已终态 Run 的取消是幂等空操作。
@@ -179,8 +197,8 @@ func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
 				// 非预期失败(路由丢失等):取消是否落地不可知,继续等待可能在
 				// Run 未收到取消信号时无限阻塞。slog.Error 留痕(sessionID/
 				// runID/取消原因)并显式上抛,绝不静默吞掉、不伪装已取消。
-				slog.Error("agent: prompt cancel failed", "session", rt.ID, "run", handle.RunID, "err", cerr)
-				return fmt.Errorf("agent: cancel run %s in session %s after caller cancel: %w", handle.RunID, rt.ID, cerr)
+				slog.Error("agent: prompt cancel failed", "session", handle.SessionID, "run", handle.RunID, "err", cerr)
+				return fmt.Errorf("agent: cancel run %s in session %s after caller cancel: %w", handle.RunID, handle.SessionID, cerr)
 			}
 		}
 		// Wait with a fresh, bounded context for terminal persistence.
@@ -194,6 +212,9 @@ func (p *AgentPlugin) handleAgent(ctx *model.Context) error {
 		}
 	}
 	slog.Debug("agent: run finished", "state", res.State, "persisted", res.Persisted, "err", res.Err)
+	if !handle.HasStarted() && res.State == runtimeagent.RunFailed {
+		return res.Err
+	}
 	return nil
 }
 

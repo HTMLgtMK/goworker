@@ -158,14 +158,27 @@ func TestScheduledAdmissionRespectsActiveSession(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("foreground did not start")
 	}
-	e := scheduler.Execution{ID: "execution_test", ScheduleID: "schedule_test", SessionID: sid, Prompt: "background"}
-	if got, err := p.Submit(context.Background(), e); got != nil || !errors.Is(err, scheduler.ErrBusy) {
-		t.Fatalf("admission=%v %v", got, err)
+	e := scheduler.Execution{ID: "execution_test", ScheduleID: "schedule_test", SessionID: sid, Prompt: "background", Deadline: time.Now().Add(30 * time.Second), TimeoutSeconds: 5}
+	queued, err := p.Submit(context.Background(), e)
+	if err != nil || queued == nil {
+		close(pv.release)
+		t.Fatalf("admission %v %v", queued, err)
+	}
+	defer queued.Release()
+	if pending := p.RouteSession(sid).PendingRuns(); len(pending) != 1 || pending[0] != queued.ID() {
+		close(pv.release)
+		t.Fatal(pending)
 	}
 	close(pv.release)
 	if res, err := h.Wait(context.Background()); err != nil || res.State != runtimeagent.RunCompleted {
 		t.Fatal(res, err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if res, err := queued.Wait(ctx); err != nil || res.State != scheduler.Completed {
+		t.Fatal(res, err)
+	}
+
 }
 
 func TestSchedulerArchivePausesAndRetainsEmptyTarget(t *testing.T) {

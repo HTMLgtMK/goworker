@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
@@ -102,6 +103,12 @@ func (h *scheduledHandle) Wait(ctx context.Context) (scheduler.RunResult, error)
 	if err != nil {
 		return scheduler.RunResult{}, err
 	}
+	if errors.Is(res.Err, runtimeagent.ErrQueueExpired) {
+		return scheduler.RunResult{State: scheduler.Skipped, Reason: "execution expired before start"}, nil
+	}
+	if errors.Is(res.Err, context.DeadlineExceeded) {
+		return scheduler.RunResult{State: scheduler.Cancelled, Reason: "agent execution timed out"}, nil
+	}
 	return scheduledResult(string(res.State)), nil
 }
 
@@ -143,6 +150,8 @@ func (p *AgentPlugin) Submit(ctx context.Context, e scheduler.Execution) (schedu
 			Content:  []core.ContentBlock{core.TextBlock(e.Prompt)},
 		},
 		RequirePersistentJournal: true,
+		QueueDeadline:            e.Deadline,
+		ExecutionTimeout:         time.Duration(e.TimeoutSeconds) * time.Second,
 		PublishInputOnStart:      true,
 		ToolOptions: runtimeagent.ToolCollectionOptions{
 			DisableDefaultTools: e.HostDefaultsDisabled || runtime.GOOS == "android",
@@ -151,7 +160,7 @@ func (p *AgentPlugin) Submit(ctx context.Context, e scheduler.Execution) (schedu
 	h, err := p.SubmitRun(e.SessionID, req, runtimeagent.RunCallbacks{})
 	if err != nil {
 		release()
-		if errors.Is(err, runtimeagent.ErrRunActive) || errors.Is(err, runtimeagent.ErrTooManyPending) || errors.Is(err, runtimeagent.ErrSessionRetired) {
+		if errors.Is(err, runtimeagent.ErrQueueExpired) || errors.Is(err, runtimeagent.ErrRunActive) || errors.Is(err, runtimeagent.ErrTooManyPending) || errors.Is(err, runtimeagent.ErrSessionRetired) {
 			return nil, scheduler.ErrBusy
 		}
 		if errors.Is(err, runtimeagent.ErrSessionArchived) || errors.Is(err, runtimeagent.ErrSessionNotFound) {
@@ -188,6 +197,9 @@ func (p *AgentPlugin) Recover(ctx context.Context, e scheduler.Execution) (strin
 	}
 	if e.RunID != "" && last.RunID != e.RunID {
 		return "", scheduler.RunResult{}, errors.New("scheduler: recovery run identity mismatch")
+	}
+	if last.State == string(runtimeagent.RunCancelled) && last.Err == runtimeagent.ErrQueueExpired.Error() {
+		return last.RunID, scheduler.RunResult{State: scheduler.Skipped, Reason: "execution expired before start"}, nil
 	}
 	return last.RunID, scheduledResult(last.State), nil
 }

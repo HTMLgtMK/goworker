@@ -141,7 +141,7 @@ run 生命周期）以持久化游标暴露给任意连接——断线重连不�
 ← {"jsonrpc":"2.0","method":"x-goworker/session/security/updated","params":{"version":1,"sessionId":"session-A","revision":8}}
 ```
 
-设置模式成功后，当前已接纳的 Run 继续使用 admission 时捕获的安全状态；新模式从下一轮 Run 生效。遇到 stale revision 时先重新读取状态，不要用旧值盲目重试。旧版本服务端可能同样声明 session-security version 1，但拒绝 `accept_edits`；客户端必须以实际请求结果为准，失败时保留原模式并提示不支持，不能仅凭版本号假定设置成功。legacy preview 只展示候选项；客户端明确选择候选 ID 后，才可用当前 revision 调用 legacy/import，导入结果仅归属请求中的 session，原全局配置不变。
+设置模式成功后，已经开始执行的 Run 继续使用执行开始时捕获的安全状态；仍在等待的 Run 使用实际执行时的最新安全状态。遇到 stale revision 时先重新读取状态，不要用旧值盲目重试。旧版本服务端可能同样声明 session-security version 1，但拒绝 `accept_edits`；客户端必须以实际请求结果为准，失败时保留原模式并提示不支持，不能仅凭版本号假定设置成功。legacy preview 只展示候选项；客户端明确选择候选 ID 后，才可用当前 revision 调用 legacy/import，导入结果仅归属请求中的 session，原全局配置不变。
 
 #### 审批模式与风险分流
 

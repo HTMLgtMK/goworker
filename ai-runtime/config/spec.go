@@ -124,6 +124,8 @@ type SessionConfig struct {
 	// 后台 Run 全局并发和排队上限。零值由 WithRunLimits 使用默认值。
 	MaxConcurrentRuns int `yaml:"max_concurrent_runs,omitempty"`
 	MaxPendingRuns    int `yaml:"max_pending_runs,omitempty"`
+	// Waiting followers per Session, excluding the active head; defaults to 4.
+	MaxSessionPendingRuns int `yaml:"max_session_pending_runs,omitempty"`
 	// 客户端工具重绑等待预算（秒）；零值默认为 45，最大钳制为 55，须低于 toolCtx 的 60 秒上限。
 	CapabilityWaitTimeout int `yaml:"capability_wait_timeout,omitempty"`
 }

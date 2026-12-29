@@ -22,8 +22,9 @@ type LineEditor struct {
 	renderMu     *sync.Mutex
 	beforeLeave  func()          // called under renderMu before a line becomes permanent
 	keyCh        chan KeyEvent   // dispatch 投递的编辑按键
-	cancelCh     <-chan struct{} // keyWatcher 触发的取消信号
+	cancelCh     <-chan struct{} // 只服务 ReadLine 的取消信号
 	active       atomic.Bool     // 是否有活跃的 ReadLine 会话
+	paused       atomic.Bool     // 模态审批占用输入区：暂停消费编辑键并隐藏输入行
 	state        *term.State
 	Prompt       string   // 输入提示符；HITL 输入独占一行，直接用默认 "> "
 	buf          []rune   // 以 rune 为单位跟踪输入（正确支持中文等 UTF-8）
@@ -89,12 +90,49 @@ func (e *LineEditor) Consume(ev KeyEvent) bool {
 	switch ev.Type {
 	case KeyChar, KeyEnter, KeyBackspace, KeyDelete, KeyTab, KeyShiftTab,
 		KeyArrowUp, KeyArrowDown, KeyArrowLeft, KeyArrowRight:
+		if e.paused.Load() {
+			// A modal approval owns the input area; discard stray edit keys.
+			return true
+		}
 		if e.active.Load() {
 			e.keyCh <- ev
 			return true
 		}
 	}
 	return false
+}
+
+// IsActive reports whether a ReadLine session is currently waiting for input.
+func (e *LineEditor) IsActive() bool { return e.active.Load() }
+
+// HasInput reports whether the editable buffer contains any current input.
+func (e *LineEditor) HasInput() bool {
+	e.lockRender()
+	defer e.unlockRender()
+	return len(e.buf) > 0
+}
+
+// hideForModal erases the editable line and pauses input consumption while a
+// modal approval owns the terminal. Caller must hold renderMu.
+func (e *LineEditor) hideForModal() {
+	e.paused.Store(true)
+	if !e.active.Load() {
+		return
+	}
+	if e.cursorLineIdx > 0 {
+		fmt.Fprintf(os.Stderr, "\033[%dA", e.cursorLineIdx)
+	}
+	fmt.Fprint(os.Stderr, "\r\033[J")
+	e.renderedRows, e.cursorLineIdx, e.popupRows = 0, 0, 0
+}
+
+// restoreAfterModal resumes input consumption and redraws the editable line.
+// Caller must hold renderMu.
+func (e *LineEditor) restoreAfterModal() {
+	e.paused.Store(false)
+	if e.active.Load() {
+		e.redrawInput()
+	}
 }
 
 // ReadLine 读取一行输入。

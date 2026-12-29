@@ -108,7 +108,7 @@ func (s *Service) RunStatus(sessionID, runID string) (string, uint64, string, er
 	}
 
 	// ① active 命中(在跑/排队)→ 实时快照。
-	if run := rt.Active(); run != nil && run.ID == runID {
+	if run := rt.Run(runID); run != nil {
 		latest := uint64(0)
 		if hub := rt.Hub(); hub != nil {
 			latest = hub.LatestSeq()

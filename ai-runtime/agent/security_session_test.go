@@ -127,7 +127,7 @@ func TestSessionSecurityConcurrentRuleGrantIsDeduplicated(t *testing.T) {
 	}
 }
 
-func TestManagedRunCapturesSecurityStateAtAcceptance(t *testing.T) {
+func TestManagedRunCapturesSecurityStateAtExecution(t *testing.T) {
 	store := newMemorySecurityStore()
 	captured := make(chan session.SecurityState, 1)
 	sess := NewSession(SessionDeps{
@@ -180,8 +180,8 @@ func TestManagedRunCapturesSecurityStateAtAcceptance(t *testing.T) {
 	}
 	select {
 	case state := <-captured:
-		if state.ApprovalMode != session.ApprovalModeManual {
-			t.Fatalf("managed run snapshot mode = %q, want accepted manual mode", state.ApprovalMode)
+		if state.ApprovalMode != session.ApprovalModeAuto {
+			t.Fatalf("managed run snapshot mode = %q, want latest auto mode", state.ApprovalMode)
 		}
 	case <-waitCtx.Done():
 		t.Fatal("timed out waiting for run security snapshot")

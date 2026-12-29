@@ -20,7 +20,7 @@ func (r *SessionRuntime) SecurityState() (session.SecurityState, error) {
 }
 
 // SetApprovalMode applies a mode change atomically with run snapshot capture and archive.
-// Already-reserved runs keep their captured state; only later reservations see the change.
+// Running runs keep their captured state; waiting queue items capture at execution.
 func (r *SessionRuntime) SetApprovalMode(mode session.ApprovalMode) error {
 	if err := validateSecurityMode(mode); err != nil {
 		return err

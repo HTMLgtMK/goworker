@@ -450,3 +450,35 @@ func TestMobileToolRestrictionCannotBeRelaxedOnUpdate(t *testing.T) {
 		t.Fatal(e, err)
 	}
 }
+
+// A blocked accepted occurrence must not hold the scheduler dispatch claim.
+func TestAcceptedOccurrenceDoesNotBlockOtherSessions(t *testing.T) {
+	c := newClock()
+	f := &fakeExecutor{block: true}
+	s := startTestService(t, t.TempDir(), f, c)
+	a, err := s.Create(context.Background(), define(c, "A"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Create(context.Background(), define(c, "B"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.RunNow("A", a.ID, "a"); err != nil {
+		t.Fatal(err)
+	}
+	expectState(t, s, a, Accepted)
+	ha := f.handle()
+	if _, err = s.RunNow("B", b.ID, "b"); err != nil {
+		t.Fatal(err)
+	}
+	expectState(t, s, b, Accepted)
+	hb := f.handle()
+	if ha == hb {
+		t.Fatal("second execution was not admitted")
+	}
+	hb.complete(Completed)
+	expectState(t, s, b, Completed)
+	ha.complete(Completed)
+	expectState(t, s, a, Completed)
+}

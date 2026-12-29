@@ -12,6 +12,7 @@ import (
 
 	"github.com/tinguo/goworker/ai-core/core"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
+	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 	"github.com/tinguo/goworker/ai-runtime/session"
 	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
@@ -27,8 +28,18 @@ type sessionEventStream struct {
 	cursor           atomic.Uint64
 	latest           func() uint64
 	integrity        func() string
+	rt               atomic.Pointer[runtimeagent.SessionRuntime] // session runtime for queue/active observation
 	warnedIncomplete atomic.Bool
 	announced        map[string]bool // currently pending requests announced to the user
+}
+
+// currentRuntime returns the runtime bound to the live subscription; it is
+// refreshed when a slow consumer reconnect replaces the runtime instance.
+func (s *sessionEventStream) currentRuntime() *runtimeagent.SessionRuntime {
+	if s == nil {
+		return nil
+	}
+	return s.rt.Load()
 }
 
 type sessionEventSource interface {
@@ -88,6 +99,7 @@ func (f *StdinFrontend) ensureSessionEventsContext(requestCtx context.Context) e
 		integrity: res.Runtime.Hub().ReplayIntegrity,
 		announced: make(map[string]bool),
 	}
+	s.rt.Store(res.Runtime)
 	s.cursor.Store(res.StartSeq)
 	f.events = s
 	if id == f.liveSessionID {
@@ -193,6 +205,9 @@ func (f *StdinFrontend) consumeSessionEvents(ctx context.Context, s *sessionEven
 				continue
 			}
 			if res.Subscription != nil {
+				if res.Runtime != nil {
+					s.rt.Store(res.Runtime)
+				}
 				f.reportReplayIntegrity(s, res.ReplayIntegrity)
 				sub = res.Subscription
 				break
@@ -259,6 +274,9 @@ func (f *StdinFrontend) renderSessionEvent(ev session.SessionEvent) {
 		}
 		f.withTerminal(func() {
 			f.stream.finish()
+			if prompt, queued := f.leaveQueuedOwned(ev.RunID); queued {
+				f.writeRaw("\n▶ starting queued prompt: " + terminalText(prompt) + "\n")
+			}
 			f.renderInput(&data.InputMetadata, data.Input)
 		})
 	case session.EventTextDelta, session.EventThinkingDelta, session.EventToolCall, session.EventToolResult, session.EventAssistantMessageFinalized:
@@ -285,11 +303,22 @@ func (f *StdinFrontend) renderSessionEvent(ev session.SessionEvent) {
 		}
 	case session.EventRunFinished:
 		var data struct {
-			State string `json:"state"`
+			State   string `json:"state"`
+			Started *bool  `json:"started"`
 		}
 		_ = json.Unmarshal(ev.Payload, &data)
+		// A cancelled/failed follower must not close the active Run's stream.
+		if data.Started != nil && !*data.Started {
+			f.leaveQueuedOwned(ev.RunID)
+			f.settleOwnedEnd(ev.RunID)
+			return
+		}
 		f.withTerminal(func() {
+			f.leaveQueuedOwned(ev.RunID)
 			f.stream.finish()
+			if f.settleOwnedRun(ev.RunID) {
+				f.sb.Publish(runtimeconfig.EventPhase, runtimeconfig.PhaseEvent{Kind: runtimeconfig.PhaseEnd})
+			}
 			if data.State != "" && data.State != "completed" {
 				f.writeRaw("\nRun " + terminalText(data.State) + "\n")
 			}

@@ -32,15 +32,16 @@ const (
 // 编辑键（字符/Enter/Backspace）在有活跃读行会话时消费，其余事件
 // （含取消键 KeyEsc/KeyCtrlC）一律放行给栈底 keyWatcher。
 type HITLConsumer struct {
-	keyCh    chan KeyEvent   // dispatch 投递的编辑按键
-	cancelCh <-chan struct{} // keyWatcher 触发的取消信号
-	active   atomic.Bool     // 是否有活跃的 readLine 会话
-	writer   func(string)    // 提示输出（前端 Write）
-	phase    hitlPhase
+	keyCh     chan KeyEvent   // dispatch 投递的编辑按键
+	cancelCh  <-chan struct{} // 只服务本模态消费者的取消信号
+	active    atomic.Bool     // 是否有活跃的 readLine 会话
+	writer    func(string)    // 提示输出（前端 Write）
+	rawWriter func(string)    // 行内重绘/换行输出（前端串行化写终端；nil = 直接写 stderr）
+	phase     hitlPhase
 }
 
 // NewHITLConsumer 创建 HITL 会话消费者。
-// cancelCh 与 LineEditor 共享——取消键触发时阻塞的 readLine 一起醒来。
+// cancelCh 只服务本消费者的 readLine，不再与 LineEditor 共享。
 func NewHITLConsumer(cancelCh <-chan struct{}, writer func(string)) *HITLConsumer {
 	return &HITLConsumer{
 		keyCh:    make(chan KeyEvent, 64),
@@ -49,13 +50,20 @@ func NewHITLConsumer(cancelCh <-chan struct{}, writer func(string)) *HITLConsume
 	}
 }
 
-// Consume 实现 Consumer：只关注编辑键，且仅在有活跃 readLine 会话时消费。
-// 取消键等其余事件放行，穿透到栈底 keyWatcher。
+// SetRawWriter serializes incremental modal output with the frontend terminal lock.
+func (c *HITLConsumer) SetRawWriter(fn func(string)) { c.rawWriter = fn }
+
+// Consume 实现 Consumer：活跃的模态会话独占所有编辑键；取消键仍放行给 keyWatcher。
 func (c *HITLConsumer) Consume(ev KeyEvent) bool {
 	switch ev.Type {
 	case KeyChar, KeyEnter, KeyBackspace:
 		if c.active.Load() {
 			c.keyCh <- ev
+			return true
+		}
+	case KeyDelete, KeyTab, KeyShiftTab, KeyArrowUp, KeyArrowDown, KeyArrowLeft, KeyArrowRight:
+		// 模态期间不把光标/补全/删除键放给下层 LineEditor。
+		if c.active.Load() {
 			return true
 		}
 	}
@@ -141,19 +149,15 @@ func (c *HITLConsumer) readLine(prompt string) (line string, canceled bool) {
 	c.active.Store(true)
 	defer c.active.Store(false)
 
-	// 清掉残留取消信号
-	select {
-	case <-c.cancelCh:
-	default:
-	}
-
+	// 残留取消信号由前端在 beginModal/endModal 时清理；这里不再丢弃，
+	// 否则模态刚打开、readLine 尚未进入时按下的 Esc 会丢失。
 	var buf []rune
 	for {
 		select {
 		case ev := <-c.keyCh:
 			switch ev.Type {
 			case KeyEnter:
-				fmt.Fprint(os.Stderr, "\r\n")
+				c.raw(rawNL)
 				return string(buf), false
 
 			case KeyBackspace:
@@ -175,7 +179,16 @@ func (c *HITLConsumer) readLine(prompt string) (line string, canceled bool) {
 
 // redraw 重画当前输入行：回到行首 → prompt + 已输入内容 → 清行尾。
 func (c *HITLConsumer) redraw(prompt string, buf []rune) {
-	fmt.Fprintf(os.Stderr, "\r%s%s\033[K", prompt, string(buf))
+	c.raw(fmt.Sprintf("\r%s%s\033[K", prompt, string(buf)))
+}
+
+// raw 写入行内控制序列；前端注入 rawWriter 时经终端锁串行化。
+func (c *HITLConsumer) raw(s string) {
+	if c.rawWriter != nil {
+		c.rawWriter(s)
+		return
+	}
+	fmt.Fprint(os.Stderr, s)
 }
 
 // DrainInput 清空 keyCh 中积压的按键事件。

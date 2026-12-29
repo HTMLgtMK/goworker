@@ -144,6 +144,7 @@ func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths, observers .
 	p.reviewerProviderFactory = acpworker.ReviewerProviderFactory(client, p.observer)
 	p.manager = runtimeagent.NewSessionManager(
 		runtimeagent.WithRunLimits(cfg.Session.MaxConcurrentRuns, cfg.Session.MaxPendingRuns),
+		runtimeagent.WithSessionQueueLimit(cfg.Session.MaxSessionPendingRuns),
 		runtimeagent.WithRunContext(runtimeagent.RunContextValue{Key: sessionGateKey{}, Value: p}),
 		// run 终态通知面——「有未完 run 时延迟到 run 终态再关」的挂起收口由它
 		// 唤醒(lifecycle.go onSessionRunDone 只对挂起台账中的会话重判,普通 run
@@ -177,7 +178,7 @@ func (p *AgentPlugin) retireDisplacedRuntime(rt *runtimeagent.SessionRuntime) {
 	p.bgFinalizers.Add(1)
 	go func() {
 		defer p.bgFinalizers.Done()
-		<-active.Done()
+		<-rt.DrainDone()
 		rt.CloseEvents()
 	}()
 }

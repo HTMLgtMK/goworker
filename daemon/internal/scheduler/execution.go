@@ -76,7 +76,18 @@ func makeRoom(data *snapshot) bool {
 
 func (s *Service) execute(ctx context.Context, e Execution) {
 	defer s.wg.Done()
-	defer func() { s.mu.Lock(); s.active = false; s.mu.Unlock(); s.signal() }()
+	dispatchDone := false
+	releaseDispatch := func() {
+		if dispatchDone {
+			return
+		}
+		dispatchDone = true
+		s.mu.Lock()
+		s.dispatching = false
+		s.mu.Unlock()
+		s.signal()
+	}
+	defer releaseDispatch()
 	if ctx.Err() != nil {
 		s.finish(e, RunResult{Interrupted, "host stopped before admission"}, "")
 		return
@@ -157,9 +168,10 @@ func (s *Service) execute(ctx context.Context, e Execution) {
 		_ = h.Cancel()
 		slog.Error("scheduler: accepted linkage persistence failed", "err", err)
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(e.TimeoutSeconds)*time.Second)
-	res, waitErr := h.Wait(waitCtx)
-	cancel()
+	// The executor owns queue deadline and execution timeout separately.
+	// Release the dispatch claim as soon as RunID is durably linked.
+	releaseDispatch()
+	res, waitErr := h.Wait(ctx)
 	if waitErr != nil {
 		_ = h.Cancel()
 		// Wait for actual terminal state, not merely cancellation acceptance.

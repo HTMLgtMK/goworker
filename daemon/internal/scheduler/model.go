@@ -113,6 +113,7 @@ type RunHandle interface {
 }
 type RunExecutor interface {
 	ValidateSession(context.Context, string) error
+	// The executor enforces Deadline before execution and TimeoutSeconds after start.
 	// Submit must never return ErrBusy after accepting an execution. Any uncertain
 	// acceptance must return an ordinary error so it is not retried.
 	Submit(context.Context, Execution) (RunHandle, error)

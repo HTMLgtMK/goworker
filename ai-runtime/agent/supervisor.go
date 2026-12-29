@@ -7,6 +7,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -34,6 +35,13 @@ type RunHandle struct {
 // 快照——execute goroutine 并发推进,fast provider 下读取时可能已是终态。
 func (h RunHandle) State() RunState {
 	return h.run.snapshot().State
+}
+
+// HasStarted distinguishes pre-execution rejection/cancellation from an Agent result.
+func (h RunHandle) HasStarted() bool {
+	h.run.mu.RLock()
+	defer h.run.mu.RUnlock()
+	return !h.run.startedAt.IsZero()
 }
 
 // SubmitState 返回**接受时刻**的状态(RunAccepted{State} 语义):
@@ -75,56 +83,70 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 		inputText = ""
 	}
 
-	// ① manager 查找:m.mu 内快照 closed 与 runtime 后立即释放(锁内不做等待)。
-	m.mu.RLock()
-	closed := m.closed
+	// Close and admission are ordered: after Close freezes admission, it can
+	// wait for all accepted jobs, including those on displaced runtimes.
+	m.mu.Lock()
 	rt := m.runtimes[sessionID]
-	m.mu.RUnlock()
-	if closed {
+	if m.closed {
+		m.mu.Unlock()
 		return RunHandle{}, ErrManagerClosed
 	}
 	if rt == nil {
+		m.mu.Unlock()
 		return RunHandle{}, ErrSessionNotFound
 	}
+	m.managed.Add(1)
+	m.mu.Unlock()
+	accepted := false
+	defer func() {
+		if !accepted {
+			m.managed.Done()
+		}
+	}()
 
-	// ③ pending 非阻塞预留(有界排队,满即拒——锁/通道都不等;先于 ②:排队面
-	// 满即拒,不为注定拒绝的提交探测会话状态)。预留令牌由 execute 归还(进入
-	// 运行前或失败出口),② 的拒绝路径亦原路归还(见下)。
+	// Reserve global capacity before waiting for a session's durable admission.
 	select {
 	case m.pending <- struct{}{}:
 	default:
 		return RunHandle{}, ErrTooManyPending
 	}
-
-	// reserveRun checks and installs active under the shared admission/runtime locks,
-	// linearizing submission against Retire and preventing duplicate active Runs.
-	// Do not touch channels while holding rt.mu; release the pending token after unlock.
-	run := newAgentRun(newRunID(), sessionID) // state 保持 RunQueued(不 transition,queued 状态由此启用),execute 内再推进 running
-	sess, securitySnapshot, reject := rt.reserveRun(run)
+	defer func() {
+		if !accepted {
+			<-m.pending
+		}
+	}()
+	rt.queueMu.Lock()
+	defer rt.queueMu.Unlock()
+	if m.contextOf().Err() != nil {
+		return RunHandle{}, ErrManagerClosed
+	}
+	if len(rt.pending) >= m.maxSessionPending {
+		return RunHandle{}, ErrTooManyPending
+	}
+	if !req.QueueDeadline.IsZero() && !time.Now().Before(req.QueueDeadline) {
+		return RunHandle{}, ErrQueueExpired
+	}
+	run := newAgentRun(newRunID(), sessionID)
+	sess, head, reject := rt.reserveRun(run)
 	if reject != nil {
-		<-m.pending // ③ 预留的令牌原路归还(锁外——runtime admission 已完成)
 		return RunHandle{}, reject
 	}
-
-	// The accepted run keeps this revision even if the approval mode changes before execute gets the gate.
-	req.securitySnapshot = &securitySnapshot
+	rollback := func() {
+		if head {
+			rt.releaseRunReservation(run)
+		}
+	}
 
 	if req.RequirePersistentJournal && sess.deps.RunJournal == nil {
-		rt.releaseRunReservation(run)
-		<-m.pending
+		rollback()
 		return RunHandle{}, ErrRunJournalRequired
 	}
-	// Capture one immutable global config generation before acceptance. A later /model
-	// update affects new runs only; this request carries its snapshot through execute.
-	req.Config = sess.configSnapshot()
-
 	// Wire the optional session EventHub before the durable queued acceptance record.
 	// Hub creation failure releases active/pending and aborts submission; it does not begin
 	// a run or write journal state. Install the approval fallback before the callback tee.
 	hub, err := rt.bindEvents(sessionID, sess.deps.RunEvents)
 	if err != nil {
-		rt.releaseRunReservation(run)
-		<-m.pending // ③ 预留的令牌原路归还(锁外,同 ② 的拒绝路径)
+		rollback() // ③ 预留的令牌原路归还(锁外,同 ② 的拒绝路径)
 		return RunHandle{}, fmt.Errorf("agent: start run %s in session %s: %w", run.ID, sessionID, err)
 	}
 
@@ -139,16 +161,9 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 		State:         string(RunQueued),
 		At:            time.Now(),
 	}); err != nil {
-		rt.releaseRunReservation(run)
-		<-m.pending // ③ 预留的令牌原路归还(锁外,同 ②/⑥ 的拒绝路径)
+		rollback() // ③ 预留的令牌原路归还(锁外,同 ②/⑥ 的拒绝路径)
 		return RunHandle{}, fmt.Errorf("agent: start run %s in session %s: %w: %w",
 			run.ID, sessionID, ErrRunJournalWrite, err)
-	}
-
-	// Begin the event scope after the queued record; it only sets curRunID and flushes
-	// the previous run's delta buffer, so the two journals remain independent.
-	if hub != nil {
-		hub.BeginRun(run.ID)
 	}
 
 	// Derive runCtx from the host context and store cancel before returning, so queued
@@ -168,104 +183,142 @@ func (m *SessionManager) StartRun(sessionID string, req RunRequest, cb RunCallba
 	run.cancel = cancel
 	run.mu.Unlock()
 
-	// Install the cross-connection approval fallback before wrapping callbacks in the tee.
-	// Caller-supplied Decide is left untouched; cancellation converges through runCtx.
-	if cb.Decide == nil {
-		cb.Decide = m.approvals.decideFunc(runCtx, sess, run, sessionID, hub)
+	item := &queuedRun{run: run, sess: sess, req: req, cb: cb, ctx: runCtx, cancel: cancel, inputText: inputText, hub: hub, hooks: runHooks}
+	accepted = true
+	if head {
+		go m.drain(rt, item)
+	} else {
+		rt.pending = append(rt.pending, item)
+		emitRunEvent(hub, run.ID, session.EventRunQueued, map[string]any{"state": string(RunQueued), "input_metadata": req.Input.Metadata})
+		if !req.QueueDeadline.IsZero() {
+			item.expiry = time.AfterFunc(time.Until(req.QueueDeadline), func() { m.expirePending(rt, run.ID) })
+		}
 	}
-
-	// Wrap callbacks after the approval fallback; the tee supplies token/publish collectors
-	// even for nil callbacks so background runs still produce events.
-	cb = teeRunCallbacks(cb, hub, run.ID)
-
-	// Transfer callback ownership to the execute goroutine and return immediately. The
-	// accepted state is captured in the synchronous section, where it is deterministically queued.
-	submitState := run.snapshot().State
-
-	go m.execute(rt, run, runCtx, cancel, req, inputText, cb, hub, runHooks)
-	return RunHandle{SessionID: sessionID, RunID: run.ID, run: run, submitState: submitState}, nil
+	return RunHandle{SessionID: sessionID, RunID: run.ID, run: run, submitState: RunQueued}, nil
 }
 
-// execute runs one background Run on a dedicated goroutine: acquire gate, then runSlots,
-// dequeue, mark running, run the session, close events, and finalize. Every exit releases
-// pending/gate/runSlots/active exactly once; a nil hub disables all event work.
-func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx context.Context, cancel context.CancelFunc, req RunRequest, inputText string, cb RunCallbacks, hub *EventHub, runHooks *runLifecycle) {
-	defer cancel()
-
-	// 事件收口兜底:早退路径(①/② 失败)从未产生事件,EndRun 是幂等
-	// 空操作;正常路径由 ⑤ 之后的显式 EndRun 先行收口,本 defer 到达时合并缓冲
-	// 已空。次序铁律见显式调用处注释——defer 晚于 finalizeRun(晚于终态落盘),
-	// 不能替代显式调用。
-	if hub != nil {
-		defer hub.EndRun()
-	}
-
-	// ① 每会话 gate:与同步路径(withSession)天然互斥。失败(runCtx 取消,如
-	// 宿主 Close)→ 归还 pending 预留 → 终态化取消 → return(pending/gate/
-	// runSlots/active 释放矩阵:pending 此处归还一次,gate/runSlots 未获取,
-	// active 由 finalizeRun 清)。
-	releaseGate, err := rt.AcquireRun(runCtx)
-	if err != nil {
-		<-m.pending
-		// run.finished{cancelled}(仅 hub 非 nil;execute ① 早退出口)——
-		// 次序铁律:事件先于终态 state 记录(finalizeRun 的 AppendState 会 Close+
-		// 逐出 journal 句柄,journal_store.go 的次序约束),也先于上方 defer 的
-		// EndRun(显式调用,不依赖 defer)。
-		emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{"state": string(RunCancelled)})
-		finalizeRun(rt, run, RunResult{State: RunCancelled, Err: err, Persisted: false}, runHooks)
-
-		return
-	}
-
-	// Publish the read-only history boundary as soon as this Run owns the
-	// gate, even if it is still queued for a global slot. Keep it until all
-	// Run events and terminal state have been published.
-	endHistory := rt.beginHistoryBoundary(hub)
+// execute owns just the selected head. Pending followers hold neither gate nor
+// global execution slot. Terminal journaling and event flushing precede release.
+func (m *SessionManager) execute(rt *SessionRuntime, item *queuedRun) (res RunResult, next *queuedRun, hook func(string)) {
+	run, req, runCtx, inputText, cb, hub, runHooks := item.run, item.req, item.ctx, item.inputText, item.cb, item.hub, item.hooks
+	defer item.cancel()
+	var releaseGate, endHistory func()
+	var slot, started bool
 	defer func() {
-		endHistory()
-		releaseGate()
+		res = normalizeRunResult(res)
+		if !started {
+			<-m.pending
+		}
+		if started {
+			if res.State == RunFailed && res.Err != nil {
+				emitRunEvent(hub, run.ID, session.EventRunError, map[string]any{"err": res.Err.Error()})
+			}
+			emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{"state": string(res.State), "persisted": res.Persisted})
+			if hub != nil {
+				hub.EndRun()
+			}
+		} else {
+			emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{"state": string(res.State), "started": false, "persisted": false})
+		}
+		res = persistRunResult(item.sess, run, res, runHooks)
+		// Handoff and head completion happen while the gate is still held: a
+		// synchronous RecordRun acquiring the gate next must observe the
+		// post-handoff active state, never this finished head.
+		next, hook = m.handoffAfterRun(rt, run, res)
+		if slot {
+			<-m.runSlots
+		}
+		if endHistory != nil {
+			endHistory()
+		}
+		if releaseGate != nil {
+			releaseGate()
+		}
 	}()
 
-	// ② 全局 runSlots:获取次序固定 gate → runSlots(全序无环)。失败(runCtx
-	// 取消,如并发槽被占满时宿主停机)→ 归还 pending → 终态化取消
-	// → defer 清理 history boundary 并释放 gate(runSlots 未获取)。
-	select {
-	case m.runSlots <- struct{}{}:
-	case <-runCtx.Done():
-		<-m.pending
-		// run.finished{cancelled}(同 ① 早退出口的次序铁律)。
-		emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{"state": string(RunCancelled)})
-		finalizeRun(rt, run, RunResult{State: RunCancelled, Err: runCtx.Err(), Persisted: false}, runHooks)
-
+	waitCtx := runCtx
+	if !req.QueueDeadline.IsZero() {
+		var stop context.CancelFunc
+		waitCtx, stop = context.WithDeadline(runCtx, req.QueueDeadline)
+		defer stop()
+	}
+	var err error
+	releaseGate, err = rt.AcquireRun(waitCtx)
+	if err != nil {
+		res = queuedFailure(runCtx, req, err)
 		return
 	}
-	// 注册次序即释放次序(defer LIFO):runSlots 先于 gate 释放——两把「锁」
-	// 释放逆序(runSlots → gate,与获取次序互为逆),无环。
-	defer func() { <-m.runSlots }()
+	endHistory = rt.beginHistoryBoundary(hub)
+	select {
+	case m.runSlots <- struct{}{}:
+		slot = true
+	case <-waitCtx.Done():
+		res = queuedFailure(runCtx, req, waitCtx.Err())
+		return
+	}
+	if err := waitCtx.Err(); err != nil {
+		res = queuedFailure(runCtx, req, err)
+		return
+	}
+	if rt.Retired() || rt.Session() != item.sess {
+		res = RunResult{State: RunCancelled, Err: context.Canceled}
+		return
+	}
+	if reason := rt.ReadOnlyReason(); reason != nil {
+		res = RunResult{State: RunFailed, Err: reason}
+		return
+	}
+	if _, err := rt.DeclaredCWD(); err != nil {
+		res = RunResult{State: RunFailed, Err: err}
+		return
+	}
+	if req.ValidateStart != nil {
+		if err := req.ValidateStart(); err != nil {
+			res = RunResult{State: RunFailed, Err: err}
+			return
+		}
+	}
+	securitySnapshot, err := rt.SecurityState()
+	if err != nil {
+		res = RunResult{State: RunFailed, Err: err}
+		return
+	}
+	req.securitySnapshot = &securitySnapshot
+	req.Config = item.sess.configSnapshot()
+	if err := waitCtx.Err(); err != nil {
+		res = queuedFailure(runCtx, req, err)
+		return
+	}
+	if !req.QueueDeadline.IsZero() && !time.Now().Before(req.QueueDeadline) {
+		res = RunResult{State: RunCancelled, Err: ErrQueueExpired}
+		return
+	}
 
-	// ③ 离开排队:归还 pending 预留令牌(此后不再占用排队面)。
 	<-m.pending
+	started = true
+	if req.ExecutionTimeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(runCtx, req.ExecutionTimeout)
+		defer cancel()
+	}
+	// Approval fallback is bound to the execution context (including timeout).
+	if cb.Decide == nil {
+		cb.Decide = m.approvals.decideFunc(runCtx, item.sess, run, run.SessionID, hub)
+	}
+	cb = teeRunCallbacks(cb, hub, run.ID)
 
-	// ④ 推进 running 并落盘 running 记录(与 RecordRun 同款次序:transition 先
-	// 于 journal;失败 warn 不阻塞)。run.started{state:"running"}(仅 hub
-	// 非 nil)紧随 transition 产出——run 生命周期的起点事件。
+	// Only the selected head owns the hub's implicit RunID.
+	if hub != nil {
+		hub.BeginRun(run.ID)
+	}
 	run.transition(RunRunning)
 	runHooks.Started()
-	started := map[string]any{
-		"state":          string(RunRunning),
-		"input_metadata": req.Input.Metadata,
-	}
+	startedEvent := map[string]any{"state": string(RunRunning), "input_metadata": req.Input.Metadata}
 	if req.PublishInputOnStart {
-		started["input"] = inputText
+		startedEvent["input"] = inputText
 	}
-	emitRunEvent(hub, run.ID, session.EventRunStarted, started)
-	journalRunState(rt.Session(), session.RunStateRecord{
-		Kind:      "state",
-		SessionID: run.SessionID,
-		RunID:     run.ID,
-		State:     string(RunRunning),
-		At:        time.Now(),
-	})
+	emitRunEvent(hub, run.ID, session.EventRunStarted, startedEvent)
+	journalRunState(item.sess, session.RunStateRecord{Kind: "state", SessionID: run.SessionID, RunID: run.ID, State: string(RunRunning), At: time.Now()})
 
 	// Wrap the per-run ToolSource to inject capability-wait observers into proxy tools.
 	// This only applies to background runs; the source must be built fresh per run, since
@@ -311,41 +364,13 @@ func (m *SessionManager) execute(rt *SessionRuntime, run *AgentRun, runCtx conte
 
 	// ai-core may return completed after context cancellation, so runCtx is authoritative:
 	// override canceled results to RunCancelled while preserving Err and Persisted.
-	res, _ := rt.Session().Run(runCtx, req, cb)
+	res, _ = item.sess.Run(runCtx, req, cb)
 	if rerr := runCtx.Err(); rerr != nil {
-		err := res.Err
-		if err == nil {
-			err = rerr
-		}
+		err := errors.Join(rerr, res.Err)
 		res = RunResult{State: RunCancelled, Err: err, Persisted: res.Persisted}
 	}
 
-	// Publish run lifecycle key events between execution and event teardown, before the
-	// terminal state record evicts the run journal. Failures are logged, never fatal.
-	if res.State == RunFailed {
-		runErrMsg := ""
-		if res.Err != nil {
-			runErrMsg = res.Err.Error()
-		}
-		emitRunEvent(hub, run.ID, session.EventRunError, map[string]any{"err": runErrMsg})
-	}
-	emitRunEvent(hub, run.ID, session.EventRunFinished, map[string]any{
-		"state":     string(res.State),
-		"persisted": res.Persisted,
-	})
-
-	// Close the run's event scope before finalization: AppendState evicts the journal handle,
-	// after which flushed deltas would fail with ErrRunExists. The early defer cannot replace
-	// this explicit call; flush failures are logged and do not block finalization.
-	if hub != nil {
-		hub.EndRun()
-	}
-
-	// ⑥ 终态化:finalizeRun 内部先 journal 终态(durable-first)再关闭 done——
-	// 等待者被唤醒时终态记录已持久。
-	finalizeRun(rt, run, res, runHooks)
-
-	// ⑦ runSlots/gate 由 defer 释放(LIFO:runSlots → gate)。
+	return
 }
 
 // teeRunCallbacks maps token, middleware and approval callbacks into hub events, publishing
