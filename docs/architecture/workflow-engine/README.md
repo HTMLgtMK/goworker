@@ -27,6 +27,7 @@ Goworker 是 **Agent-agnostic Workflow Engine**。它负责持久化工作目标
 8. Interaction 是独立领域对象。Review、Approval、UserInput、Selection 都是 Interaction 类型，不是 Task 状态。
 9. Board 是 Feature / Workflow / Task / Execution / Interaction 的只读投影，不维护独立业务状态。
 10. 外部业务事件与 Runtime 技术事件分离；对外事件持久化，SSE 支持断线重连和回放。
+11. 一个 Application Command 通过 Workflow Unit of Work 原子提交状态、PlanRevision 与 WorkflowEvent；Domain Repository 不得自行 commit。
 
 ## 3. 文档导航
 
@@ -34,6 +35,7 @@ Goworker 是 **Agent-agnostic Workflow Engine**。它负责持久化工作目标
 - [Orchestration](./orchestration.md)：Orchestrator Loop、决策契约、Plan Revision、Turn 与 Action 执行。
 - [Runtime 集成](./runtime-integration.md)：Agent / Runtime Registry、Adapter、RuntimeHandle 与恢复策略。
 - [事件与结果](./event-and-result.md)：RuntimeEvent、WorkflowEvent、Result、REST + SSE 与 Webhook。
+- [持久化与事务](./persistence-and-transactions.md)：Unit of Work、原子提交、旧 JSONL Store 边界与恢复要求。
 - [实施计划](./implementation-plan.md)：阶段、依赖、验收标准与迁移策略。
 
 ## 4. 目标架构

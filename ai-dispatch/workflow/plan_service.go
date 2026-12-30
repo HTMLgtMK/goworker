@@ -5,18 +5,17 @@ import (
 	"fmt"
 )
 
-// PlanService coordinates validated plan changes with the repository's
-// transactional compare-and-swap boundary. It does not decide what the new
-// plan should be; that remains an Orchestrator responsibility.
+// PlanService coordinates validated plan changes inside the workflow's unit
+// of work. The plan revision and its business event are committed atomically.
 type PlanService struct {
-	repository PlanRepository
+	unitOfWork WorkflowUnitOfWork
 }
 
-func NewPlanService(repository PlanRepository) (*PlanService, error) {
-	if repository == nil {
-		return nil, fmt.Errorf("workflow: plan repository is required")
+func NewPlanService(unitOfWork WorkflowUnitOfWork) (*PlanService, error) {
+	if unitOfWork == nil {
+		return nil, fmt.Errorf("workflow: unit of work is required")
 	}
-	return &PlanService{repository: repository}, nil
+	return &PlanService{unitOfWork: unitOfWork}, nil
 }
 
 func (s *PlanService) ApplyChange(
@@ -30,45 +29,63 @@ func (s *PlanService) ApplyChange(
 		return PlanRevision{}, fmt.Errorf("workflow: workflow id is required")
 	}
 
-	state, err := s.repository.LoadPlanState(ctx, workflowID)
-	if err != nil {
-		return PlanRevision{}, err
-	}
-	if state.Current.WorkflowID != workflowID {
-		return PlanRevision{}, fmt.Errorf("workflow: repository returned plan for %q while loading %q", state.Current.WorkflowID, workflowID)
-	}
-	if state.Current.Revision != expectedRevision {
-		return PlanRevision{}, fmt.Errorf("%w: expected %d, current %d", ErrPlanRevisionConflict, expectedRevision, state.Current.Revision)
-	}
-
-	statuses := make(map[string]TaskStatus, len(state.TaskStates))
-	for id, taskState := range state.TaskStates {
-		statuses[id] = taskState.Status
-	}
-	next, err := ApplyPlanChange(state.Current, expectedRevision, change, statuses, turnID)
-	if err != nil {
-		return PlanRevision{}, err
-	}
-
-	guardedIDs := planMutationGuardedTaskIDs(state.Current.Plan, change)
-	expectedVersions := make(map[string]int64, len(guardedIDs))
-	for _, id := range guardedIDs {
-		taskState, exists := state.TaskStates[id]
-		if !exists {
-			// Newly-added tasks do not have a persisted Task row yet. Existing
-			// tasks must have been included in the consistent PlanState read.
-			if containsTaskSpec(state.Current.Plan.Tasks, id) {
-				return PlanRevision{}, fmt.Errorf("workflow: missing state snapshot for task %q", id)
-			}
-			continue
+	var committed PlanRevision
+	err := s.unitOfWork.WithinWorkflowTransaction(ctx, workflowID, func(tx WorkflowTx) error {
+		state, err := tx.LoadPlanState(ctx)
+		if err != nil {
+			return err
 		}
-		expectedVersions[id] = taskState.Version
-	}
+		if state.Current.WorkflowID != workflowID {
+			return fmt.Errorf("workflow: transaction returned plan for %q while loading %q", state.Current.WorkflowID, workflowID)
+		}
+		if state.Current.Revision != expectedRevision {
+			return fmt.Errorf("%w: expected %d, current %d", ErrPlanRevisionConflict, expectedRevision, state.Current.Revision)
+		}
 
-	if err := s.repository.CommitPlanRevision(ctx, workflowID, expectedRevision, expectedVersions, next); err != nil {
+		statuses := make(map[string]TaskStatus, len(state.TaskStates))
+		for id, taskState := range state.TaskStates {
+			statuses[id] = taskState.Status
+		}
+		next, err := ApplyPlanChange(state.Current, expectedRevision, change, statuses, turnID)
+		if err != nil {
+			return err
+		}
+
+		guardedIDs := planMutationGuardedTaskIDs(state.Current.Plan, change)
+		expectedVersions := make(map[string]int64, len(guardedIDs))
+		for _, id := range guardedIDs {
+			taskState, exists := state.TaskStates[id]
+			if !exists {
+				// Newly-added tasks do not have a persisted Task row yet. Existing
+				// tasks must be present in the consistent transaction snapshot.
+				if containsTaskSpec(state.Current.Plan.Tasks, id) {
+					return fmt.Errorf("workflow: missing state snapshot for task %q", id)
+				}
+				continue
+			}
+			expectedVersions[id] = taskState.Version
+		}
+
+		if err := tx.CommitPlanRevision(ctx, expectedRevision, expectedVersions, next); err != nil {
+			return err
+		}
+		event := WorkflowEvent{
+			ID:           fmt.Sprintf("plan-revision:%s:%d", workflowID, next.Revision),
+			Type:         EventPlanRevised,
+			WorkflowID:   workflowID,
+			PlanRevision: next.Revision,
+			OccurredAt:   next.CreatedAt,
+		}
+		if err := tx.AppendWorkflowEvents(ctx, event); err != nil {
+			return err
+		}
+		committed = next
+		return nil
+	})
+	if err != nil {
 		return PlanRevision{}, err
 	}
-	return next, nil
+	return committed, nil
 }
 
 func planMutationGuardedTaskIDs(current WorkflowPlan, change PlanChangeSet) []string {

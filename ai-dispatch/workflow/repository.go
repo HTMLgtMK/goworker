@@ -1,9 +1,6 @@
 package workflow
 
-import (
-	"context"
-	"errors"
-)
+import "errors"
 
 var (
 	ErrWorkflowNotFound  = errors.New("workflow: workflow not found")
@@ -24,23 +21,4 @@ type TaskStateSnapshot struct {
 type PlanState struct {
 	Current    PlanRevision
 	TaskStates map[string]TaskStateSnapshot
-}
-
-// PlanRepository is the persistence boundary required by PlanService.
-type PlanRepository interface {
-	LoadPlanState(ctx context.Context, workflowID string) (PlanState, error)
-
-	// CommitPlanRevision must atomically:
-	//   - compare the current plan revision with expectedRevision;
-	//   - compare versions of every task in expectedTaskVersions;
-	//   - persist revision as the next immutable revision;
-	//   - advance the workflow's current plan revision.
-	// It must return ErrPlanRevisionConflict or ErrTaskStateConflict on CAS failure.
-	CommitPlanRevision(
-		ctx context.Context,
-		workflowID string,
-		expectedRevision int64,
-		expectedTaskVersions map[string]int64,
-		revision PlanRevision,
-	) error
 }

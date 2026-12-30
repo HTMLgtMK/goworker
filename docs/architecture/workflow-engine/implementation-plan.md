@@ -17,7 +17,7 @@
 ### Phase 1 — Domain Foundation
 
 - 建立 Feature、Workflow、WorkflowPlan / PlanRevision、Task、Execution、Interaction、Result 的领域类型。
-- 引入 Repository / Unit-of-Work 边界和版本控制；先兼容旧 Task Store 的读取迁移。
+- 引入 Workflow Unit-of-Work 边界和版本控制；先兼容旧 Task Store 的读取迁移。
 - 实现 PlanValidator：DAG 无环、依赖存在、修改运行态约束。
 - 验收：状态机、Plan Revision、动态增删 Task / 依赖的单元测试完整；旧数据可读或有显式迁移工具。
 
@@ -85,7 +85,7 @@
 ## 5. 当前实施状态
 
 - [x] Phase 0：Architecture Baseline 文档。
-- [ ] Phase 1：Domain Foundation（进行中：已新增基础领域类型、Plan Validator / Revision 变更、PlanRepository CAS 契约、PlanService、OrchestrationTurn / WorkflowAction / WorkflowEvent 契约；尚无生产 Repository 实现、Unit-of-Work 和旧数据迁移）。
+- [ ] Phase 1：Domain Foundation（进行中：已新增基础领域类型、Plan Validator / Revision 变更、Workflow Unit-of-Work 契约、PlanService 原子提交 PlanRevision + WorkflowEvent、OrchestrationTurn / WorkflowAction / WorkflowEvent 契约；尚无生产持久化实现和旧数据迁移）。
 - [ ] Phase 2：Runtime Abstraction。
 - [ ] Phase 3：Execution Lifecycle & Event Ingestion。
 - [ ] Phase 4：Orchestration Engine。
