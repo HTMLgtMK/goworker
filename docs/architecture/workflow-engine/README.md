@@ -28,6 +28,7 @@ Goworker 是 **Agent-agnostic Workflow Engine**。它负责持久化工作目标
 9. Board 是 Feature / Workflow / Task / Execution / Interaction 的只读投影，不维护独立业务状态。
 10. 外部业务事件与 Runtime 技术事件分离；对外事件持久化，SSE 支持断线重连和回放。
 11. 一个 Application Command 通过 Workflow Unit of Work 原子提交状态、PlanRevision 与 WorkflowEvent；Domain Repository 不得自行 commit。
+12. Workflow 存储面向 daemon 多进程并发；生产实现采用 PostgreSQL 行锁、CAS、事务性 Outbox 和持久化事件回放。
 
 ## 3. 文档导航
 

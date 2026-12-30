@@ -84,11 +84,11 @@
 
 ## 5. 当前实施状态
 
-- [x] Phase 0：Architecture Baseline 文档。
-- [ ] Phase 1：Domain Foundation（进行中：已新增基础领域类型、Plan Validator / Revision 变更、Workflow Unit-of-Work 契约、PlanService 原子提交 PlanRevision + WorkflowEvent、OrchestrationTurn / WorkflowAction / WorkflowEvent 契约；尚无生产持久化实现和旧数据迁移）。
+- [x] Phase 0：Architecture Baseline。
+- [ ] Phase 1：Domain Foundation（领域模型、Plan Validator、动态 PlanRevision、UoW 契约已完成；PostgreSQL 持久化骨架已落地，包括 schema、Feature / Workflow 初始化、状态转换、Revision 历史、WorkflowEvent / Outbox、事件回放、Execution 恢复扫描和带 lease 的 OrchestrationTurn 恢复和 Action 幂等记录。仍缺 daemon Driver 注册、真实 PostgreSQL 集成测试、完整实体 Repository 和旧数据迁移）。
 - [ ] Phase 2：Runtime Abstraction。
 - [ ] Phase 3：Execution Lifecycle & Event Ingestion。
 - [ ] Phase 4：Orchestration Engine。
 - [ ] Phase 5：Interaction & Delivery。
-- [ ] Phase 6：Workflow Events & REST + SSE。
+- [ ] Phase 6：Workflow Events & REST + SSE（持久化事件、Outbox 和回放查询基础已落地；Publisher daemon 生命周期、REST/SSE handler 和权限控制未完成）。
 - [ ] Phase 7：Board Projection & Migration。
