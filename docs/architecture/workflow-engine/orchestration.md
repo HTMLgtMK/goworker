@@ -33,8 +33,9 @@ type Orchestrator interface {
 }
 
 type OrchestrationDecision struct {
-    Actions []WorkflowAction
-    Reason  string // 可审计的决策摘要，不保存模型内部思维链
+    Actions       []WorkflowAction
+    Reason        string // 可审计的决策摘要，不保存模型内部思维链
+    PolicyVersion string
 }
 ```
 
@@ -42,17 +43,16 @@ type OrchestrationDecision struct {
 
 `WorkflowAction` 初始动作集合：
 
-- `CreateTask`
-- `UpdateTask`
-- `RemoveTask`（语义上是受约束的弃用/取消，不抹除历史）
-- `AddDependency`, `RemoveDependency`, `UpdateDependency`
+- `ChangePlan`：通过 `PlanChangeSet` 新增 / 更新 / 删除 Task，新增 / 删除依赖。
 - `DispatchTask`
 - `RetryExecution`, `ResumeExecution`
 - `CompleteTask`, `FailTask`
 - `RequestInteraction`
 - `DeliverArtifact`
-- `CompleteWorkflow`, `FailWorkflow`, `CancelWorkflow`
+- `CompleteWorkflow`, `FailWorkflow`
 - `Wait`
+
+每个 Action 必须包含唯一 ID 和 IdempotencyKey。`ValidateDecision` 负责校验 Action envelope；权限、当前状态、并发和资源限制由对应 Command Handler 再次校验。
 
 一个 Decision 可以包含多个可并行执行的 Action。Action 执行器需要处理依赖顺序、原子边界和部分失败，不应把任意 Action 数组视为一个无条件事务。
 
@@ -63,10 +63,12 @@ Orchestrator 可以根据执行结果动态增删 Task、调整依赖。修改�
 Plan 更新流程：
 
 1. Orchestrator 在 Revision N 的上下文中产生 PlanChangeSet。
-2. ActionExecutor 提交 `ExpectedRevision=N`。
-3. PlanValidator 校验 Task 引用、DAG 无环、运行态约束、权限和策略。
-4. Workflow Store 以乐观锁提交 Revision N+1。
-5. 发布 `workflow.plan.updated`，后续决策观察新版本。
+2. PlanService 读取同一一致性快照中的 Plan 与 Task 状态。
+3. PlanValidator 校验 Task 引用、DAG 无环和运行态约束。
+4. Repository 原子比较 Plan Revision 与受影响 Task Version，提交 Revision N+1。
+5. 发布 `workflow.plan_revised`，后续决策观察新版本。
+
+删除前置 Task 时，如果其下游依赖 Task 已经开始，必须拒绝修改；不能通过删除依赖边改变正在执行 Task 的既定前置条件。对受影响 Task 的版本也必须做 CAS，避免读取后状态变化造成竞态。
 
 并发冲突时不得静默覆盖；Orchestrator 必须重新 Observe 后再决策。
 
@@ -78,7 +80,8 @@ Plan 更新流程：
 
 - `ID`, `WorkflowID`, `Revision`
 - `TriggerEventID`
-- `Status`：`Pending`, `Running`, `Decided`, `Applying`, `Completed`, `Failed`
+- `Status`：`Pending`, `Running`, `Completed`, `Failed`
+- 观察到的 Workflow Version 与 Plan Revision
 - Decision 摘要与 Action 列表
 - Policy / Orchestrator 版本、时间与错误
 

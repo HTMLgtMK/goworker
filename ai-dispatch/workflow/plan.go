@@ -28,6 +28,10 @@ func ApplyPlanChange(current PlanRevision, expectedRevision int64, change PlanCh
 		return PlanRevision{}, fmt.Errorf("%w: expected %d, current %d", ErrPlanRevisionConflict, expectedRevision, current.Revision)
 	}
 	plan := clonePlan(current.Plan)
+	statuses := make(map[string]TaskStatus, len(taskStates)+len(change.AddTasks))
+	for id, status := range taskStates {
+		statuses[id] = status
+	}
 	tasks := make(map[string]TaskSpec, len(plan.Tasks))
 	for _, spec := range plan.Tasks {
 		tasks[spec.ID] = spec
@@ -41,6 +45,7 @@ func ApplyPlanChange(current PlanRevision, expectedRevision int64, change PlanCh
 			return PlanRevision{}, fmt.Errorf("%w: task %q already exists", ErrInvalidPlan, spec.ID)
 		}
 		tasks[spec.ID] = cloneTaskSpec(spec)
+		statuses[spec.ID] = TaskPending
 	}
 	updated := make(map[string]struct{}, len(change.UpdateTasks))
 	for _, spec := range change.UpdateTasks {
@@ -53,23 +58,43 @@ func ApplyPlanChange(current PlanRevision, expectedRevision int64, change PlanCh
 		if _, duplicate := updated[spec.ID]; duplicate {
 			return PlanRevision{}, fmt.Errorf("%w: task %q updated more than once", ErrInvalidPlan, spec.ID)
 		}
+		for _, removedID := range change.RemoveTaskIDs {
+			if removedID == spec.ID {
+				return PlanRevision{}, fmt.Errorf("%w: task %q cannot be updated and removed in one revision", ErrInvalidPlan, spec.ID)
+			}
+		}
 		updated[spec.ID] = struct{}{}
-		if taskStates[spec.ID] != TaskPending {
+		if statuses[spec.ID] != TaskPending {
 			return PlanRevision{}, fmt.Errorf("%w: started task %q cannot be modified in the plan", ErrTaskAlreadyStarted, spec.ID)
 		}
 		tasks[spec.ID] = cloneTaskSpec(spec)
 	}
+	removed := make(map[string]struct{}, len(change.RemoveTaskIDs))
 	for _, id := range change.RemoveTaskIDs {
 		if _, exists := tasks[id]; !exists {
 			return PlanRevision{}, fmt.Errorf("%w: task %q does not exist", ErrInvalidPlan, id)
 		}
-		if taskStates[id] != TaskPending {
-			return PlanRevision{}, fmt.Errorf("%w: %s (%s)", ErrTaskAlreadyStarted, id, taskStates[id])
+		if _, duplicate := removed[id]; duplicate {
+			return PlanRevision{}, fmt.Errorf("%w: task %q removed more than once", ErrInvalidPlan, id)
+		}
+		removed[id] = struct{}{}
+		if statuses[id] != TaskPending {
+			return PlanRevision{}, fmt.Errorf("%w: %s (%s)", ErrTaskAlreadyStarted, id, statuses[id])
+		}
+		// Removing a prerequisite also changes the plan of its dependents. Do
+		// not silently rewrite a task that has already started.
+		for _, edge := range plan.Dependencies {
+			if edge.DependsOnTaskID == id && statuses[edge.TaskID] != TaskPending {
+				return PlanRevision{}, fmt.Errorf("%w: dependent task %q is already %s", ErrTaskAlreadyStarted, edge.TaskID, statuses[edge.TaskID])
+			}
 		}
 		delete(tasks, id)
 		plan.Dependencies = removeTaskEdges(plan.Dependencies, id)
 	}
 	for _, edge := range change.RemoveDependencies {
+		if statuses[edge.TaskID] != TaskPending {
+			return PlanRevision{}, fmt.Errorf("%w: dependency owner task %q is already %s", ErrTaskAlreadyStarted, edge.TaskID, statuses[edge.TaskID])
+		}
 		var found bool
 		plan.Dependencies, found = removeEdge(plan.Dependencies, edge)
 		if !found {
@@ -77,6 +102,9 @@ func ApplyPlanChange(current PlanRevision, expectedRevision int64, change PlanCh
 		}
 	}
 	for _, edge := range change.AddDependencies {
+		if statuses[edge.TaskID] != TaskPending {
+			return PlanRevision{}, fmt.Errorf("%w: dependency owner task %q is already %s", ErrTaskAlreadyStarted, edge.TaskID, statuses[edge.TaskID])
+		}
 		plan.Dependencies = append(plan.Dependencies, edge)
 	}
 

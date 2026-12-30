@@ -85,7 +85,7 @@
 ## 5. 当前实施状态
 
 - [x] Phase 0：Architecture Baseline 文档。
-- [ ] Phase 1：Domain Foundation（进行中：已新增基础领域类型与纯函数 Plan Validator / Revision 变更；Repository、持久化与迁移尚未完成）。
+- [ ] Phase 1：Domain Foundation（进行中：已新增基础领域类型、Plan Validator / Revision 变更、PlanRepository CAS 契约、PlanService、OrchestrationTurn / WorkflowAction / WorkflowEvent 契约；尚无生产 Repository 实现、Unit-of-Work 和旧数据迁移）。
 - [ ] Phase 2：Runtime Abstraction。
 - [ ] Phase 3：Execution Lifecycle & Event Ingestion。
 - [ ] Phase 4：Orchestration Engine。

@@ -75,3 +75,17 @@ func TestValidatePlanRejectsUnknownCompletionTask(t *testing.T) {
 		t.Fatalf("expected invalid plan, got %v", err)
 	}
 }
+
+func TestApplyPlanChangeCanAddTaskWithDependencyInSameRevision(t *testing.T) {
+	current := PlanRevision{WorkflowID: "wf-1", Revision: 1, Plan: WorkflowPlan{Tasks: []TaskSpec{{ID: "a"}}}}
+	next, err := ApplyPlanChange(current, 1, PlanChangeSet{
+		AddTasks:        []TaskSpec{{ID: "b"}},
+		AddDependencies: []TaskDependency{{TaskID: "b", DependsOnTaskID: "a"}},
+	}, map[string]TaskStatus{"a": TaskPending}, "turn-6")
+	if err != nil {
+		t.Fatalf("ApplyPlanChange: %v", err)
+	}
+	if len(next.Plan.Tasks) != 2 || len(next.Plan.Dependencies) != 1 {
+		t.Fatalf("unexpected plan: %#v", next.Plan)
+	}
+}
