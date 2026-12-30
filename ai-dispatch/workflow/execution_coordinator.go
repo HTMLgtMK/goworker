@@ -219,24 +219,48 @@ func (c *ExecutionCoordinator) InspectExecutions(ctx context.Context, executions
 			continue
 		}
 		recommendation := "wait_for_runtime"
-		if execution.Status == ExecutionSuspended && inspection.Known {
-			recommendation = "resume_if_supported"
-		} else if !inspection.Known || inspection.OutcomeUnknown {
-			recommendation = "do_not_duplicate_unknown_start"
-		} else if inspection.Running {
-			recommendation = "reattach_and_wait"
-		} else if execution.Status == ExecutionRunning && inspection.Known {
-			recommendation = "resume_if_supported"
+		// Terminal facts take precedence over uncertainty flags: adapters may
+		// know the outcome even when the transport/session itself is ambiguous.
+		if inspection.Failure != nil {
+			recommendation = "apply_failure_policy"
 		} else if inspection.Result != nil {
 			recommendation = "persist_runtime_result"
-		} else if inspection.Failure != nil {
-			recommendation = "apply_failure_policy"
+		} else if inspection.ManualReviewRequired {
+			recommendation = "manual_review_outcome_unknown"
+		} else if inspection.Running {
+			recommendation = "reattach_and_wait"
+		} else if !inspection.Known || inspection.OutcomeUnknown {
+			recommendation = "do_not_duplicate_unknown_start"
 		} else if execution.Status == ExecutionSuspended {
 			recommendation = "resume_if_supported"
+		} else if execution.Status == ExecutionRunning {
+			recommendation = "wait_for_runtime"
 		}
 		result = append(result, RecoveryCandidate{Execution: execution, Runtime: inspection, Recommendation: recommendation})
 	}
 	return result, nil
+}
+
+// ApplyInspectedOutcome commits a terminal outcome discovered during Runtime
+// inspection through the same durable outcome path used by live Runtime events.
+func (c *ExecutionCoordinator) ApplyInspectedOutcome(ctx context.Context, candidate RecoveryCandidate) (Execution, error) {
+	if c.Outcomes == nil || c.NewID == nil {
+		return Execution{}, errors.New("workflow: execution outcome repository and id generator are required")
+	}
+	status := ExecutionSucceeded
+	result := candidate.Runtime.Result
+	failure := candidate.Runtime.Failure
+	if failure != nil {
+		status = ExecutionFailed
+		result = nil
+	} else if result == nil {
+		return Execution{}, errors.New("workflow: inspected execution has no terminal outcome")
+	}
+	eventID, err := c.NewID()
+	if err != nil {
+		return Execution{}, err
+	}
+	return c.Outcomes.FinishExecution(ctx, candidate.Execution.WorkflowID, candidate.Execution.TaskID, candidate.Execution.ID, candidate.Execution.Version, status, result, failure, eventID, candidate.Execution.ID)
 }
 
 func (c *ExecutionCoordinator) Resume(ctx context.Context, workflowID string, execution Execution) (Execution, error) {

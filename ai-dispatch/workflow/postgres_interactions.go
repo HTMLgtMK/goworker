@@ -99,6 +99,22 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 		if err := appendWorkflowEventTx(ctx, tx, interaction.WorkflowID, WorkflowEvent{ID: "interaction-waiting:" + interaction.ID, Type: EventWorkflowStatusChanged, FeatureID: featureID, WorkflowID: interaction.WorkflowID, PlanRevision: revision, OccurredAt: wf.UpdatedAt, Data: statusData}); err != nil {
 			return Interaction{}, err
 		}
+	} else {
+		// Interaction changes are part of the orchestration snapshot even when
+		// the Workflow is already Waiting. Bump Workflow.Version transactionally.
+		var wf Workflow
+		if err := json.Unmarshal(workflowPayload, &wf); err != nil {
+			return Interaction{}, err
+		}
+		wf.Version = workflowVersion + 1
+		wf.UpdatedAt = time.Now().UTC()
+		updatedWorkflow, err := json.Marshal(wf)
+		if err != nil {
+			return Interaction{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET version=$1,updated_at=$2,payload_json=$3::jsonb WHERE id=$4 AND version=$5`, wf.Version, wf.UpdatedAt, string(updatedWorkflow), interaction.WorkflowID, workflowVersion); err != nil {
+			return Interaction{}, err
+		}
 	}
 	if interaction.Status == "" {
 		interaction.Status = InteractionPending
@@ -174,6 +190,11 @@ func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID,
 	if err := appendWorkflowEventTx(ctx, tx, workflowID, WorkflowEvent{ID: eventID, Type: EventInteractionResolved, FeatureID: featureID, WorkflowID: workflowID, TaskID: interaction.TaskID, ExecutionID: interaction.ExecutionID, InteractionID: interaction.ID, CausationID: causationID, PlanRevision: revision, OccurredAt: now, Data: data}); err != nil {
 		return Interaction{}, err
 	}
+	if interaction.Request["kind"] == "execution_recovery" {
+		if err := applyRecoveryInteractionResolutionTx(ctx, tx, workflowID, interaction, response, featureID, revision, now); err != nil {
+			return Interaction{}, err
+		}
+	}
 	var pending bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_interactions WHERE workflow_id=$1 AND status='pending')`, workflowID).Scan(&pending); err != nil {
 		return Interaction{}, err
@@ -197,6 +218,22 @@ func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID,
 		if err := appendWorkflowEventTx(ctx, tx, workflowID, WorkflowEvent{ID: "interaction-resumed:" + interaction.ID, Type: EventWorkflowStatusChanged, FeatureID: featureID, WorkflowID: workflowID, PlanRevision: revision, OccurredAt: now, Data: statusData}); err != nil {
 			return Interaction{}, err
 		}
+	} else {
+		// Resolving one of several pending interactions still changes the input
+		// observed by orchestration, so it must invalidate in-flight Turns.
+		var wf Workflow
+		if err := json.Unmarshal(workflowPayload, &wf); err != nil {
+			return Interaction{}, err
+		}
+		wf.Version = workflowVersion + 1
+		wf.UpdatedAt = now
+		updatedWorkflow, err := json.Marshal(wf)
+		if err != nil {
+			return Interaction{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET version=$1,updated_at=$2,payload_json=$3::jsonb WHERE id=$4 AND version=$5`, wf.Version, now, string(updatedWorkflow), workflowID, workflowVersion); err != nil {
+			return Interaction{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Interaction{}, err
@@ -205,3 +242,62 @@ func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID,
 }
 
 var _ InteractionCommandRepository = (*PostgresUnitOfWork)(nil)
+
+// applyRecoveryInteractionResolutionTx turns an explicit HITL decision into a
+// durable Execution outcome in the same transaction as resolving the gate.
+// No automatic retry is performed: retry authorization becomes a retryable
+// failure, which is then handled by the normal Workflow failure policy.
+func applyRecoveryInteractionResolutionTx(ctx context.Context, tx *sql.Tx, workflowID string, interaction Interaction, response map[string]any, featureID string, revision int64, now time.Time) error {
+	choice, _ := response["choice"].(string)
+	var next ExecutionStatus
+	var resultValue *ExecutionResult
+	var failure *Failure
+	switch choice {
+	case "confirm_completed":
+		next = ExecutionSucceeded
+		resultValue = &ExecutionResult{Summary: "Completion manually confirmed during recovery", Output: map[string]any{"recovery_resolution": "human_confirmed"}}
+	case "authorize_retry":
+		next = ExecutionFailed
+		failure = &Failure{Class: "recovery", Code: "retry_authorized", Message: "A human verified that the previous prompt did not execute and authorized retry", Retryable: true}
+	default:
+		return errors.New("workflow: recovery interaction requires choice confirm_completed or authorize_retry")
+	}
+	var current string
+	var version int64
+	var payload []byte
+	err := tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3 FOR UPDATE`, workflowID, interaction.TaskID, interaction.ExecutionID).Scan(&current, &version, &payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrExecutionNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if err := ValidateExecutionTransition(ExecutionStatus(current), next); err != nil {
+		return fmt.Errorf("workflow: recovery decision cannot transition execution from %s to %s: %w", current, next, err)
+	}
+	var execution Execution
+	if err := json.Unmarshal(payload, &execution); err != nil {
+		return err
+	}
+	execution.Status = next
+	execution.Version = version + 1
+	execution.Result = resultValue
+	execution.Failure = failure
+	execution.FinishedAt = &now
+	if resultValue != nil {
+		resultValue.FinishedAt = &now
+	}
+	updated, err := json.Marshal(execution)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,finished_at=$3,payload_json=$4::jsonb WHERE workflow_id=$5 AND task_id=$6 AND id=$7 AND version=$8`, string(next), execution.Version, now, string(updated), workflowID, interaction.TaskID, interaction.ExecutionID, version); err != nil {
+		return err
+	}
+	eventType := EventExecutionCompleted
+	if next == ExecutionFailed {
+		eventType = EventExecutionFailed
+	}
+	data, _ := json.Marshal(map[string]any{"status": next, "result": resultValue, "failure": failure, "version": execution.Version, "recovery_interaction_id": interaction.ID})
+	return appendWorkflowEventTx(ctx, tx, workflowID, WorkflowEvent{ID: "recovery-outcome:" + interaction.ID, Type: eventType, FeatureID: featureID, WorkflowID: workflowID, TaskID: interaction.TaskID, ExecutionID: interaction.ExecutionID, InteractionID: interaction.ID, CausationID: interaction.ID, PlanRevision: revision, OccurredAt: now, Data: data})
+}

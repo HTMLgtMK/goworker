@@ -368,7 +368,7 @@ func (r *Runtime) Inspect(ctx context.Context, execution workflow.Execution, han
 		return workflow.RuntimeInspection{Known: true, Running: running, Handle: handle}, nil
 	}
 	if handle.ExternalSessionID == "" {
-		return workflow.RuntimeInspection{Known: false, OutcomeUnknown: true, Handle: handle}, nil
+		return workflow.RuntimeInspection{Known: false, OutcomeUnknown: true, ManualReviewRequired: true, Reason: "no external ACP session handle was durably recorded; runtime start may have created a session", Handle: handle}, nil
 	}
 	client, err := r.open(ctx)
 	if err != nil {
@@ -383,18 +383,31 @@ func (r *Runtime) Inspect(ctx context.Context, execution workflow.Execution, han
 		_ = client.Close()
 		return workflow.RuntimeInspection{}, err
 	}
-	found := false
-	for _, item := range listed.Sessions {
-		if item.SessionID == handle.ExternalSessionID {
-			found = true
+	var matched *protocol.SessionInfo
+	for i := range listed.Sessions {
+		if listed.Sessions[i].SessionID == handle.ExternalSessionID {
+			matched = &listed.Sessions[i]
 			break
 		}
 	}
 	_ = client.Close()
-	if !found {
-		return workflow.RuntimeInspection{Known: false, Handle: handle}, nil
+	if matched == nil {
+		return workflow.RuntimeInspection{Known: false, OutcomeUnknown: true, ManualReviewRequired: true, Reason: "ACP session is missing; prompt submission outcome cannot be established", Handle: handle}, nil
 	}
-	return workflow.RuntimeInspection{Known: true, OutcomeUnknown: true, Handle: handle}, nil
+	switch matched.State {
+	case "active":
+		// ACP reports an active prompt. Do not submit another prompt. This
+		// adapter cannot reattach to the in-flight prompt stream after restart,
+		// so recovery surfaces a HITL gate rather than silently waiting forever.
+		return workflow.RuntimeInspection{Known: true, Running: true, ManualReviewRequired: true, Reason: "ACP session reports an active prompt, but this daemon cannot reattach to its in-flight prompt stream", Handle: handle}, nil
+	case "idle":
+		// Idle cannot distinguish a prompt that completed while the daemon was
+		// down from the crash window before session/prompt was sent. Replaying
+		// could duplicate external side effects, so require explicit HITL.
+		return workflow.RuntimeInspection{Known: true, OutcomeUnknown: true, ManualReviewRequired: true, Reason: "ACP session is idle; prompt may have completed or may never have been submitted", Handle: handle}, nil
+	default:
+		return workflow.RuntimeInspection{Known: true, OutcomeUnknown: true, ManualReviewRequired: true, Reason: "ACP session state is not sufficient to determine prompt outcome", Handle: handle}, nil
+	}
 }
 func (r *Runtime) Close() error {
 	r.mu.Lock()

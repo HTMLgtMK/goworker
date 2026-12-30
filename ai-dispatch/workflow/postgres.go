@@ -42,6 +42,9 @@ var workflowSchemaV7 string
 //go:embed migrations/008_execution_recovery_leases.sql
 var workflowSchemaV8 string
 
+//go:embed migrations/009_execution_recovery_fairness.sql
+var workflowSchemaV9 string
+
 type PostgresUnitOfWork struct {
 	db *sql.DB
 }

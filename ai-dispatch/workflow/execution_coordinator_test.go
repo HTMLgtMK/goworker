@@ -75,3 +75,101 @@ func TestExecutionCoordinatorMarksStartUnknownWhenContextIsCanceled(t *testing.T
 		t.Fatalf("expected canceled persisted transition to ignore cancellation, got %v", store.lastCtxErr)
 	}
 }
+
+type inspectedRuntime struct {
+	testRuntime
+	inspection RuntimeInspection
+}
+
+func (r inspectedRuntime) Inspect(context.Context, Execution, RuntimeHandle) (RuntimeInspection, error) {
+	return r.inspection, nil
+}
+
+func TestInspectExecutionsPersistsKnownTerminalOutcomeBeforeUnknownFlag(t *testing.T) {
+	registry := NewRuntimeRegistry()
+	if err := registry.Register(inspectedRuntime{
+		testRuntime: testRuntime{id: "runtime-a"},
+		inspection:  RuntimeInspection{Known: true, OutcomeUnknown: true, Result: &ExecutionResult{Summary: "done"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator := &ExecutionCoordinator{Runtimes: registry}
+	candidates, err := coordinator.InspectExecutions(context.Background(), []Execution{{ID: "exec-1", RuntimeID: "runtime-a", Status: ExecutionRunning}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].Recommendation != "persist_runtime_result" {
+		t.Fatalf("known terminal result must win over OutcomeUnknown: %+v", candidates)
+	}
+}
+
+func TestInspectExecutionsSurfacesAmbiguousPromptForManualReview(t *testing.T) {
+	registry := NewRuntimeRegistry()
+	if err := registry.Register(inspectedRuntime{
+		testRuntime: testRuntime{id: "runtime-a"},
+		inspection:  RuntimeInspection{Known: true, OutcomeUnknown: true, ManualReviewRequired: true, Reason: "idle session"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator := &ExecutionCoordinator{Runtimes: registry}
+	candidates, err := coordinator.InspectExecutions(context.Background(), []Execution{{ID: "exec-1", RuntimeID: "runtime-a", Status: ExecutionRunning}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].Recommendation != "manual_review_outcome_unknown" {
+		t.Fatalf("ambiguous prompt must require manual review: %+v", candidates)
+	}
+}
+
+type coordinatorOutcomeStub struct {
+	ExecutionOutcomeRepository
+	status  ExecutionStatus
+	result  *ExecutionResult
+	failure *Failure
+}
+
+func (s *coordinatorOutcomeStub) FinishExecution(_ context.Context, workflowID, taskID, executionID string, expectedVersion int64, status ExecutionStatus, result *ExecutionResult, failure *Failure, eventID, causationID string) (Execution, error) {
+	s.status, s.result, s.failure = status, result, failure
+	return Execution{ID: executionID, WorkflowID: workflowID, TaskID: taskID, Status: status, Version: expectedVersion + 1}, nil
+}
+
+func TestApplyInspectedOutcomePersistsTerminalResult(t *testing.T) {
+	outcomes := &coordinatorOutcomeStub{}
+	coordinator := &ExecutionCoordinator{
+		Outcomes: outcomes,
+		NewID:    func() (string, error) { return "recovery-event", nil },
+	}
+	result := &ExecutionResult{Summary: "runtime completed"}
+	got, err := coordinator.ApplyInspectedOutcome(context.Background(), RecoveryCandidate{
+		Execution: Execution{ID: "exec-1", WorkflowID: "wf", TaskID: "task-1", Version: 7},
+		Runtime:   RuntimeInspection{Result: result},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcomes.status != ExecutionSucceeded || outcomes.result != result || outcomes.failure != nil {
+		t.Fatalf("unexpected persisted outcome: status=%s result=%+v failure=%+v", outcomes.status, outcomes.result, outcomes.failure)
+	}
+	if got.Status != ExecutionSucceeded || got.Version != 8 {
+		t.Fatalf("unexpected returned execution: %+v", got)
+	}
+}
+
+func TestApplyInspectedOutcomePersistsFailure(t *testing.T) {
+	outcomes := &coordinatorOutcomeStub{}
+	coordinator := &ExecutionCoordinator{
+		Outcomes: outcomes,
+		NewID:    func() (string, error) { return "recovery-event", nil },
+	}
+	failure := &Failure{Class: "runtime", Code: "failed", Retryable: true}
+	_, err := coordinator.ApplyInspectedOutcome(context.Background(), RecoveryCandidate{
+		Execution: Execution{ID: "exec-1", WorkflowID: "wf", TaskID: "task-1", Version: 7},
+		Runtime:   RuntimeInspection{Failure: failure, OutcomeUnknown: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcomes.status != ExecutionFailed || outcomes.failure != failure || outcomes.result != nil {
+		t.Fatalf("unexpected persisted failure: status=%s result=%+v failure=%+v", outcomes.status, outcomes.result, outcomes.failure)
+	}
+}

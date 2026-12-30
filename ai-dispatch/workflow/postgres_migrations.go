@@ -24,7 +24,7 @@ func (u *PostgresUnitOfWork) Migrate(ctx context.Context) error {
 	migrations := []struct {
 		version int
 		schema  string
-	}{{1, workflowSchemaV1}, {2, workflowSchemaV2}, {3, workflowSchemaV3}, {4, workflowSchemaV4}, {5, workflowSchemaV5}, {6, workflowSchemaV6}, {7, workflowSchemaV7}, {8, workflowSchemaV8}}
+	}{{1, workflowSchemaV1}, {2, workflowSchemaV2}, {3, workflowSchemaV3}, {4, workflowSchemaV4}, {5, workflowSchemaV5}, {6, workflowSchemaV6}, {7, workflowSchemaV7}, {8, workflowSchemaV8}, {9, workflowSchemaV9}}
 	for _, migration := range migrations {
 		version, schema := migration.version, migration.schema
 		var applied bool

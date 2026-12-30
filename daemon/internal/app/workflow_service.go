@@ -201,8 +201,11 @@ func (s *daemonWorkflowService) recoveryLoop(ctx context.Context, coordinator *w
 	}
 }
 func (s *daemonWorkflowService) reconcileRecoveries(ctx context.Context, coordinator *workflow.ExecutionCoordinator) {
+	// PostgresUnitOfWork implements the lease contract directly. Keep the
+	// concrete assignment here so startup cannot silently skip recovery.
 	var recoveryStore workflow.WorkflowRecoveryRepository = s.store
-	executions, err := recoveryStore.ClaimRecoverableExecutions(ctx, s.options.WorkerID, 20, 5*time.Minute)
+	const recoveryLease = 5 * time.Minute
+	executions, err := recoveryStore.ClaimRecoverableExecutions(ctx, s.options.WorkerID, 20, recoveryLease)
 	if err != nil {
 		s.report(err)
 		return
@@ -217,21 +220,90 @@ func (s *daemonWorkflowService) reconcileRecoveries(ctx context.Context, coordin
 			}
 		}
 	}()
+
+	// Inspections can involve process startup and ACP session loading. Renew
+	// every claim while the batch is active so another daemon cannot steal it.
+	renewCtx, stopRenewal := context.WithCancel(ctx)
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				for _, execution := range executions {
+					if err := recoveryStore.RenewRecoveryClaim(renewCtx, s.options.WorkerID, execution.ID, recoveryLease); err != nil {
+						s.report(fmt.Errorf("workflow: renew recovery lease for %s: %w", execution.ID, err))
+					}
+				}
+			}
+		}
+	}()
+	defer func() {
+		stopRenewal()
+		<-renewDone
+	}()
+
 	candidates, err := coordinator.InspectExecutions(ctx, executions)
 	if err != nil {
 		s.report(err)
 		return
 	}
 	for _, candidate := range candidates {
-		if candidate.Recommendation == "resume_if_supported" {
+		switch candidate.Recommendation {
+		case "persist_runtime_result", "apply_failure_policy":
+			if _, err := coordinator.ApplyInspectedOutcome(ctx, candidate); err != nil {
+				s.report(fmt.Errorf("workflow: persist inspected outcome for execution %s: %w", candidate.Execution.ID, err))
+			}
+		case "resume_if_supported":
 			if _, err := coordinator.ResumeInspected(ctx, candidate.Execution.WorkflowID, candidate.Execution, candidate.Runtime); err != nil {
 				s.report(fmt.Errorf("workflow: resume execution %s: %w", candidate.Execution.ID, err))
 			}
+		case "manual_review_outcome_unknown":
+			if err := s.createRecoveryReview(ctx, candidate); err != nil {
+				s.report(fmt.Errorf("workflow: create recovery review for execution %s: %w", candidate.Execution.ID, err))
+			}
+		case "reattach_and_wait", "wait_for_runtime", "do_not_duplicate_unknown_start", "retry_inspection", "manual_review_runtime_missing":
+			// These recommendations intentionally do not invoke Runtime.Start.
+		default:
+			s.report(fmt.Errorf("workflow: unsupported recovery recommendation %q for execution %s", candidate.Recommendation, candidate.Execution.ID))
 		}
 	}
 	if len(candidates) > 0 && s.options.OnRecovery != nil {
 		s.options.OnRecovery(candidates)
 	}
+}
+
+func (s *daemonWorkflowService) createRecoveryReview(ctx context.Context, candidate workflow.RecoveryCandidate) error {
+	interactionStore, ok := any(s.store).(workflow.InteractionCommandRepository)
+	if !ok {
+		return errors.New("workflow: store does not support recovery HITL interactions")
+	}
+	execution := candidate.Execution
+	interactionID := "recovery-review-" + execution.ID
+	request := map[string]any{
+		"kind":                "execution_recovery",
+		"title":               "Runtime execution outcome is unknown",
+		"reason":              "ACP recovery cannot determine whether the prompt was submitted or completed; verify the external session before deciding.",
+		"execution_id":        execution.ID,
+		"runtime_id":          execution.RuntimeID,
+		"external_session_id": execution.RuntimeHandle.ExternalSessionID,
+		"question":            "The ACP adapter cannot safely determine whether this prompt is still running, completed, or was never submitted. Verify the external session before choosing an action. Leaving this interaction unresolved keeps the Workflow blocked.",
+		"choices": []map[string]string{
+			{"id": "confirm_completed", "label": "Confirm completed (only after external verification)"},
+			{"id": "authorize_retry", "label": "Authorize retry (only after verifying the previous prompt did not execute)"},
+		},
+	}
+	_, err := interactionStore.CreateInteraction(ctx, workflow.Interaction{
+		ID: interactionID, WorkflowID: execution.WorkflowID, TaskID: execution.TaskID,
+		ExecutionID: execution.ID, Type: workflow.InteractionApproval,
+		Status: workflow.InteractionPending, IdempotencyKey: "recovery-review:" + execution.ID,
+		Request: request,
+	}, "recovery-review-required:"+execution.ID, execution.ID)
+	return err
 }
 
 func (s *daemonWorkflowService) Stop() error {

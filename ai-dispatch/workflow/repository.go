@@ -60,6 +60,7 @@ type WorkflowRepository interface {
 // resuming an external runtime execution.
 type WorkflowRecoveryRepository interface {
 	ClaimRecoverableExecutions(context.Context, string, int, time.Duration) ([]Execution, error)
+	RenewRecoveryClaim(context.Context, string, string, time.Duration) error
 	ReleaseRecoveryClaim(context.Context, string, string) error
 }
 
