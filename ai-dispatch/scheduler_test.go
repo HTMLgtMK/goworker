@@ -57,8 +57,8 @@ func TestPlanTick_RespectsDependenciesAndCapacity(t *testing.T) {
 	}
 
 	// 两个上游都完成 → 同一 tick 合并，同时受容量约束。
-	tasks[0].Status = task.StatusDone
-	tasks[1].Status = task.StatusDone
+	tasks[0].Status = task.StatusCompleted
+	tasks[1].Status = task.StatusCompleted
 	res = PlanTick(tasks, 0, 2)
 	if got := launchIDs(res); len(got) != 2 || got[0] != "T003" || got[1] != "T004" {
 		t.Fatalf("launch after deps done = %v, want [T003 T004]", got)
@@ -78,11 +78,13 @@ func TestPlanTick_RespectsDependenciesAndCapacity(t *testing.T) {
 }
 
 func TestPlanTick_BlockedReasonTerminalUpstream(t *testing.T) {
+	rejected := ftask("T001", task.StatusFailed)
+	rejected.ErrorCode = task.ErrorCodeReviewRejected
 	tasks := []task.Task{
-		ftask("T001", task.StatusRejected),
+		rejected,
 		ftask("T002", task.StatusQueued, "T001"),
 		ftask("T003", task.StatusQueued, "T001", "T004"),
-		ftask("T004", task.StatusWorking),
+		ftask("T004", task.StatusRunning),
 	}
 	res := PlanTick(tasks, 1, 2)
 	if len(res.Launch) != 0 {
@@ -105,9 +107,9 @@ func TestPlanTick_IgnoresStandaloneAndNonQueued(t *testing.T) {
 	standalone := task.Task{ID: "task_loose", Status: task.StatusQueued, Prompt: "no feature"}
 	tasks := []task.Task{
 		standalone,
-		ftask("T001", task.StatusAwaitingReview),
-		ftask("T002", task.StatusWorking),
-		ftask("T003", task.StatusDone),
+		ftask("T001", task.StatusRunning),
+		ftask("T002", task.StatusRunning),
+		ftask("T003", task.StatusCompleted),
 	}
 	res := PlanTick(tasks, 0, 4)
 	if len(res.Launch) != 0 || len(res.Blocked) != 0 || len(res.Ready) != 0 {
@@ -163,12 +165,12 @@ func TestPlanTick_ExactlyOnceSimulation(t *testing.T) {
 				t.Fatalf("step %d: double launch %s (status %s)", step, launched.Key, status[launched.Key])
 			}
 			for _, dep := range depends[launched.Key] {
-				if status[dep] != task.StatusDone {
+				if status[dep] != task.StatusCompleted {
 					t.Fatalf("step %d: launched %s before dep %s done", step, launched.Key, dep)
 				}
 			}
 			launches[launched.Key]++
-			status[launched.Key] = task.StatusDispatching
+			status[launched.Key] = task.StatusRunning
 			active = append(active, launched.Key)
 		}
 		if len(res.Launch) == 0 && len(active) == 0 {
@@ -177,7 +179,7 @@ func TestPlanTick_ExactlyOnceSimulation(t *testing.T) {
 		if len(active) > 0 {
 			done := active[0]
 			active = active[1:]
-			status[done] = task.StatusDone
+			status[done] = task.StatusCompleted
 			completed++
 		}
 	}
@@ -195,8 +197,8 @@ func TestPlanTick_ConcurrentUpstreamCompletionMerge(t *testing.T) {
 	// 双上游同时完成合并为一次事件/tick：下游只派发一次。
 	for round := 0; round < 50; round++ {
 		tasks := []task.Task{
-			ftask("T001", task.StatusDone),
-			ftask("T002", task.StatusDone),
+			ftask("T001", task.StatusCompleted),
+			ftask("T002", task.StatusCompleted),
 			ftask("T003", task.StatusQueued, "T001", "T002"),
 		}
 		res := PlanTick(tasks, 0, 4)
@@ -208,13 +210,13 @@ func TestPlanTick_ConcurrentUpstreamCompletionMerge(t *testing.T) {
 
 func TestCascadeClosure(t *testing.T) {
 	tasks := []task.Task{
-		ftask("T001", task.StatusRejected),
+		ftask("T001", task.StatusFailed),
 		ftask("T002", task.StatusQueued, "T001"),
 		ftask("T003", task.StatusQueued, "T002"),
 		ftask("T004", task.StatusQueued, "T001", "T005"),
-		ftask("T005", task.StatusDone),
+		ftask("T005", task.StatusCompleted),
 		ftask("T006", task.StatusQueued),
-		{ID: "task_done", FeatureID: "feat_1", Key: "T007", Status: task.StatusDone, DependsOn: []string{"T001"}},
+		{ID: "task_done", FeatureID: "feat_1", Key: "T007", Status: task.StatusCompleted, DependsOn: []string{"T001"}},
 	}
 	got := CascadeClosure(tasks, "T001")
 	want := []string{"T002", "T003", "T004"}
@@ -275,15 +277,19 @@ func TestDependencyOrder_StableTopological(t *testing.T) {
 
 func TestRollup_CountsAndStatus(t *testing.T) {
 	tasks := []task.Task{
-		ftask("T001", task.StatusDone),
-		ftask("T002", task.StatusDone),
-		ftask("T003", task.StatusAwaitingReview),
-		ftask("T004", task.StatusWorking),
+		ftask("T001", task.StatusCompleted),
+		ftask("T002", task.StatusCompleted),
+		ftask("T003", task.StatusRunning),
+		ftask("T004", task.StatusRunning),
 		ftask("T005", task.StatusQueued),
-		ftask("T006", task.StatusRejected),
+		func() task.Task {
+			tk := ftask("T006", task.StatusFailed)
+			tk.ErrorCode = task.ErrorCodeReviewRejected
+			return tk
+		}(),
 		ftask("T007", task.StatusCancelled),
 	}
-	c := Rollup(tasks)
+	c := Rollup(tasks, []task.Interaction{{ID: "int_1", TaskID: "task_T003", Type: task.InteractionReview, Status: task.InteractionPending}})
 	if c.Done != 2 || c.Review != 1 || c.Running != 1 || c.Pending != 1 || c.Rejected != 1 || c.Cancelled != 1 || c.Total != 7 {
 		t.Fatalf("counts = %+v", c)
 	}
@@ -293,16 +299,16 @@ func TestRollup_CountsAndStatus(t *testing.T) {
 	}
 	// 全部 done 未收尾 → awaiting_finalize；收尾后采用 finalize 判定。
 	allDone := task.Feature{ID: "feat_y"}
-	doneTasks := []task.Task{ftask("T001", task.StatusDone), ftask("T002", task.StatusDone)}
-	if got := FeatureStatus(allDone, Rollup(doneTasks)); got != "awaiting_finalize" {
+	doneTasks := []task.Task{ftask("T001", task.StatusCompleted), ftask("T002", task.StatusCompleted)}
+	if got := FeatureStatus(allDone, Rollup(doneTasks, nil)); got != "awaiting_finalize" {
 		t.Errorf("status = %q, want awaiting_finalize", got)
 	}
 	allDone.Finalize = &task.FeatureFinalize{Status: "done"}
-	if got := FeatureStatus(allDone, Rollup(doneTasks)); got != "done" {
+	if got := FeatureStatus(allDone, Rollup(doneTasks, nil)); got != "done" {
 		t.Errorf("status = %q, want done", got)
 	}
 	partial := task.Feature{Finalize: &task.FeatureFinalize{Status: "closed_partial"}}
-	if got := FeatureStatus(partial, Rollup(doneTasks)); got != "closed_partial" {
+	if got := FeatureStatus(partial, Rollup(doneTasks, nil)); got != "closed_partial" {
 		t.Errorf("status = %q, want closed_partial", got)
 	}
 }

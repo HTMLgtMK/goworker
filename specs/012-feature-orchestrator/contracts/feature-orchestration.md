@@ -6,13 +6,15 @@
 {
   "title": "Dispatcher MCP 接入",
   "source": "specs/011-dispatcher-mcp/tasks.md",
+  "cwd": ["/Users/me/work/a", "/Users/me/work/b"],
   "tasks": [
-    { "key": "T001", "title": "协议夹具与互操作 spike", "prompt": "…", "worker": "claude", "kind": "code", "depends_on": [] },
-    { "key": "T003", "title": "角色授权与配置开关", "kind": "code", "depends_on": ["T002"] }
+    { "key": "T001", "title": "协议夹具与互操作 spike", "prompt": "…", "worker": "claude", "kind": "code", "cwd": ["/Users/me/work/a"], "depends_on": [] },
+    { "key": "T003", "title": "角色授权与配置开关", "kind": "general", "depends_on": ["T002"] }
   ]
 }
 ```
 
+- `cwd` 是 feature 的授权工作目录 scope（绝对路径、多个目录保序）；省略时默认 `/tmp`。task 的 `cwd` 可省略（继承 feature scope）或声明其子集/子目录，解析 symlink 后不得超出 feature scope。`sandbox.allowed_work_dir` 配置非空时 feature cwd 还须落在该边界内（默认 `/tmp` 也一样校验）。task 的首个 cwd 是 worker 会话的 primary cwd（code 任务即 git 仓库）。
 - `kind` 省略为 `code`；`prompt` 省略时用 `title` 派发；`worker` 省略走现有路由。校验规则与整单拒绝语义见 [data-model.md](../data-model.md)。
 - `tasks.md` 导入：提取 `- [ ] T0xx …` 复选框行为**无依赖草稿**（key、title、`[P]`/`[USx]` 标记剥离），依赖必须经预览或 manifest 补齐。**不解析正文猜测依赖**。
 

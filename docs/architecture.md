@@ -13,10 +13,17 @@ ai-core/                        [module github.com/tinguo/goworker/ai-core] 零 
 
 ai-dispatch/                    [module github.com/tinguo/goworker/ai-dispatch] stdlib only
   protocol/         # ACP wire 层：JSON-RPC 2.0 双端 Conn + REV_1 类型与方法
-  task/             # Task 状态机（code/general）+ JSONL 快照 store + 事件契约（task_status/task_progress）
+  task/             # 领域模型：Task（created→queued→running→completed|failed|cancelled）、Execution（可 suspend/resume，重试新 ID）、
+                    # Interaction（approval/review/user_input/selection，幂等）、Feature 派生投影 + 各自 JSONL 快照 store + 事件契约
+  outcome.go        # DispatchOutcome（Continue/Suspend/Complete/Fail）+ AgentRuntime Suspend/Resume 契约
+  service.go        # TaskService 写路径 + ExecutionCoordinator（创建/启动/挂起/恢复/结束/重试）
+  interaction_manager.go  # Interaction 应用服务（创建/查询/Resolve/Reject/幂等结算）
+  event_bus.go      # 统一领域事件总线（SSE 回放窗口 / Last-Event-ID）
   client.go         # ACP Client 角色：spawn worker 子进程、驱动任务回合、权限反向应答
   server.go         # ACP 协议与 session/cancel、Reporter 进度流
-  orchestrator.go   # 派发编排：prepare（worktree/BaseCommit）→ spawn → prompt → 收集 commits → awaiting_review
+  orchestrator.go   # 驱动单次 Execution：prepare（worktree/BaseCommit）→ spawn → prompt → 收集产物 → DispatchOutcome
+                    # Task 终态由 Feature 编排层的 review/交付节点推进（无 awaiting_review 任务状态）
+  scheduler.go      # Feature DAG 调度（纯函数）与状态投影
   workspace.go      # git 操作：DetectGit / HeadCommit / AddWorktree / RemoveWorktree / CollectCommits
 
 ai-runtime/                     [module github.com/tinguo/goworker/ai-runtime] 聚合层
@@ -38,7 +45,8 @@ daemon/                         [module github.com/tinguo/goworker/daemon] agent
   internal/core/model/          # 通用插件/能力/命令/前端上下文协议
   internal/core/acpworker/      # 轻量 ACP worker 与设备 Tool relay（不实例化内置插件）
   internal/plugins/agent/       # /agent 插件：Session 装配、命令注册、生命周期
-  internal/plugins/dispatcher/  # orchestration 插件：Feature 命令、ACP console、worker 生命周期
+  internal/plugins/dispatcher/  # orchestration 插件：Feature 命令、可选 review 节点、交付节点（唯一 deliverTask）、
+                                # ACP console + REST/SSE API（api.sock）、agent 工具、事件驱动调度
   internal/cli/                 # stdin REPL + statusbar（addon 订阅 ai-runtime 事件）；外部编辑器经 internal/core/service/acp 的 frontend/acp.sock 接入
 ```
 

@@ -9,33 +9,30 @@ import (
 	"github.com/tinguo/goworker/ai-dispatch/task"
 )
 
-// TestPlugin_EmitsStatusAndProgressEvents 任务全生命周期应广播 status 事件，
-// worker 进度应广播 progress 事件。
+// TestPlugin_EmitsStatusAndProgressEvents 任务生命周期应广播 status 事件，
+// worker 进度应广播 progress 事件，review 交互创建/处理广播 interaction 事件。
 func TestPlugin_EmitsStatusAndProgressEvents(t *testing.T) {
 	p, hub := newTestPlugin(t)
 	seedFeature(t, p, "feat_event_flow", newFeatureTask("task_event_flow", "T001", "event flow"))
 	startFeatureScheduler(t, p)
 	id := "task_event_flow"
-	waitForStatus(t, p, id, task.StatusAwaitingReview)
+	waitForReview(t, p, id)
 
 	// 允许事件 channel 异步排空
 	deadline := time.After(2 * time.Second)
 	for {
 		statuses := hub.eventsOfType(task.EventTaskStatus)
-		if len(statuses) >= 3 { // dispatching, working, awaiting_review 至少 3 条
+		if len(statuses) >= 1 {
 			break
 		}
 		select {
 		case <-deadline:
-			for _, e := range hub.events {
-				t.Logf("event: %s payload=%+v", e.Type, e.Payload)
-			}
-			t.Fatalf("status events = %d, want >= 4", len(statuses))
+			t.Fatalf("status events = %d, want at least 1", len(statuses))
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
 
-	// 迁移序列完整且有序
+	// running 迁移序列完整（queued → running）；review 等待不改 Task 状态
 	var froms, tos []task.Status
 	for _, payload := range hub.eventsOfType(task.EventTaskStatus) {
 		e := payload.(task.StatusEvent)
@@ -44,14 +41,20 @@ func TestPlugin_EmitsStatusAndProgressEvents(t *testing.T) {
 		}
 		froms, tos = append(froms, e.From), append(tos, e.To)
 	}
-	want := []task.Status{task.StatusQueued, task.StatusDispatching, task.StatusWorking, task.StatusAwaitingReview}
-	if len(tos) != len(want)-1 {
-		t.Fatalf("tos = %v, want %d transitions", tos, len(want)-1)
+	if len(tos) != 1 || froms[0] != task.StatusQueued || tos[0] != task.StatusRunning {
+		t.Fatalf("transitions = %v -> %v, want [queued] -> [running]", froms, tos)
 	}
-	for i, to := range tos {
-		if to != want[i+1] || froms[i] != want[i] {
-			t.Errorf("transition %d: %s -> %s, want %s -> %s", i, froms[i], to, want[i], want[i+1])
+
+	// 交互事件：REVIEW Interaction 创建为 PENDING
+	pendingSeen := false
+	for _, payload := range hub.eventsOfType(task.EventTaskInteraction) {
+		e := payload.(task.InteractionEvent)
+		if e.TaskID == id && e.Type == task.InteractionReview && e.Status == task.InteractionPending {
+			pendingSeen = true
 		}
+	}
+	if !pendingSeen {
+		t.Fatal("review interaction pending event missing")
 	}
 
 	// progress 事件：fake worker 发出 "committing"
@@ -64,9 +67,9 @@ func TestPlugin_EmitsStatusAndProgressEvents(t *testing.T) {
 		t.Errorf("progress summaries = %q, want committing", joined)
 	}
 
-	// approve 后应再有 merging、done 两条
-	p.doApprove(context.Background(), id, func(string) {})
-	waitForStatus(t, p, id, task.StatusDone)
+	// resolve → 交付完成 → completed 状态事件
+	p.doResolve(context.Background(), id, "", func(string) {})
+	waitForStatus(t, p, id, task.StatusCompleted)
 	tos = tos[:0]
 	for _, payload := range hub.eventsOfType(task.EventTaskStatus) {
 		e := payload.(task.StatusEvent)
@@ -74,8 +77,7 @@ func TestPlugin_EmitsStatusAndProgressEvents(t *testing.T) {
 			tos = append(tos, e.To)
 		}
 	}
-	last := tos[len(tos)-1]
-	if last != task.StatusDone {
-		t.Errorf("last transition = %s, want done", last)
+	if len(tos) < 2 || tos[len(tos)-1] != task.StatusCompleted {
+		t.Errorf("status transitions = %v, want final completed", tos)
 	}
 }

@@ -158,3 +158,28 @@ func TestFeatureCloneIsolatesMapsAndFinalize(t *testing.T) {
 		t.Fatalf("clone mutates original: %+v", a)
 	}
 }
+
+func TestFeatureStore_SaveImplementsFeatureRepository(t *testing.T) {
+	fs, _ := newFeatureStore(t)
+	var repo FeatureRepository = fs
+	f := newFeature(NewFeatureID(), "repo save")
+	if err := repo.Save(f); err != nil {
+		t.Fatalf("Save new: %v", err)
+	}
+	if got, ok := repo.Get(f.ID); !ok || got.Title != "repo save" {
+		t.Fatalf("Get after Save = %+v ok=%v", got, ok)
+	}
+	f.Title = "repo updated"
+	if err := repo.Save(f); err != nil {
+		t.Fatalf("Save existing: %v", err)
+	}
+	if got, _ := repo.Get(f.ID); got.Title != "repo updated" {
+		t.Fatalf("updated feature = %+v", got)
+	}
+	if len(repo.List()) != 1 {
+		t.Fatalf("Save must not duplicate rows: %d", len(repo.List()))
+	}
+	if got, ok := repo.FindByFingerprint(f.Fingerprint); !ok || got.ID != f.ID {
+		t.Fatalf("FindByFingerprint = %+v ok=%v", got, ok)
+	}
+}

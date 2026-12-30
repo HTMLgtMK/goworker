@@ -182,3 +182,20 @@ func TestRenderPlist(t *testing.T) {
 		t.Error("plist 缺少 XML 声明")
 	}
 }
+
+func TestWebChildEnvPassesDispatchAPISocket(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "dispatch", "api.sock")
+	env := webChildEnv(webSettings{OrchestrationSocket: "acp", DispatchAPISocket: socket})
+	found := 0
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GOWORKER_DISPATCH_API_SOCKET=") {
+			found++
+			if kv != "GOWORKER_DISPATCH_API_SOCKET="+socket {
+				t.Errorf("dispatch api socket env = %q", kv)
+			}
+		}
+	}
+	if found != 1 {
+		t.Errorf("GOWORKER_DISPATCH_API_SOCKET occurrences = %d, want 1", found)
+	}
+}

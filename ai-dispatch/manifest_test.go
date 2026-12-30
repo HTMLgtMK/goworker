@@ -1,10 +1,15 @@
 package dispatch
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tinguo/goworker/ai-dispatch/task"
 )
 
 func readFixture(t *testing.T, name string) []byte {
@@ -85,12 +90,12 @@ func TestFingerprint_StableAcrossWhitespace(t *testing.T) {
 }
 
 func TestFingerprint_DependsOrderInsensitive(t *testing.T) {
-	a := Manifest{Title: "x", Tasks: []ManifestTask{
+	a := Manifest{Title: "x", Cwd: []string{"/tmp"}, Tasks: []ManifestTask{
 		{Key: "T001", Title: "a"},
 		{Key: "T002", Title: "b"},
 		{Key: "T003", Title: "c", DependsOn: []string{"T001", "T002"}},
 	}}
-	b := Manifest{Title: "x", Tasks: []ManifestTask{
+	b := Manifest{Title: "x", Cwd: []string{"/tmp"}, Tasks: []ManifestTask{
 		{Key: "T001", Title: "a"},
 		{Key: "T002", Title: "b"},
 		{Key: "T003", Title: "c", DependsOn: []string{"T002", "T001"}},
@@ -137,7 +142,7 @@ func TestValidateManifest_RejectsBadFixtures(t *testing.T) {
 }
 
 func TestValidateManifest_FirstErrorLocated(t *testing.T) {
-	m := Manifest{Title: "x", Tasks: []ManifestTask{
+	m := Manifest{Title: "x", Cwd: []string{"/tmp"}, Tasks: []ManifestTask{
 		{Key: "T001", Title: "ok"},
 		{Key: "T002", Title: ""},
 		{Key: "T002", Title: "dup"},
@@ -149,7 +154,7 @@ func TestValidateManifest_FirstErrorLocated(t *testing.T) {
 }
 
 func TestValidateManifest_WorkerCheckAndKind(t *testing.T) {
-	m := Manifest{Title: "x", Tasks: []ManifestTask{
+	m := Manifest{Title: "x", Cwd: []string{"/tmp"}, Tasks: []ManifestTask{
 		{Key: "T001", Title: "a", Worker: "ghost"},
 	}}
 	_, err := ValidateManifest(m, ManifestOptions{WorkerAllowed: func(name string) bool { return name == "claude" }})
@@ -159,7 +164,7 @@ func TestValidateManifest_WorkerCheckAndKind(t *testing.T) {
 	if _, err := ValidateManifest(m, ManifestOptions{}); err != nil {
 		t.Fatalf("nil WorkerAllowed should skip worker validation: %v", err)
 	}
-	bad := Manifest{Title: "x", Tasks: []ManifestTask{{Key: "T001", Title: "a", Kind: "doc"}}}
+	bad := Manifest{Title: "x", Cwd: []string{"/tmp"}, Tasks: []ManifestTask{{Key: "T001", Title: "a", Kind: "doc"}}}
 	if _, err := ValidateManifest(bad, ManifestOptions{}); err == nil || !strings.Contains(err.Error(), "kind") {
 		t.Fatalf("want invalid kind error, got %v", err)
 	}
@@ -198,7 +203,128 @@ func TestParseTasksMarkdown_DraftWithoutDeps(t *testing.T) {
 			t.Errorf("%s must not guess dependencies: %v", tk.Key, tk.DependsOn)
 		}
 	}
+	absDir, err := filepath.Abs(filepath.Dir(filepath.Join("testdata", "feature", "tasks.sample.md")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Cwd = []string{absDir}
 	if _, err := ValidateManifest(m, ManifestOptions{}); err != nil {
 		t.Fatalf("draft manifest should validate: %v", err)
+	}
+}
+
+func TestManifestReviewDeclarationDefaultsTrueAndKeepsLegacyFingerprint(t *testing.T) {
+	base := Manifest{Title: "feature x", Source: "spec", Cwd: []string{"/tmp"}, Tasks: []ManifestTask{
+		{Key: "T001", Title: "first", DependsOn: []string{"T002"}},
+		{Key: "T002", Title: "second"},
+	}}
+	norm, err := ValidateManifest(base, ManifestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !norm.Tasks[0].ReviewEnabled() || norm.Tasks[0].Review != nil {
+		t.Fatalf("default review declaration = %+v, want nil (default true)", norm.Tasks[0].Review)
+	}
+
+	// 旧指纹兼容：归一化 JSON 不含 review 字段时，与旧结构体序列化结果一致。
+	type legacyTask struct {
+		Key       string    `json:"key"`
+		Title     string    `json:"title"`
+		Prompt    string    `json:"prompt,omitempty"`
+		Worker    string    `json:"worker,omitempty"`
+		Kind      task.Kind `json:"kind,omitempty"`
+		DependsOn []string  `json:"depends_on,omitempty"`
+	}
+	type legacyManifest struct {
+		Title  string       `json:"title"`
+		Source string       `json:"source,omitempty"`
+		Cwd    []string     `json:"cwd,omitempty"`
+		Tasks  []legacyTask `json:"tasks"`
+	}
+	legacy := legacyManifest{Title: norm.Title, Source: norm.Source, Cwd: norm.Cwd}
+	for _, item := range norm.Tasks {
+		legacy.Tasks = append(legacy.Tasks, legacyTask{
+			Key: item.Key, Title: item.Title, Prompt: item.Prompt, Worker: item.Worker,
+			Kind: item.Kind, DependsOn: item.DependsOn,
+		})
+	}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if got := Fingerprint(base); got != hex.EncodeToString(sum[:]) {
+		t.Fatalf("fingerprint changed for manifest without review declaration: %s != %s", got, hex.EncodeToString(sum[:]))
+	}
+
+	// 显式 review: true 与缺省同指纹
+	enabled := true
+	explicitTrue := base
+	explicitTrue.Tasks = append([]ManifestTask(nil), base.Tasks...)
+	explicitTrue.Tasks[0].Review = &enabled
+	if Fingerprint(explicitTrue) != Fingerprint(base) {
+		t.Fatal("review:true must fingerprint the same as default")
+	}
+
+	// review: false 改变指纹并保留声明
+	disabled := false
+	withReviewOff := base
+	withReviewOff.Tasks = append([]ManifestTask(nil), base.Tasks...)
+	withReviewOff.Tasks[0].Review = &disabled
+	offNorm, err := ValidateManifest(withReviewOff, ManifestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if offNorm.Tasks[0].ReviewEnabled() {
+		t.Fatalf("review:false normalized to enabled: %+v", offNorm.Tasks[0])
+	}
+	if Fingerprint(withReviewOff) == Fingerprint(base) {
+		t.Fatal("review:false must change fingerprint")
+	}
+}
+
+func TestParseManifestRejectsInvalidReviewType(t *testing.T) {
+	if _, err := ParseManifest([]byte(`{"title":"x","tasks":[{"key":"T001","title":"a","review":"no"}]}`)); err == nil {
+		t.Fatal("non-boolean review declaration must fail parsing")
+	}
+}
+
+func TestValidateManifest_RequiresAuthorizedCwdScope(t *testing.T) {
+	base := Manifest{Title: "x", Cwd: []string{"/tmp/scope"}, Tasks: []ManifestTask{
+		{Key: "T001", Title: "a"},
+	}}
+	if _, err := ValidateManifest(Manifest{Title: "x", Tasks: []ManifestTask{{Key: "T001", Title: "a"}}}, ManifestOptions{}); err == nil || !strings.Contains(err.Error(), "cwd is required") {
+		t.Fatalf("missing cwd error = %v", err)
+	}
+	if _, err := ValidateManifest(Manifest{Title: "x", Cwd: []string{"relative"}, Tasks: base.Tasks}, ManifestOptions{}); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("relative cwd error = %v", err)
+	}
+	inside := Manifest{Title: "x", Cwd: []string{"/tmp/scope", "/var/other"}, Tasks: []ManifestTask{
+		{Key: "T001", Title: "a", Cwd: []string{"/tmp/scope/sub/dir", "/var/other"}},
+	}}
+	norm, err := ValidateManifest(inside, ManifestOptions{})
+	if err != nil {
+		t.Fatalf("inside task cwd should validate: %v", err)
+	}
+	if got := norm.Tasks[0].Cwd; len(got) != 2 || got[0] != "/tmp/scope/sub/dir" {
+		t.Fatalf("normalized task cwd = %v", got)
+	}
+	outside := Manifest{Title: "x", Cwd: []string{"/tmp/scope"}, Tasks: []ManifestTask{
+		{Key: "T001", Title: "a", Cwd: []string{"/tmp/scope2"}},
+	}}
+	if _, err := ValidateManifest(outside, ManifestOptions{}); err == nil || !strings.Contains(err.Error(), "outside feature cwd scope") {
+		t.Fatalf("outside task cwd error = %v", err)
+	}
+}
+
+func TestValidateManifest_NormalizesCwdList(t *testing.T) {
+	m := Manifest{Title: "x", Cwd: []string{" /var/other/ ", "/tmp/scope", "/tmp/scope", "/var/other"}, Tasks: []ManifestTask{{Key: "T001", Title: "a"}}}
+	norm, err := ValidateManifest(m, ManifestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/var/other", "/tmp/scope"}
+	if len(norm.Cwd) != len(want) || norm.Cwd[0] != want[0] || norm.Cwd[1] != want[1] {
+		t.Fatalf("normalized cwd = %v, want %v (order preserved)", norm.Cwd, want)
 	}
 }

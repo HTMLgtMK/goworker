@@ -1,7 +1,6 @@
 package dispatch
 
 import (
-	"strings"
 
 	"github.com/tinguo/goworker/ai-dispatch/task"
 )
@@ -40,7 +39,7 @@ func PlanTick(tasks []task.Task, active, maxParallel int) TickResult {
 		if t.FeatureID == "" || t.Key == "" || t.Status != task.StatusQueued {
 			continue
 		}
-		if reason := blockedReasonFor(t, idx[t.FeatureID]); reason != "" {
+		if reason := task.BlockedReasonFor(t, idx[t.FeatureID]); reason != "" {
 			res.Blocked = append(res.Blocked, BlockedTask{TaskID: t.ID, Key: t.Key, Reason: reason})
 			continue
 		}
@@ -72,35 +71,6 @@ func featureIndex(tasks []task.Task) map[string]map[string]task.Task {
 		m[t.Key] = t
 	}
 	return idx
-}
-
-// blockedReasonFor 生成阻塞原因；全部依赖 done 时返回空串。终态非 done 上游
-// 标「上游 X 已拒绝/已失败/已取消」，普通未完成上游标「等待 X」（含未知 key）。
-func blockedReasonFor(t task.Task, byKey map[string]task.Task) string {
-	var dead, waits []string
-	for _, dep := range t.DependsOn {
-		up, ok := byKey[dep]
-		if !ok {
-			waits = append(waits, dep)
-			continue
-		}
-		switch up.Status {
-		case task.StatusDone:
-		case task.StatusRejected:
-			dead = append(dead, "上游 "+dep+" 已拒绝")
-		case task.StatusFailed:
-			dead = append(dead, "上游 "+dep+" 已失败")
-		case task.StatusCancelled:
-			dead = append(dead, "上游 "+dep+" 已取消")
-		default:
-			waits = append(waits, dep)
-		}
-	}
-	parts := dead
-	if len(waits) > 0 {
-		parts = append(parts, "等待 "+strings.Join(waits, "、"))
-	}
-	return strings.Join(parts, "；")
 }
 
 // CascadeClosure 返回因 failedKey 永久阻塞、需要级联取消的 queued 下游 key 列表
@@ -215,57 +185,17 @@ func DependencyOrder(tasks []task.Task) []task.Task {
 	return out
 }
 
-// FeatureCounts 是 feature 的确定性 rollup 计数。
-type FeatureCounts struct {
-	Done      int `json:"done"`
-	Review    int `json:"review"`
-	Running   int `json:"running"`
-	Pending   int `json:"pending"`
-	Failed    int `json:"failed"`
-	Rejected  int `json:"rejected"`
-	Cancelled int `json:"cancelled"`
-	Total     int `json:"total"`
-}
+// FeatureCounts 是 feature 的确定性 rollup 计数（读时计算，不落盘）。
+type FeatureCounts = task.FeatureCounts
 
-// Rollup 从子任务快照计算 feature 计数。
-func Rollup(tasks []task.Task) FeatureCounts {
-	var c FeatureCounts
-	for _, t := range tasks {
-		c.Total++
-		switch t.Status {
-		case task.StatusDone:
-			c.Done++
-		case task.StatusAwaitingReview:
-			c.Review++
-		case task.StatusDispatching, task.StatusWorking, task.StatusMerging:
-			c.Running++
-		case task.StatusFailed:
-			c.Failed++
-		case task.StatusRejected:
-			c.Rejected++
-		case task.StatusCancelled:
-			c.Cancelled++
-		default:
-			c.Pending++
-		}
-	}
-	return c
+// Rollup 从子任务快照与交互快照计算 feature 计数；review 计数来自 PENDING 的
+// REVIEW Interaction，流程不含 review 节点的 feature 永远不会出现 review。
+func Rollup(tasks []task.Task, interactions []task.Interaction) FeatureCounts {
+	return task.RollupFeature(tasks, interactions)
 }
 
 // FeatureStatus 是覆盖在 counts 之上的 feature 状态投影（不落存储）：
 // 已收尾 → finalize 判定；全终态未收尾 → awaiting_finalize；否则按活动强度。
 func FeatureStatus(f task.Feature, c FeatureCounts) string {
-	if f.Finalize != nil {
-		return f.Finalize.Status
-	}
-	if c.Total > 0 && c.Done+c.Failed+c.Rejected+c.Cancelled == c.Total {
-		return "awaiting_finalize"
-	}
-	if c.Running > 0 {
-		return "running"
-	}
-	if c.Review > 0 {
-		return "review"
-	}
-	return "pending"
+	return task.FeatureProjection(f, c)
 }

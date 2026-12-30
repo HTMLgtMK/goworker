@@ -17,7 +17,7 @@ var (
 	featureListSchema     = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
 	featureShowSchema     = json.RawMessage(`{"type":"object","properties":{"feature_id":{"type":"string","description":"Feature ID"}},"required":["feature_id"],"additionalProperties":false}`)
 	featureWorkersSchema  = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
-	featureManifestSchema = json.RawMessage(`{"type":"object","properties":{"title":{"type":"string"},"source":{"type":"string"},"tasks":{"type":"array","maxItems":100,"items":{"type":"object","properties":{"key":{"type":"string"},"title":{"type":"string"},"prompt":{"type":"string"},"worker":{"type":"string"},"kind":{"type":"string","enum":["code","general"]},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["key","title"],"additionalProperties":false}}},"required":["title","tasks"],"additionalProperties":false}`)
+	featureManifestSchema = json.RawMessage(`{"type":"object","properties":{"title":{"type":"string"},"source":{"type":"string"},"cwd":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Authorized workspace directory scope; absolute existing directories. Omit to use /tmp. Task cwd must stay inside this scope."},"tasks":{"type":"array","maxItems":100,"items":{"type":"object","properties":{"key":{"type":"string"},"title":{"type":"string"},"prompt":{"type":"string"},"worker":{"type":"string"},"kind":{"type":"string","enum":["code","general"]},"cwd":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Task working directories, each inside feature cwd scope; first is the primary session cwd. Omit to inherit feature cwd."},"depends_on":{"type":"array","items":{"type":"string"}},"review":{"type":"boolean"}},"required":["key","title"],"additionalProperties":false}}},"required":["title","tasks"],"additionalProperties":false}`)
 )
 
 func (p *DispatcherPlugin) registerFeatureAgentTools(h *model.Hub) error {
@@ -51,12 +51,14 @@ func (p *DispatcherPlugin) registerFeatureAgentTools(h *model.Hub) error {
 		},
 		{
 			Name:        "feature_import",
-			Description: "Import a validated Feature manifest. Every call requires explicit user approval in the tool approval flow; never use for an unapproved request.",
+			Description: "Import a validated Feature manifest to dispatch its tasks. Follows the session tool approval policy (Auto: automatic reviewer; Manual/Accept Edits: human confirmation as configured).",
 			Schema:      json.RawMessage(`{"type":"object","properties":{"manifest":` + string(featureManifestSchema) + `,"request_key":{"type":"string","maxLength":128}},"required":["manifest"],"additionalProperties":false}`),
+			// 不设 permission_policy=always_hitl：Auto 审批模式下安全引擎无法向人确认，
+			// force_human_auto_denied 会把派发直接硬拒；常规 metadata 让 Auto 走 reviewer、
+			// Manual 走人工确认卡片。
 			Metadata: map[string]string{
 				"risk_level":          "critical",
 				"requires_permission": "true",
-				"permission_policy":   "always_hitl",
 			},
 			Handler: p.agentFeatureImport,
 		},
@@ -85,7 +87,7 @@ func (p *DispatcherPlugin) agentFeatureList(_ *model.Context, params []byte) (an
 	sort.SliceStable(features, func(i, j int) bool { return features[i].UpdatedAt.After(features[j].UpdatedAt) })
 	out := make([]featureAgentSummary, 0, len(features))
 	for _, feature := range features {
-		counts := dispatch.Rollup(p.tasksForFeature(feature))
+		counts := p.featureCounts(feature)
 		out = append(out, featureAgentSummary{
 			ID: feature.ID, Title: feature.Title, Status: dispatch.FeatureStatus(feature, counts), Counts: counts,
 		})
@@ -117,7 +119,7 @@ func (p *DispatcherPlugin) agentFeatureShow(_ *model.Context, params []byte) (an
 		return nil, fmt.Errorf("feature_show: Feature %q does not exist", request.FeatureID)
 	}
 	tasks := p.tasksForFeature(feature)
-	counts := dispatch.Rollup(tasks)
+	counts := p.featureCounts(feature)
 	return featureAgentDetail{
 		Feature: feature, Status: dispatch.FeatureStatus(feature, counts), Counts: counts,
 		Tasks: dispatch.DependencyOrder(tasks),
@@ -229,6 +231,7 @@ func (p *DispatcherPlugin) validateAgentManifest(manifest dispatch.Manifest) (di
 	if manifest.Source == "" {
 		manifest.Source = "agent"
 	}
+	manifest = defaultManifestCwd(manifest)
 	validated, err := dispatch.ValidateManifest(manifest, dispatch.ManifestOptions{
 		WorkerAllowed: func(name string) bool {
 			_, ok := p.cfg.Orchestration.Worker(name)
@@ -238,7 +241,11 @@ func (p *DispatcherPlugin) validateAgentManifest(manifest dispatch.Manifest) (di
 	if err != nil {
 		return dispatch.Manifest{}, err
 	}
-	return p.resolveManifestWorkers(validated, func(string) {})
+	authorized, err := p.authorizeManifestCwd(validated)
+	if err != nil {
+		return dispatch.Manifest{}, err
+	}
+	return p.resolveManifestWorkers(authorized, func(string) {})
 }
 
 func decodeFeatureToolParams(data []byte, target any) error {

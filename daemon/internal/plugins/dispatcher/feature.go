@@ -66,6 +66,7 @@ func (p *DispatcherPlugin) handleFeatureImport(ctx *model.Context, args []string
 	if manifest.Source == "" {
 		manifest.Source = path
 	}
+	manifest = defaultManifestCwd(manifest)
 	manifest, err = dispatch.ValidateManifest(manifest, dispatch.ManifestOptions{
 		WorkerAllowed: func(name string) bool {
 			_, ok := p.cfg.Orchestration.Worker(name)
@@ -77,6 +78,11 @@ func (p *DispatcherPlugin) handleFeatureImport(ctx *model.Context, args []string
 		return nil
 	}
 	resolved, err := p.resolveManifestWorkers(manifest, ctx.Writer)
+	if err != nil {
+		ctx.Writer("✘ " + err.Error() + "\n")
+		return nil
+	}
+	resolved, err = p.authorizeManifestCwd(resolved)
 	if err != nil {
 		ctx.Writer("✘ " + err.Error() + "\n")
 		return nil
@@ -201,9 +207,8 @@ func (p *DispatcherPlugin) importFeature(m dispatch.Manifest, requestKey, actor 
 		return existing, false, nil
 	}
 
-	cwd, err := os.Getwd()
-	if err != nil {
-		return task.Feature{}, false, fmt.Errorf("resolve feature workspace: %w", err)
+	if len(m.Cwd) == 0 {
+		return task.Feature{}, false, fmt.Errorf("manifest: cwd is required")
 	}
 	now := time.Now().UTC()
 	feature := task.Feature{
@@ -213,6 +218,7 @@ func (p *DispatcherPlugin) importFeature(m dispatch.Manifest, requestKey, actor 
 		Fingerprint: fingerprint,
 		RequestKey:  requestKey,
 		CreatedBy:   actor,
+		Cwd:         append([]string(nil), m.Cwd...),
 		Tasks:       make(map[string]string, len(m.Tasks)),
 		ImportState: "importing",
 		CreatedAt:   now,
@@ -222,15 +228,25 @@ func (p *DispatcherPlugin) importFeature(m dispatch.Manifest, requestKey, actor 
 		id := featureTaskIDFor(feature.ID, definition.Key)
 		feature.Keys = append(feature.Keys, definition.Key)
 		feature.Tasks[definition.Key] = id
+		taskCwd := append([]string(nil), definition.Cwd...)
+		if len(taskCwd) == 0 {
+			taskCwd = append([]string(nil), m.Cwd...)
+		}
+		repo := ""
+		if len(taskCwd) > 0 {
+			repo = taskCwd[0]
+		}
 		feature.Manifest = append(feature.Manifest, task.FeatureTask{
 			Key: definition.Key, Title: definition.Title, Prompt: definition.PromptOrTitle(),
-			Worker: definition.Worker, Kind: definition.Kind, Repo: cwd,
+			Worker: definition.Worker, Kind: definition.Kind, Repo: repo, Cwd: taskCwd,
 			DependsOn: append([]string(nil), definition.DependsOn...),
+			Review:    definition.Review,
 		})
 	}
 	if err := p.featureStore.Add(&feature); err != nil {
 		return task.Feature{}, false, fmt.Errorf("persist feature import intent: %w", err)
 	}
+	p.publishFeatureEvent("feature.created", feature.ID)
 	if err := p.finishFeatureImport(&feature); err != nil {
 		return task.Feature{}, false, err
 	}
@@ -254,13 +270,21 @@ func (p *DispatcherPlugin) finishFeatureImport(feature *task.Feature) error {
 			}
 			continue
 		}
+		taskCwd := append([]string(nil), definition.Cwd...)
+		if len(taskCwd) == 0 && len(feature.Cwd) > 0 {
+			taskCwd = append([]string(nil), feature.Cwd...)
+		}
+		repo := definition.Repo
+		if len(taskCwd) > 0 {
+			repo = taskCwd[0]
+		}
 		tk := &task.Task{
 			ID: id, Source: "feature", FeatureID: feature.ID, Key: definition.Key,
 			DependsOn: append([]string(nil), definition.DependsOn...), Kind: definition.Kind,
-			Prompt: definition.Prompt, Repo: definition.Repo, Worker: definition.Worker,
+			Prompt: definition.Prompt, Repo: repo, Cwd: taskCwd, Worker: definition.Worker,
 			Status: task.StatusQueued, CreatedAt: feature.CreatedAt, UpdatedAt: feature.CreatedAt,
 		}
-		if err := p.store.Add(tk); err != nil {
+		if err := p.orch.Tasks().Save(tk); err != nil {
 			return fmt.Errorf("feature %s: persist task %s: %w", feature.ID, definition.Key, err)
 		}
 	}
@@ -285,6 +309,7 @@ func (p *DispatcherPlugin) finishFeatureImport(feature *task.Feature) error {
 	if err := p.featureStore.Update(feature); err != nil {
 		return fmt.Errorf("feature %s: complete import: %w", feature.ID, err)
 	}
+	p.publishFeatureEvent("feature.updated", feature.ID)
 	return nil
 }
 
@@ -340,7 +365,7 @@ func (p *DispatcherPlugin) handleFeatureList(ctx *model.Context, args []string) 
 		return nil
 	}
 	for _, feature := range features {
-		counts := dispatch.Rollup(p.tasksForFeature(feature))
+		counts := p.featureCounts(feature)
 		status := dispatch.FeatureStatus(feature, counts)
 		ctx.Writer(fmt.Sprintf("%s  %-28s  %s  %d/%d done · %d review · %d running · %d pending\n",
 			feature.ID, truncate(feature.Title, 28), status, counts.Done, counts.Total, counts.Review, counts.Running, counts.Pending))
@@ -358,7 +383,7 @@ func (p *DispatcherPlugin) handleFeatureShow(ctx *model.Context, args []string) 
 		ctx.Writer(fmt.Sprintf("✘ Feature %s 不存在\n", args[0]))
 		return nil
 	}
-	counts := dispatch.Rollup(p.tasksForFeature(feature))
+	counts := p.featureCounts(feature)
 	ctx.Writer(fmt.Sprintf("%s · %s · %s (%d/%d done, %d review, %d running, %d pending)\n",
 		feature.ID, feature.Title, dispatch.FeatureStatus(feature, counts), counts.Done, counts.Total, counts.Review, counts.Running, counts.Pending))
 	for _, tk := range dispatch.DependencyOrder(p.tasksForFeature(feature)) {
@@ -383,69 +408,8 @@ func (p *DispatcherPlugin) handleFeatureFinalize(ctx *model.Context, args []stri
 		ctx.Writer("用法: /orchestration finalize <feature_id> [--confirm]\n")
 		return nil
 	}
-	feature, ok := p.featureStore.Get(args[0])
-	if !ok {
-		ctx.Writer(fmt.Sprintf("✘ Feature %s 不存在\n", args[0]))
-		return nil
-	}
-	confirm := len(args) == 2
-	tasks := p.tasksForFeature(feature)
-	wasFinalized := feature.Finalize != nil
-	if !featureTaskSetComplete(feature, tasks) {
-		ctx.Writer("✘ feature task set 未完整恢复，不能收尾\n")
-		return nil
-	}
-	if feature.Finalize == nil {
-		if len(tasks) == 0 {
-			ctx.Writer("✘ feature 没有任务，不能收尾\n")
-			return nil
-		}
-		for _, child := range tasks {
-			if !child.Status.Terminal() {
-				ctx.Writer(fmt.Sprintf("收尾门未开启：任务 %s 仍处于 %s（需要全部到达终态）\n", child.Key, child.Status))
-				return nil
-			}
-		}
-		modules, aggregate, err := aggregateFeatureDiff(ctx.Ctx, tasks)
-		if err != nil {
-			ctx.Writer(fmt.Sprintf("✘ 聚合 diff 失败：%v\n", err))
-			return nil
-		}
-		status := featureFinalizeStatus(tasks)
-		ctx.Writer(fmt.Sprintf("收尾预览：%s · %s\n%s", feature.ID, status, formatFeatureDiff(modules, aggregate)))
-		if !confirm {
-			ctx.Writer("确认收尾请附加 --confirm。\n")
-			return nil
-		}
-		feature.Finalize = &task.FeatureFinalize{
-			Actor: ctx.Session.Username, Status: status, AggregateStat: aggregate, At: time.Now().UTC(),
-		}
-		if err := p.featureStore.Update(&feature); err != nil {
-			ctx.Writer(fmt.Sprintf("✘ 保存收尾结果失败：%v\n", err))
-			return nil
-		}
-	}
-	if !confirm {
-		ctx.Writer(fmt.Sprintf("Feature %s 已判定为 %s；待清理 %d 项。重试请附加 --confirm。\n",
-			feature.ID, feature.Finalize.Status, len(feature.Finalize.PendingCleanup)))
-		return nil
-	}
-	cleanupErr := p.retryFeatureCleanup(ctx.Ctx, &feature)
-	cleanupStatus := "cleaned"
-	if cleanupErr != nil {
-		cleanupStatus = "pending"
-	}
-	attempt := "initial"
-	if wasFinalized {
-		attempt = "retry"
-	}
-	p.audit("feature_finalize", feature.ID, fmt.Sprintf("%s attempt=%s cleanup=%s pending=%d",
-		feature.Finalize.Status, attempt, cleanupStatus, len(feature.Finalize.PendingCleanup)))
-	if cleanupErr != nil {
-		ctx.Writer(fmt.Sprintf("✘ 收尾已记录，cleanup 仍待重试：%v\n", cleanupErr))
-		return nil
-	}
-	ctx.Writer(fmt.Sprintf("✔ Feature %s 收尾为 %s；cleanup=%t\n", feature.ID, feature.Finalize.Status, feature.Finalize.Cleaned))
+	result := p.finalizeFeature(ctx.Ctx, ctx.Session.Username, args[0], len(args) == 2)
+	formatFeatureFinalize(result, ctx.Writer)
 	return nil
 }
 
@@ -473,11 +437,11 @@ func featureTaskSetComplete(feature task.Feature, tasks []task.Task) bool {
 
 func featureFinalizeStatus(tasks []task.Task) string {
 	for _, child := range tasks {
-		if child.Status != task.StatusDone {
-			return "closed_partial"
+		if child.Status != task.StatusCompleted {
+			return string(task.FinalizeStatusClosedPartial)
 		}
 	}
-	return "done"
+	return string(task.FinalizeStatusDone)
 }
 
 func aggregateFeatureDiff(ctx context.Context, tasks []task.Task) ([]featureDiffModule, string, error) {
@@ -565,6 +529,7 @@ func (p *DispatcherPlugin) retryFeatureCleanup(ctx context.Context, feature *tas
 	if err := p.featureStore.Update(feature); err != nil {
 		return fmt.Errorf("persist cleanup result: %w", err)
 	}
+	p.publishFeatureEvent("feature.updated", feature.ID)
 	return firstErr
 }
 
@@ -611,4 +576,24 @@ func (p *DispatcherPlugin) handleFeatureDetach(ctx *model.Context, args []string
 	}
 	p.featureDetach(args[0], args[1], args[2], len(args) == 4, ctx.Writer)
 	return nil
+}
+
+// interactionsForFeature 收集 feature 子任务的全部交互快照（读时投影用）。
+func (p *DispatcherPlugin) interactionsForFeature(feature task.Feature) []task.Interaction {
+	ids := make(map[string]struct{}, len(feature.Tasks))
+	for _, id := range feature.Tasks {
+		ids[id] = struct{}{}
+	}
+	var out []task.Interaction
+	for _, item := range p.interactionsM.Store().List() {
+		if _, ok := ids[item.TaskID]; ok {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// featureCounts 计算 feature 的 rollup（任务 + 交互读时投影）。
+func (p *DispatcherPlugin) featureCounts(feature task.Feature) dispatch.FeatureCounts {
+	return dispatch.Rollup(p.tasksForFeature(feature), p.interactionsForFeature(feature))
 }

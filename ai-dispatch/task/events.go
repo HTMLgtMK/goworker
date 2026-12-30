@@ -7,9 +7,19 @@ package task
 //   - EventTaskStatus 低频必达（状态迁移时各发一条）
 //   - EventTaskProgress 高频可丢（addon 端 channel 缓冲 + drop 兜底）
 const (
-	EventTaskStatus   = "task_status"
-	EventTaskProgress = "task_progress"
+	EventTaskStatus      = "task_status"
+	EventTaskProgress    = "task_progress"
+	EventTaskInteraction = "task_interaction"
 )
+
+// InteractionEvent 是 EventTaskInteraction 的载荷：交互创建/终态。
+type InteractionEvent struct {
+	InteractionID string
+	TaskID        string
+	ExecutionID   string
+	Type          InteractionType
+	Status        InteractionStatus
+}
 
 // StatusEvent 是 EventTaskStatus 的载荷：一次状态迁移。
 type StatusEvent struct {

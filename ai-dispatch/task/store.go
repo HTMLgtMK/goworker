@@ -23,7 +23,7 @@ type Store struct {
 
 // Open 打开（或创建）store，并重放已有记录。
 func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("task: mkdir: %w", err)
 	}
 	if err := trimPartialLine(path); err != nil {
@@ -36,9 +36,13 @@ func Open(path string) (*Store, error) {
 	if err := s.replay(); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("task: open %s: %w", path, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("restrict %s: %w", path, err)
 	}
 	s.file = f
 	return s, nil
@@ -83,6 +87,7 @@ func (s *Store) replay() error {
 		if err := json.Unmarshal(line, &t); err != nil || t.ID == "" {
 			continue // 崩溃残留的半行
 		}
+		normalizeLegacySnapshot(&t)
 		if _, ok := s.tasks[t.ID]; !ok {
 			s.order = append(s.order, t.ID)
 		}
@@ -91,7 +96,18 @@ func (s *Store) replay() error {
 	return scanner.Err()
 }
 
-// Add 写入新任务；ID 冲突或状态非 queued 报错。
+// normalizeLegacySnapshot 只读兼容旧模型快照：旧状态映射到新枚举，
+// 不重写旧记录；已是新枚举的保持原样。
+func normalizeLegacySnapshot(t *Task) {
+	if next, ok := legacyStatuses[t.Status]; ok {
+		if t.Status == "rejected" && t.ErrorCode == "" {
+			t.ErrorCode = ErrorCodeReviewRejected
+		}
+		t.Status = next
+	}
+}
+
+// Add 写入新任务；ID 冲突或状态非 created/queued 报错。
 func (s *Store) Add(t *Task) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -101,8 +117,8 @@ func (s *Store) Add(t *Task) error {
 	if _, ok := s.tasks[t.ID]; ok {
 		return fmt.Errorf("task: duplicate id %s", t.ID)
 	}
-	if t.Status != StatusQueued {
-		return fmt.Errorf("task: new task must be %s, got %s", StatusQueued, t.Status)
+	if t.Status != StatusCreated && t.Status != StatusQueued {
+		return fmt.Errorf("task: new task must be %s or %s, got %s", StatusCreated, StatusQueued, t.Status)
 	}
 	if !ValidKind(t.Kind) {
 		return fmt.Errorf("task: invalid kind %q", t.Kind)
@@ -148,6 +164,7 @@ func (s *Store) appendLocked(t *Task) error {
 
 func cloneTask(t Task) Task {
 	t.DependsOn = append([]string(nil), t.DependsOn...)
+	t.Cwd = append([]string(nil), t.Cwd...)
 	t.Commits = append([]string(nil), t.Commits...)
 	return t
 }

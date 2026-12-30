@@ -306,3 +306,60 @@ func TestServerKeepsInitializeWireWithoutInjectedCapabilities(t *testing.T) {
 		t.Fatal("default server unexpectedly advertises an application capability")
 	}
 }
+
+type detachProbeHandler struct {
+	started  chan struct{}
+	canceled chan struct{}
+	finished chan struct{}
+}
+
+func (h *detachProbeHandler) Prompt(ctx context.Context, _ string, _ []protocol.ContentBlock, _ Reporter) (string, error) {
+	close(h.started)
+	<-ctx.Done()
+	close(h.canceled)
+	close(h.finished)
+	return "", ctx.Err()
+}
+
+func TestPromptSurvivesConnectionCloseUntilExplicitServerClose(t *testing.T) {
+	serverEnd, clientEnd := net.Pipe()
+	handler := &detachProbeHandler{started: make(chan struct{}), canceled: make(chan struct{}), finished: make(chan struct{})}
+	server := ServeConn(serverEnd, handler)
+	client, err := NewClient("detach-client", clientEnd, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	go func() {
+		_, _ = client.Prompt(context.Background(), "session-detach", []protocol.ContentBlock{protocol.TextBlock("long work")})
+	}()
+	select {
+	case <-handler.started:
+	case <-time.After(time.Second):
+		t.Fatal("prompt handler did not start")
+	}
+
+	// Client disconnect must not cancel the in-flight prompt (WebSocket reload /
+	// transient network drop); the run keeps going detached.
+	_ = client.Close()
+	select {
+	case <-handler.canceled:
+		t.Fatal("prompt context canceled on client disconnect; detached runs must continue")
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Explicit server Close (daemon shutdown) still cancels detached runs.
+	if err := server.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-handler.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("Server.Close did not cancel detached prompt")
+	}
+	select {
+	case <-server.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Server.Done did not close after detached prompt finished")
+	}
+}

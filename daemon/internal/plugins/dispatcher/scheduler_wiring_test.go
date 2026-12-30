@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	dispatch "github.com/tinguo/goworker/ai-dispatch"
 	"github.com/tinguo/goworker/ai-dispatch/task"
 )
 
@@ -64,13 +65,13 @@ func TestFeatureSchedulerLaunchesAfterApproval(t *testing.T) {
 	)
 	startFeatureScheduler(t, p)
 
-	waitForStatus(t, p, "task_parent", task.StatusAwaitingReview)
+	waitForReview(t, p, "task_parent")
 	child, ok := p.store.Get("task_child")
 	if !ok || child.Status != task.StatusQueued {
 		t.Fatalf("dependent task launched before approval: %+v", child)
 	}
-	p.doApprove(context.Background(), "task_parent", func(string) {})
-	waitForStatus(t, p, "task_child", task.StatusAwaitingReview)
+	p.doResolve(context.Background(), "task_parent", "", func(string) {})
+	waitForReview(t, p, "task_child")
 }
 
 func TestFeatureSchedulerUsesSharedRunningSlots(t *testing.T) {
@@ -90,7 +91,7 @@ func TestFeatureSchedulerUsesSharedRunningSlots(t *testing.T) {
 	delete(p.running, "task_standalone")
 	p.mu.Unlock()
 	p.requestFeatureTick()
-	waitForStatus(t, p, "task_feature", task.StatusAwaitingReview)
+	waitForReview(t, p, "task_feature")
 }
 
 func TestFeatureSchedulerCancelRacesWithDependencyUnlock(t *testing.T) {
@@ -100,13 +101,13 @@ func TestFeatureSchedulerCancelRacesWithDependencyUnlock(t *testing.T) {
 		newFeatureTask("task_child_race", "T002", "child", "T001"),
 	)
 	startFeatureScheduler(t, p)
-	waitForStatus(t, p, "task_parent_race", task.StatusAwaitingReview)
+	waitForReview(t, p, "task_parent_race")
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		p.doApprove(context.Background(), "task_parent_race", func(string) {})
+		p.doResolve(context.Background(), "task_parent_race", "", func(string) {})
 	}()
 	go func() {
 		defer wg.Done()
@@ -119,7 +120,8 @@ func TestFeatureSchedulerCancelRacesWithDependencyUnlock(t *testing.T) {
 	for {
 		var ok bool
 		child, ok = p.store.Get("task_child_race")
-		if ok && (child.Status == task.StatusCancelled || child.Status == task.StatusAwaitingReview) {
+		_, reviewPending := p.pendingReview("task_child_race")
+		if ok && (child.Status == task.StatusCancelled || reviewPending) {
 			break
 		}
 		select {
@@ -129,8 +131,8 @@ func TestFeatureSchedulerCancelRacesWithDependencyUnlock(t *testing.T) {
 		}
 	}
 	parent, _ := p.store.Get("task_parent_race")
-	if parent.Status != task.StatusDone {
-		t.Fatalf("parent status = %s, want done", parent.Status)
+	if parent.Status != task.StatusCompleted {
+		t.Fatalf("parent status = %s, want completed", parent.Status)
 	}
 }
 
@@ -141,7 +143,7 @@ func TestFeatureSchedulerRecoversQueuedTasksOnStart(t *testing.T) {
 		newFeatureTask("task_recover_child", "T002", "child", "T001"),
 	)
 	startFeatureScheduler(t, p)
-	waitForStatus(t, p, "task_recover_root", task.StatusAwaitingReview)
+	waitForReview(t, p, "task_recover_root")
 	if got, _ := p.store.Get("task_recover_child"); got.Status != task.StatusQueued {
 		t.Fatalf("startup recovery bypassed dependency: %s", got.Status)
 	}
@@ -151,13 +153,18 @@ func TestFeatureSchedulerRecoversInterruptedFeatureTask(t *testing.T) {
 	p, _ := newTestPlugin(t)
 	seedFeature(t, p, "feat_interrupted", newFeatureTask("task_interrupted", "T001", "resume"))
 	interrupted, _ := p.store.Get("task_interrupted")
-	interrupted.Status = task.StatusWorking
+	exec, err := p.orch.Executions().BeginNew("task_interrupted", "acp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	interrupted.Status = task.StatusRunning
+	interrupted.CurrentExecutionID = exec.ID
 	if err := p.store.Update(&interrupted); err != nil {
 		t.Fatal(err)
 	}
 
 	startFeatureScheduler(t, p)
-	waitForStatus(t, p, "task_interrupted", task.StatusAwaitingReview)
+	waitForReview(t, p, "task_interrupted")
 }
 
 func TestFeatureCascadeCancelsOnlyQueuedDeadEndClosure(t *testing.T) {
@@ -175,7 +182,7 @@ func TestFeatureCascadeCancelsOnlyQueuedDeadEndClosure(t *testing.T) {
 		t.Fatal(err)
 	}
 	started, _ := p.store.Get("task_started")
-	started.Status = task.StatusWorking
+	started.Status = task.StatusRunning
 	if err := p.store.Update(&started); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +220,7 @@ func TestFeatureDetachRemovesOnlyQueuedDependency(t *testing.T) {
 		newFeatureTask("task_started_detach", "T003", "started", "T001"),
 	)
 	started, _ := p.store.Get("task_started_detach")
-	started.Status = task.StatusWorking
+	started.Status = task.StatusRunning
 	if err := p.store.Update(&started); err != nil {
 		t.Fatal(err)
 	}
@@ -246,5 +253,158 @@ func assertFeatureAudit(t *testing.T, p *DispatcherPlugin, action string) {
 	}
 	if !strings.Contains(string(data), `"action":"`+action+`"`) {
 		t.Fatalf("audit missing %s: %s", action, data)
+	}
+}
+
+func waitForBlockedReason(t *testing.T, p *DispatcherPlugin, taskID, want string) task.Task {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		tk, ok := p.store.Get(taskID)
+		if ok && strings.Contains(tk.BlockedReason, want) {
+			return tk
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("task %s blocked reason = %q, want %q", taskID, tk.BlockedReason, want)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func seedFeatureWithManifest(t *testing.T, p *DispatcherPlugin, feature task.Feature, tasks []task.Task) {
+	t.Helper()
+	if err := p.featureStore.Add(&feature); err != nil {
+		t.Fatal(err)
+	}
+	for i := range tasks {
+		tk := tasks[i]
+		tk.FeatureID = feature.ID
+		tk.Source = "feature"
+		tk.CreatedAt = feature.CreatedAt
+		tk.UpdatedAt = feature.CreatedAt
+		if err := p.store.Add(&tk); err != nil {
+			t.Fatalf("add feature task %s: %v", tk.Key, err)
+		}
+	}
+}
+
+func TestFeatureTaskWithoutReviewNodeAutoDeliversAndUnlocksDownstream(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	p.cfg.Orchestration.MaxParallel = 1
+	off := false
+	now := time.Now().UTC()
+	feature := task.Feature{
+		ID: "feat_auto_deliver", Title: "auto deliver", ImportState: task.ImportComplete,
+		Keys: []string{"T001", "T002"}, Tasks: map[string]string{"T001": "task_auto_parent", "T002": "task_auto_child"},
+		Manifest: []task.FeatureTask{
+			{Key: "T001", Title: "parent", Prompt: "parent", Kind: task.KindGeneral, Repo: t.TempDir(), Worker: "fake", Review: &off},
+			{Key: "T002", Title: "child", Prompt: "child", Kind: task.KindGeneral, Repo: t.TempDir(), Worker: "fake", Review: &off, DependsOn: []string{"T001"}},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	seedFeatureWithManifest(t, p, feature, []task.Task{
+		{ID: "task_auto_parent", Key: "T001", Prompt: "parent", Repo: t.TempDir(), Worker: "fake", Kind: task.KindGeneral, Status: task.StatusQueued},
+		{ID: "task_auto_child", Key: "T002", Prompt: "child", Repo: t.TempDir(), Worker: "fake", Kind: task.KindGeneral, DependsOn: []string{"T001"}, Status: task.StatusQueued},
+	})
+	startFeatureScheduler(t, p)
+
+	waitForStatus(t, p, "task_auto_parent", task.StatusCompleted)
+	waitForStatus(t, p, "task_auto_child", task.StatusCompleted)
+	for _, item := range p.interactionsM.List() {
+		if item.Type == task.InteractionReview {
+			t.Fatalf("review-less flow must not create REVIEW interaction: %+v", item)
+		}
+	}
+	for _, exec := range p.executions.List() {
+		if exec.Status != task.ExecutionCompleted {
+			t.Errorf("execution %s status = %s, want completed", exec.ID, exec.Status)
+		}
+	}
+	counts := p.featureCounts(feature)
+	if counts.Done != 2 || counts.Review != 0 {
+		t.Fatalf("counts = %+v, want done=2 review=0", counts)
+	}
+	if status := dispatch.FeatureStatus(feature, counts); status != "awaiting_finalize" {
+		t.Fatalf("feature status = %q, want awaiting_finalize", status)
+	}
+}
+
+func TestFeatureReviewRejectFailsTaskAndBlocksDownstream(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	p.cfg.Orchestration.MaxParallel = 2
+	seedFeature(t, p, "feat_review_reject",
+		newFeatureTask("task_rej_parent", "T001", "parent"),
+		newFeatureTask("task_rej_child", "T002", "child", "T001"),
+	)
+	startFeatureScheduler(t, p)
+	review := waitForReview(t, p, "task_rej_parent")
+	if review.Type != task.InteractionReview {
+		t.Fatalf("pending interaction type = %s", review.Type)
+	}
+	parent, _ := p.store.Get("task_rej_parent")
+	if parent.CurrentExecutionID == "" {
+		t.Fatal("review task must reference its execution")
+	}
+	exec, ok := p.orch.Executions().Get(parent.CurrentExecutionID)
+	if !ok || exec.Status != task.ExecutionSuspended {
+		t.Fatalf("execution while awaiting review = %+v ok=%v, want suspended", exec, ok)
+	}
+
+	p.doReject(context.Background(), "task_rej_parent", "req-reject-1", func(string) {})
+	failed, _ := p.store.Get("task_rej_parent")
+	if failed.Status != task.StatusFailed || failed.ErrorCode != task.ErrorCodeReviewRejected {
+		t.Fatalf("rejected task = %+v, want failed with REVIEW_REJECTED", failed)
+	}
+	exec, _ = p.orch.Executions().Get(parent.CurrentExecutionID)
+	if exec.Status != task.ExecutionCompleted {
+		t.Fatalf("execution after reject = %s, want completed", exec.Status)
+	}
+	storedReview, _ := p.interactionsM.Get(review.ID)
+	if storedReview.Status != task.InteractionRejected {
+		t.Fatalf("review interaction after reject = %s", storedReview.Status)
+	}
+	child := waitForBlockedReason(t, p, "task_rej_child", "上游 T001 已拒绝")
+	if child.Status != task.StatusQueued {
+		t.Fatalf("downstream task status = %s, want queued (blocked)", child.Status)
+	}
+	data, err := os.ReadFile(filepath.Join(p.paths.AuditDir, "dispatch.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"action":"reject"`) || !strings.Contains(string(data), "req-reject-1") {
+		t.Fatalf("reject audit missing: %s", data)
+	}
+}
+
+func TestFeatureSchedulerDoesNotRelaunchLegacyRunningTaskWithoutExecution(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	seedFeature(t, p, "feat_legacy_running", newFeatureTask("task_legacy_running", "T001", "legacy awaiting review"))
+	legacy, _ := p.store.Get("task_legacy_running")
+	legacy.Status = task.StatusRunning
+	legacy.WorkerSession = "sess_legacy"
+	if err := p.store.Update(&legacy); err != nil {
+		t.Fatal(err)
+	}
+	startFeatureScheduler(t, p)
+	// 旧模型只读映射来的 RUNNING（原 awaiting_review/working）没有 Execution，
+	// 不能被当成崩溃残留重派。
+	deadline := time.After(200 * time.Millisecond)
+	for {
+		select {
+		case <-deadline:
+			got, _ := p.store.Get("task_legacy_running")
+			p.mu.Lock()
+			running := len(p.running)
+			p.mu.Unlock()
+			if running != 0 || got.Status != task.StatusRunning {
+				t.Fatalf("legacy task was relaunched: status=%s running=%d", got.Status, running)
+			}
+			if _, pending := p.pendingReview("task_legacy_running"); pending {
+				t.Fatal("legacy task unexpectedly created a review interaction")
+			}
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }

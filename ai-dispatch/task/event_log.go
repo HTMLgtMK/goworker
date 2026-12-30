@@ -166,6 +166,19 @@ func (l *EventLog) Subscribe(taskID string) ([]TaskEvent, int, <-chan struct{}, 
 	}
 }
 
+// Signal wakes subscribers without writing a durable event (e.g. an execution
+// suspended with a pending interaction and no task-status transition).
+func (l *EventLog) Signal(taskID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for subscriber := range l.subscribers[taskID] {
+		select {
+		case subscriber <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // EventsAfter returns all task events written after cursor and the next cursor.
 func (l *EventLog) EventsAfter(taskID string, cursor int) ([]TaskEvent, int) {
 	l.mu.Lock()

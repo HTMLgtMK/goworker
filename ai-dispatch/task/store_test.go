@@ -25,7 +25,7 @@ func newTask(prompt string) *Task {
 
 func TestTask_TransitionHappyPath(t *testing.T) {
 	tk := newTask("fix the bug")
-	path := []Status{StatusDispatching, StatusWorking, StatusAwaitingReview, StatusMerging, StatusDone}
+	path := []Status{StatusRunning, StatusCompleted}
 	for _, to := range path {
 		if err := tk.Transition(to); err != nil {
 			t.Fatalf("transition %s -> %s: %v", tk.Status, to, err)
@@ -38,10 +38,10 @@ func TestTask_TransitionHappyPath(t *testing.T) {
 
 func TestTask_RejectPath(t *testing.T) {
 	tk := newTask("x")
-	if err := tk.Transition(StatusWorking); err == nil {
-		t.Fatal("queued -> working should be invalid")
+	if err := tk.Transition(StatusCompleted); err == nil {
+		t.Fatal("queued -> completed should be invalid")
 	}
-	if !errors.Is(tk.Transition(StatusWorking), ErrInvalidTransition) {
+	if !errors.Is(tk.Transition(StatusCompleted), ErrInvalidTransition) {
 		t.Fatal("want ErrInvalidTransition")
 	}
 }
@@ -75,7 +75,7 @@ func TestStore_AddUpdateList(t *testing.T) {
 		t.Fatalf("Add: %v", err)
 	}
 
-	if err := a.Transition(StatusDispatching); err != nil {
+	if err := a.Transition(StatusRunning); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Update(a); err != nil {
@@ -83,7 +83,7 @@ func TestStore_AddUpdateList(t *testing.T) {
 	}
 
 	got, ok := store.Get(a.ID)
-	if !ok || got.Status != StatusDispatching {
+	if !ok || got.Status != StatusRunning {
 		t.Fatalf("Get = %+v ok=%v", got, ok)
 	}
 	list := store.List()
@@ -103,7 +103,7 @@ func TestStore_ReplayAcrossReopen(t *testing.T) {
 	if err := store.Add(a); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Transition(StatusDispatching); err != nil {
+	if err := a.Transition(StatusRunning); err != nil {
 		t.Fatal(err)
 	}
 	a.Worktree = "/repo/.goworker/dispatch/x"
@@ -121,7 +121,7 @@ func TestStore_ReplayAcrossReopen(t *testing.T) {
 	if !ok {
 		t.Fatal("task lost after reopen")
 	}
-	if got.Status != StatusDispatching || got.Worktree != a.Worktree {
+	if got.Status != StatusRunning || got.Worktree != a.Worktree {
 		t.Errorf("replayed = %+v", got)
 	}
 }
@@ -182,4 +182,47 @@ func TestStore_DuplicateAndUnknown(t *testing.T) {
 
 func osOpenAppend(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+}
+
+func TestStore_ReadsLegacyStatusesWithoutRewritingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks.jsonl")
+	legacy := "" +
+		`{"id":"task_legacy_working","source":"repl","kind":"code","prompt":"old","repo":"/repo","worker":"claude","status":"working","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}` + "\n" +
+		`{"id":"task_legacy_awaiting","source":"repl","kind":"code","prompt":"old","repo":"/repo","worker":"claude","status":"awaiting_review","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}` + "\n" +
+		`{"id":"task_legacy_done","source":"repl","kind":"code","prompt":"old","repo":"/repo","worker":"claude","status":"done","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}` + "\n" +
+		`{"id":"task_legacy_rejected","source":"repl","kind":"code","prompt":"old","repo":"/repo","worker":"claude","status":"rejected","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect := map[string]Status{
+		"task_legacy_working":  StatusRunning,
+		"task_legacy_awaiting": StatusRunning,
+		"task_legacy_done":     StatusCompleted,
+		"task_legacy_rejected": StatusFailed,
+	}
+	for id, want := range expect {
+		got, ok := store.Get(id)
+		if !ok || got.Status != want {
+			t.Fatalf("legacy %s = %+v ok=%v, want %s", id, got, ok, want)
+		}
+		if id == "task_legacy_rejected" && got.ErrorCode != ErrorCodeReviewRejected {
+			t.Fatalf("legacy rejected error code = %q", got.ErrorCode)
+		}
+	}
+	_ = store.Close()
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("reading legacy snapshots must not rewrite the store file")
+	}
 }

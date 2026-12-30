@@ -10,7 +10,7 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-const agentManifest = `{"title":"agent feature","tasks":[{"key":"T001","title":"first task","worker":"fake","kind":"general"},{"key":"T002","title":"second task","worker":"fake","kind":"general","depends_on":["T001"]}]}`
+const agentManifest = `{"title":"agent feature","cwd":["/tmp"],"tasks":[{"key":"T001","title":"first task","worker":"fake","kind":"general"},{"key":"T002","title":"second task","worker":"fake","kind":"general","depends_on":["T001"]}]}`
 
 func toolByName(t *testing.T, hub *recordingHub, name string) model.Tool {
 	t.Helper()
@@ -53,8 +53,11 @@ func TestDispatcherRegistersFeatureAgentTools(t *testing.T) {
 		}
 	}
 	importTool := toolByName(t, hub, "feature_import")
-	if importTool.Metadata["risk_level"] != "critical" || importTool.Metadata["requires_permission"] != "true" || importTool.Metadata["permission_policy"] != "always_hitl" {
-		t.Fatalf("feature_import metadata = %#v; import must require explicit HITL approval", importTool.Metadata)
+	if importTool.Metadata["risk_level"] != "critical" || importTool.Metadata["requires_permission"] != "true" {
+		t.Fatalf("feature_import metadata = %#v; import must declare critical risk + permission requirement", importTool.Metadata)
+	}
+	if _, forced := importTool.Metadata["permission_policy"]; forced {
+		t.Fatalf("feature_import metadata = %#v; always_hitl would hard-deny dispatch in Auto approval mode", importTool.Metadata)
 	}
 }
 

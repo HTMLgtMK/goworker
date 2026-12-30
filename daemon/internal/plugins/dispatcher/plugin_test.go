@@ -231,9 +231,10 @@ func TestFeatureRecordsSurviveOrchestrationRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		if child.Key == "T001" {
-			child.Status = task.StatusDone
+			child.Status = task.StatusCompleted
 		} else {
-			child.Status = task.StatusRejected
+			child.Status = task.StatusFailed
+			child.ErrorCode = task.ErrorCodeReviewRejected
 		}
 		if err := plugin.store.Update(&child); err != nil {
 			t.Fatal(err)
@@ -368,4 +369,141 @@ func initGitRepo(t *testing.T) string {
 	git("config", "user.name", "dispatch")
 	git("commit", "--allow-empty", "-q", "-m", "init")
 	return dir
+}
+
+// waitForReview 等待任务进入待 review（RUNNING + PENDING REVIEW 交互）。
+func waitForReview(t *testing.T, p *DispatcherPlugin, id string) task.Interaction {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		if item, ok := p.pendingReview(id); ok {
+			return item
+		}
+		if tk, ok := p.store.Get(id); ok && tk.Status.Terminal() {
+			t.Fatalf("task %s ended terminal %s before review", id, tk.Status)
+		}
+		select {
+		case <-deadline:
+			tk, _ := p.store.Get(id)
+			t.Fatalf("task %s did not enter review: %+v", id, tk)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// seedPendingReview 把任务置为 RUNNING + SUSPENDED 执行 + PENDING REVIEW 交互。
+func seedPendingReview(t *testing.T, p *DispatcherPlugin, taskID string) task.Interaction {
+	t.Helper()
+	tk, ok := p.store.Get(taskID)
+	if !ok {
+		t.Fatalf("task %s not found", taskID)
+	}
+	if tk.Status != task.StatusRunning {
+		tk.Status = task.StatusRunning
+		if err := p.store.Update(&tk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tk.CurrentExecutionID == "" {
+		exec, err := p.orch.Executions().BeginNew(taskID, "acp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.orch.Executions().Start(exec.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.orch.Executions().Suspend(exec.ID); err != nil {
+			t.Fatal(err)
+		}
+		tk, _ = p.store.Get(taskID)
+		tk.Status = task.StatusRunning
+		tk.CurrentExecutionID = exec.ID
+		if err := p.store.Update(&tk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	item := task.NewInteraction(taskID, tk.CurrentExecutionID, task.InteractionReview)
+	item.RequestedBy = "test"
+	created, err := p.interactionsM.Request(&item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return created
+}
+
+func TestPlugin_RestartExpiresRuntimeInteractionsAndKeepsReview(t *testing.T) {
+	dispatchDir := filepath.Join(t.TempDir(), "dispatch")
+	cfg := &runtimeconfig.Config{Orchestration: runtimeconfig.OrchestrationConfig{
+		DefaultWorker: "fake",
+		Workers:       []runtimeconfig.WorkerConfig{{Name: "fake", Command: "fake"}},
+	}}
+	paths := runtimeconfig.Paths{DispatchDir: dispatchDir}
+	plugin, _ := func() (*DispatcherPlugin, *recordingHub) {
+		p := NewPlugin(cfg, paths)
+		hub, rh := newRecordingHub()
+		if err := p.Init(hub); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		return p, rh
+	}()
+
+	now := time.Now()
+	feature := task.Feature{
+		ID: "feat_restart_review", Title: "restart", ImportState: "complete",
+		Keys: []string{"T001", "T002"}, Tasks: map[string]string{"T001": "task_review_restart", "T002": "task_approval_restart"},
+	}
+	if err := plugin.featureStore.Add(&feature); err != nil {
+		t.Fatal(err)
+	}
+	for _, tk := range []*task.Task{
+		{ID: "task_review_restart", Source: "feature", FeatureID: feature.ID, Key: "T001", Kind: task.KindGeneral, Repo: t.TempDir(), Worker: "fake", Status: task.StatusQueued, CreatedAt: now, UpdatedAt: now},
+		{ID: "task_approval_restart", Source: "feature", FeatureID: feature.ID, Key: "T002", Kind: task.KindGeneral, Repo: t.TempDir(), Worker: "fake", Status: task.StatusQueued, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := plugin.store.Add(tk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	review := seedPendingReview(t, plugin, "task_review_restart")
+	seedPendingReview(t, plugin, "task_approval_restart")
+	// 把 T002 的 review 交互替换成 APPROVAL（模拟 Worker 回调等待审批时崩溃）
+	for _, item := range plugin.interactionsM.PendingByTask("task_approval_restart") {
+		if _, _, err := plugin.interactionsM.Settle(item.ID, task.InteractionCancelled, nil, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	approval := task.NewInteraction("task_approval_restart", "exec_approval_restart", task.InteractionApproval)
+	approval.RequestedBy = "fake"
+	if _, err := plugin.interactionsM.Request(&approval); err != nil {
+		t.Fatal(err)
+	}
+	if err := plugin.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := NewPlugin(cfg, paths)
+	hub, _ := newRecordingHub()
+	if err := reopened.Init(hub); err != nil {
+		t.Fatalf("reopen Init: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Stop() })
+
+	storedApproval, ok := reopened.interactionsM.Get(approval.ID)
+	if !ok || storedApproval.Status != task.InteractionCancelled {
+		t.Fatalf("approval interaction after restart = %+v ok=%v, want cancelled", storedApproval, ok)
+	}
+	storedReview, ok := reopened.interactionsM.Get(review.ID)
+	if !ok || storedReview.Status != task.InteractionPending {
+		t.Fatalf("review interaction after restart = %+v ok=%v, want pending", storedReview, ok)
+	}
+	exec, ok := reopened.orch.Executions().Get(review.ExecutionID)
+	if !ok || exec.Status != task.ExecutionSuspended {
+		t.Fatalf("review execution after restart = %+v ok=%v, want suspended", exec, ok)
+	}
+
+	// 重启后 Pending REVIEW 仍可处理：resolve → 交付完成
+	reopened.doResolve(context.Background(), "task_review_restart", "req-restart", func(string) {})
+	done, _ := reopened.store.Get("task_review_restart")
+	if done.Status != task.StatusCompleted {
+		t.Fatalf("task after postponed review resolve = %+v", done)
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -242,7 +243,7 @@ func TestFeatureFinalizeRejectsIncompleteTaskSet(t *testing.T) {
 	if err := p.store.Add(present); err != nil {
 		t.Fatal(err)
 	}
-	present.Status = task.StatusDone
+	present.Status = task.StatusCompleted
 	if err := p.store.Update(present); err != nil {
 		t.Fatal(err)
 	}
@@ -270,8 +271,8 @@ func TestFeatureFinalizeWaitsForEveryTaskToReachTerminalState(t *testing.T) {
 		t.Fatal(err)
 	}
 	for key, status := range map[string]task.Status{
-		"T001": task.StatusDone,
-		"T002": task.StatusAwaitingReview,
+		"T001": task.StatusCompleted,
+		"T002": task.StatusRunning,
 	} {
 		child := &task.Task{ID: feature.Tasks[key], FeatureID: feature.ID, Key: key, Kind: task.KindGeneral, Status: task.StatusQueued}
 		if err := p.store.Add(child); err != nil {
@@ -304,7 +305,7 @@ func TestFeatureFinalizeWaitsForEveryTaskToReachTerminalState(t *testing.T) {
 		t.Fatalf("nonterminal feature diff state = %q", payload.State)
 	}
 	active, _ := p.store.Get(feature.Tasks["T002"])
-	active.Status = task.StatusDone
+	active.Status = task.StatusCompleted
 	if err := p.store.Update(&active); err != nil {
 		t.Fatal(err)
 	}
@@ -353,9 +354,9 @@ func TestFeatureFinalizeAggregatesFromEarliestCodeBaseAndMarksPartial(t *testing
 		t.Fatal(err)
 	}
 	children := []task.Task{
-		{ID: feature.Tasks["T001"], FeatureID: feature.ID, Key: "T001", Kind: task.KindCode, Status: task.StatusDone, Repo: repo, BaseCommit: secondBase},
-		{ID: feature.Tasks["T002"], FeatureID: feature.ID, Key: "T002", Kind: task.KindCode, Status: task.StatusDone, Repo: repo, BaseCommit: base},
-		{ID: feature.Tasks["T003"], FeatureID: feature.ID, Key: "T003", Kind: task.KindGeneral, Status: task.StatusRejected},
+		{ID: feature.Tasks["T001"], FeatureID: feature.ID, Key: "T001", Kind: task.KindCode, Status: task.StatusCompleted, Repo: repo, BaseCommit: secondBase},
+		{ID: feature.Tasks["T002"], FeatureID: feature.ID, Key: "T002", Kind: task.KindCode, Status: task.StatusCompleted, Repo: repo, BaseCommit: base},
+		{ID: feature.Tasks["T003"], FeatureID: feature.ID, Key: "T003", Kind: task.KindGeneral, Status: task.StatusFailed, ErrorCode: task.ErrorCodeReviewRejected},
 	}
 	for i := range children {
 		status := children[i].Status
@@ -436,7 +437,7 @@ func TestFeatureFinalizeCleanupRetryKeepsAggregateAndAudits(t *testing.T) {
 	if err := p.store.Add(child); err != nil {
 		t.Fatal(err)
 	}
-	child.Status = task.StatusDone
+	child.Status = task.StatusCompleted
 	if err := p.store.Update(child); err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +560,7 @@ func TestConsoleFeatureDiffAggregatesCompletedUnfinalizedFeature(t *testing.T) {
 	if err := p.store.Add(child); err != nil {
 		t.Fatal(err)
 	}
-	child.Status = task.StatusDone
+	child.Status = task.StatusCompleted
 	if err := p.store.Update(child); err != nil {
 		t.Fatal(err)
 	}
@@ -577,5 +578,182 @@ func TestConsoleFeatureDiffAggregatesCompletedUnfinalizedFeature(t *testing.T) {
 	}
 	if payload.State != "ready" || len(payload.Modules) != 1 || payload.Modules[0].Name != filepath.Base(repo) || !strings.Contains(payload.Modules[0].DiffStat, "console-diff.go") {
 		t.Fatalf("completed unfinalized feature diff = %+v", payload)
+	}
+}
+
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git -C %s %v: %v: %s", dir, args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestAutoDeliveryFailureHandsToReviewAndManualRetryCompletes(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	repo := initGitRepo(t)
+	base := gitIn(t, repo, "rev-parse", "HEAD")
+	branch := "dispatch/task_auto_conflict"
+	gitIn(t, repo, "branch", branch)
+	worktree := filepath.Join(t.TempDir(), "auto-conflict-wt")
+	gitIn(t, repo, "worktree", "add", "-q", worktree, branch)
+	if err := os.WriteFile(filepath.Join(worktree, "worker.go"), []byte("package worker\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, worktree, "add", "worker.go")
+	gitIn(t, worktree, "commit", "-q", "-m", "worker change")
+	// 主分支前进 → worker 分支无法 fast-forward
+	if err := os.WriteFile(filepath.Join(repo, "main-change.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, repo, "add", "main-change.go")
+	gitIn(t, repo, "commit", "-q", "-m", "main change")
+
+	off := false
+	now := time.Now()
+	feature := task.Feature{
+		ID: "feat_auto_conflict", Title: "auto conflict", ImportState: task.ImportComplete,
+		Keys: []string{"T001"}, Tasks: map[string]string{"T001": "task_auto_conflict"},
+		Manifest:  []task.FeatureTask{{Key: "T001", Title: "conflict", Prompt: "conflict", Kind: task.KindCode, Repo: repo, Worker: "fake", Review: &off}},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := p.featureStore.Add(&feature); err != nil {
+		t.Fatal(err)
+	}
+	child := &task.Task{
+		ID: "task_auto_conflict", Source: "feature", FeatureID: feature.ID, Key: "T001",
+		Kind: task.KindCode, Prompt: "conflict", Repo: repo, Worker: "fake",
+		BaseCommit: base, Worktree: worktree, Branch: branch,
+		Status: task.StatusQueued, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := p.store.Add(child); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := p.orch.Executions().BeginNew(child.ID, "acp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exec, err = p.orch.Executions().Start(exec.ID); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := p.store.Get(child.ID)
+	stored.Status = task.StatusRunning
+	stored.CurrentExecutionID = exec.ID
+	if err := p.store.Update(&stored); err != nil {
+		t.Fatal(err)
+	}
+
+	p.finishAutoDelivery(context.Background(), &stored)
+
+	afterFail, _ := p.store.Get(child.ID)
+	if afterFail.Status != task.StatusRunning {
+		t.Fatalf("task after delivery failure = %s, want running (not lost)", afterFail.Status)
+	}
+	execAfter, _ := p.orch.Executions().Get(exec.ID)
+	if execAfter.Status != task.ExecutionSuspended {
+		t.Fatalf("execution after delivery failure = %s, want suspended", execAfter.Status)
+	}
+	pending := p.interactionsM.PendingByTask(child.ID)
+	if len(pending) != 1 || pending[0].Type != task.InteractionReview {
+		t.Fatalf("pending interactions = %+v, want one REVIEW", pending)
+	}
+	if !strings.Contains(string(pending[0].Payload), "auto_delivery_failed") {
+		t.Fatalf("review payload = %s, want failure reason", pending[0].Payload)
+	}
+	if _, err := os.Stat(filepath.Join(worktree, "worker.go")); err != nil {
+		t.Fatalf("worker artifact lost after auto delivery failure: %v", err)
+	}
+
+	// 人工修复分叉（只动测试夹具的 main），resolve 走同一交付节点成功完成
+	gitIn(t, repo, "reset", "--hard", base)
+	p.doResolve(context.Background(), child.ID, "req-auto-retry", func(string) {})
+
+	done, _ := p.store.Get(child.ID)
+	if done.Status != task.StatusCompleted {
+		t.Fatalf("task after manual resolve = %s, want completed", done.Status)
+	}
+	execDone, _ := p.orch.Executions().Get(exec.ID)
+	if execDone.Status != task.ExecutionCompleted {
+		t.Fatalf("execution after delivery = %s, want completed", execDone.Status)
+	}
+	if _, err := os.Stat(worktree); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree not cleaned after delivery: %v", err)
+	}
+	audit, err := os.ReadFile(filepath.Join(p.paths.AuditDir, "dispatch.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"action":"review_resolve"`, `"action":"deliver"`, "req-auto-retry"} {
+		if !strings.Contains(string(audit), want) {
+			t.Errorf("audit missing %s: %s", want, audit)
+		}
+	}
+}
+
+func TestDeliverTaskSerializesConcurrentMerges(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	repo := initGitRepo(t)
+	base := gitIn(t, repo, "rev-parse", "HEAD")
+	type fixture struct{ id, branch string }
+	fixtures := []fixture{{"task_par_a", "dispatch/parallel-a"}, {"task_par_b", "dispatch/parallel-b"}}
+	for _, fx := range fixtures {
+		gitIn(t, repo, "branch", fx.branch)
+		wt := filepath.Join(t.TempDir(), fx.id)
+		gitIn(t, repo, "worktree", "add", "-q", wt, fx.branch)
+		if err := os.WriteFile(filepath.Join(wt, fx.id+".txt"), []byte(fx.id+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, wt, "add", fx.id+".txt")
+		gitIn(t, wt, "commit", "-q", "-m", fx.id)
+		now := time.Now()
+		tk := &task.Task{
+			ID: fx.id, Kind: task.KindCode, Repo: repo, Worker: "fake",
+			BaseCommit: base, Worktree: wt, Branch: fx.branch,
+			Status: task.StatusQueued, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := p.store.Add(tk); err != nil {
+			t.Fatal(err)
+		}
+		stored, _ := p.store.Get(tk.ID)
+		stored.Status = task.StatusRunning
+		if err := p.store.Update(&stored); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	errs := make([]error, len(fixtures))
+	var wg sync.WaitGroup
+	for i, fx := range fixtures {
+		wg.Add(1)
+		go func(idx int, id string) {
+			defer wg.Done()
+			errs[idx] = p.deliverTask(context.Background(), id, "auto")
+		}(i, fx.id)
+	}
+	wg.Wait()
+	succeeded := 0
+	for _, err := range errs {
+		if err == nil {
+			succeeded++
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("concurrent deliveries succeeded=%d, want exactly 1 (merges must serialize)", succeeded)
+	}
+	head := gitIn(t, repo, "rev-parse", "HEAD")
+	if head == base {
+		t.Fatal("main branch did not advance after delivery")
+	}
+	completed := 0
+	for _, fx := range fixtures {
+		tk, _ := p.store.Get(fx.id)
+		if tk.Status == task.StatusCompleted {
+			completed++
+		}
+	}
+	if completed != 1 {
+		t.Fatalf("completed tasks = %d, want 1", completed)
 	}
 }

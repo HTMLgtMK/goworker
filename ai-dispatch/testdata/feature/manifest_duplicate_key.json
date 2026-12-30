@@ -1,4 +1,5 @@
 {
+  "cwd": ["/tmp"],
   "title": "重复 key 样本",
   "tasks": [
     {

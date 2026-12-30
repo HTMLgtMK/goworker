@@ -1,9 +1,7 @@
 package dispatcher
 
 import (
-	"fmt"
 	"log/slog"
-	"strings"
 
 	dispatch "github.com/tinguo/goworker/ai-dispatch"
 	"github.com/tinguo/goworker/ai-dispatch/task"
@@ -52,11 +50,25 @@ func (p *DispatcherPlugin) runFeatureTick() {
 		running[id] = struct{}{}
 	}
 	p.mu.Unlock()
+	// 崩溃恢复：RUNNING 且不在 running 表里、且不是挂起等待交互的任务重新 launch
+	// （恢复沿用原 Execution ID；已挂起等 review/approval 的任务绝不重派）。
 	for i := range ownedTasks {
-		if ownedTasks[i].Status != task.StatusDispatching && ownedTasks[i].Status != task.StatusWorking {
+		if ownedTasks[i].Status != task.StatusRunning {
 			continue
 		}
 		if _, exists := running[ownedTasks[i].ID]; exists {
+			continue
+		}
+		if p.awaitingInteraction(ownedTasks[i].ID) {
+			continue
+		}
+		// 只有持久化了活跃 Execution 的 RUNNING 才是崩溃残留可恢复；
+		// 旧模型只读映射来的 awaiting_review/working 任务没有 Execution 记录，不能重派。
+		active, ok := p.orch.Executions().ActiveForTask(ownedTasks[i].ID)
+		if !ok {
+			continue
+		}
+		if active.Status == task.ExecutionSuspended {
 			continue
 		}
 		p.launch(&ownedTasks[i])
@@ -69,9 +81,10 @@ func (p *DispatcherPlugin) runFeatureTick() {
 	}
 	p.mu.Lock()
 	active := len(p.running)
+	// 已在跑的排队任务在本次 tick 里视为 running，避免重复计入可派发集合。
 	for i := range ownedTasks {
 		if _, exists := p.running[ownedTasks[i].ID]; exists && ownedTasks[i].Status == task.StatusQueued {
-			ownedTasks[i].Status = task.StatusDispatching
+			ownedTasks[i].Status = task.StatusRunning
 		}
 	}
 	p.mu.Unlock()
@@ -99,99 +112,19 @@ func (p *DispatcherPlugin) runFeatureTick() {
 	}
 }
 
-func (p *DispatcherPlugin) featureCascade(featureID, failedKey string, confirm bool, write func(string)) {
-	p.transitionMu.Lock()
-	defer p.transitionMu.Unlock()
-
-	feature, ok := p.featureStore.Get(featureID)
-	if !ok {
-		write(fmt.Sprintf("✘ Feature %s 不存在\n", featureID))
-		return
-	}
-	var failed task.Task
-	found := false
-	for _, tk := range p.tasksForFeature(feature) {
-		if tk.Key == failedKey {
-			failed, found = tk, true
-			break
-		}
-	}
-	if !found {
-		write(fmt.Sprintf("✘ Feature %s 中不存在任务 %s\n", featureID, failedKey))
-		return
-	}
-	if failed.Status != task.StatusFailed && failed.Status != task.StatusRejected && failed.Status != task.StatusCancelled {
-		write(fmt.Sprintf("✘ 级联起点 %s 必须是 failed、rejected 或 cancelled，当前为 %s\n", failedKey, failed.Status))
-		return
-	}
-
-	tasks := p.tasksForFeature(feature)
-	closure := dispatch.CascadeClosure(tasks, failedKey)
-	if len(closure) == 0 {
-		write("没有需要级联取消的未开始下游任务。\n")
-		return
-	}
-	write("将取消：" + strings.Join(closure, ", ") + "\n")
-	if !confirm {
-		write("确认请追加 --confirm。\n")
-		return
-	}
-	byKey := make(map[string]task.Task, len(tasks))
-	for _, tk := range tasks {
-		byKey[tk.Key] = tk
-	}
-	for _, key := range closure {
-		tk := byKey[key]
-		if err := tk.Transition(task.StatusCancelled); err != nil {
-			write(fmt.Sprintf("✘ 取消 %s 失败：%v\n", key, err))
-			return
-		}
-		if err := p.updateTask(&tk); err != nil {
-			write(fmt.Sprintf("✘ 保存 %s 失败：%v\n", key, err))
-			return
-		}
-	}
-	p.audit("feature_cascade", featureID, "upstream="+failedKey+";cancelled="+strings.Join(closure, ","))
-	write("✔ 已级联取消：" + strings.Join(closure, ", ") + "\n")
+func (p *DispatcherPlugin) featureCascade(featureID, failedKey string, confirm bool, write func(string)) CascadeResult {
+	result := p.cascadeFeature(featureID, failedKey, confirm)
+	formatCascadeResult(result, write)
+	return result
 }
 
-func (p *DispatcherPlugin) featureDetach(featureID, taskKey, upstreamKey string, confirm bool, write func(string)) {
-	p.transitionMu.Lock()
-	defer p.transitionMu.Unlock()
+func (p *DispatcherPlugin) featureDetach(featureID, taskKey, upstreamKey string, confirm bool, write func(string)) DetachResult {
+	result := p.detachFeature(featureID, taskKey, upstreamKey, confirm)
+	formatDetachResult(result, write)
+	return result
+}
 
-	feature, ok := p.featureStore.Get(featureID)
-	if !ok {
-		write(fmt.Sprintf("✘ Feature %s 不存在\n", featureID))
-		return
-	}
-	taskID, ok := feature.Tasks[taskKey]
-	if !ok {
-		write(fmt.Sprintf("✘ Feature %s 中不存在任务 %s\n", featureID, taskKey))
-		return
-	}
-	tk, ok := p.store.Get(taskID)
-	if !ok {
-		write(fmt.Sprintf("✘ 任务 %s 不存在\n", taskID))
-		return
-	}
-	if tk.Status != task.StatusQueued {
-		write(fmt.Sprintf("✘ 任务 %s 已开始，只有未开始任务可移除依赖\n", taskKey))
-		return
-	}
-	if !dispatch.RemoveDependency(&tk, upstreamKey) {
-		write(fmt.Sprintf("✘ 任务 %s 不依赖 %s\n", taskKey, upstreamKey))
-		return
-	}
-	write(fmt.Sprintf("将从 %s 移除依赖 %s。\n", taskKey, upstreamKey))
-	if !confirm {
-		write("确认请追加 --confirm。\n")
-		return
-	}
-	if err := p.store.Update(&tk); err != nil {
-		write(fmt.Sprintf("✘ 保存依赖变更失败：%v\n", err))
-		return
-	}
-	p.audit("feature_detach_dep", featureID, "task="+taskKey+";upstream="+upstreamKey)
-	write(fmt.Sprintf("✔ 已移除 %s 对 %s 的依赖\n", taskKey, upstreamKey))
-	p.requestFeatureTick()
+// awaitingInteraction 报告任务是否有 PENDING 交互（等待人工，不得重派）。
+func (p *DispatcherPlugin) awaitingInteraction(taskID string) bool {
+	return len(p.interactionsM.PendingByTask(taskID)) > 0
 }

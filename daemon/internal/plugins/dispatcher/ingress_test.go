@@ -154,12 +154,11 @@ func TestIngress_AttachReplaysNativeUpdatesAndCompletes(t *testing.T) {
 		Status: task.StatusQueued, CreatedAt: now, UpdatedAt: now,
 	}
 	seedFeatureOwnedTask(t, p, tk)
-	setTaskStatus(t, p, tk, task.StatusDispatching)
-	setTaskStatus(t, p, tk, task.StatusWorking)
+	setTaskStatus(t, p, tk, task.StatusRunning)
 	appendTaskEvent(t, p, tk.ID, `{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"inspect state"}}`)
 	appendTaskEvent(t, p, tk.ID, `{"sessionUpdate":"tool_call","toolCallId":"tool_1","title":"git status","status":"in_progress"}`)
 	appendTaskEvent(t, p, tk.ID, `{"sessionUpdate":"tool_call_update","toolCallId":"tool_1","status":"completed","rawOutput":"clean"}`)
-	setTaskStatus(t, p, tk, task.StatusAwaitingReview)
+	setTaskStatus(t, p, tk, task.StatusCompleted)
 
 	fc, sessionID := newIngressSession(t, p, t.TempDir())
 	clearIngressUpdates()
@@ -206,8 +205,7 @@ func TestIngress_AttachStreamsLiveUpdatesAndCompletes(t *testing.T) {
 		Status: task.StatusQueued, CreatedAt: now, UpdatedAt: now,
 	}
 	seedFeatureOwnedTask(t, p, tk)
-	setTaskStatus(t, p, tk, task.StatusDispatching)
-	setTaskStatus(t, p, tk, task.StatusWorking)
+	setTaskStatus(t, p, tk, task.StatusRunning)
 	appendTaskEvent(t, p, tk.ID, `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"history"}}`)
 	p.mu.Lock()
 	p.running[tk.ID] = func() {}
@@ -231,7 +229,7 @@ func TestIngress_AttachStreamsLiveUpdatesAndCompletes(t *testing.T) {
 		t.Fatalf("history = %q", got)
 	}
 	appendTaskEvent(t, p, tk.ID, `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"live"}}`)
-	setTaskStatus(t, p, tk, task.StatusAwaitingReview)
+	setTaskStatus(t, p, tk, task.StatusCompleted)
 	p.mu.Lock()
 	delete(p.running, tk.ID)
 	p.mu.Unlock()
@@ -261,11 +259,10 @@ func TestIngress_AttachSkipsMalformedStoredUpdate(t *testing.T) {
 		Status: task.StatusQueued, CreatedAt: now, UpdatedAt: now,
 	}
 	seedFeatureOwnedTask(t, p, tk)
-	setTaskStatus(t, p, tk, task.StatusDispatching)
-	setTaskStatus(t, p, tk, task.StatusWorking)
+	setTaskStatus(t, p, tk, task.StatusRunning)
 	appendTaskEvent(t, p, tk.ID, `{}`)
 	appendTaskEvent(t, p, tk.ID, `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"still here"}}`)
-	setTaskStatus(t, p, tk, task.StatusAwaitingReview)
+	setTaskStatus(t, p, tk, task.StatusCompleted)
 
 	fc, sessionID := newIngressSession(t, p, t.TempDir())
 	clearIngressUpdates()

@@ -32,24 +32,32 @@
 
 ```
 ai-dispatch/                      ← 新独立 module（stdlib only，零 goworker 依赖）
-  protocol/                       ← ACP wire 协议：JSON-RPC 2.0 编解码 + 双端方法集
-    jsonrpc.go                    ←   frame 读写、request/notification/error
-    methods.go                    ←   initialize/session.new/session.prompt/session.update/
-    spec.go                       ←   类型定义（AgentCard/SessionUpdate/PermissionRequest…）
-  task/                           ← 任务模型与队列
-    task.go                       ←   Task + 状态机
-    store.go                      ←   JSONL 追加持久化（崩溃恢复重放），风格对齐 ai-runtime/session
-  client.go                       ← ACP Client 角色：spawn 子进程、驱动一个任务到终点
-  server.go                       ← ACP Agent 角色：对外任务入口（stdio / unix socket）
+  task/                           ← 领域模型与持久化
+    task.go / execution.go / interaction.go / feature.go
+                                    ← Task / Execution / Interaction / Feature 模型与生命周期
+    task.go 状态机：created→queued→running→completed|failed|cancelled
+    store.go / execution_store.go / interaction_store.go / feature_store.go
+                                    ← JSONL 追加持久化（崩溃恢复重放）
+    feature_projection.go / display_status.go
+                                    ← 读时派生 Feature 投影与 displayStatus
+    events.go / event_log.go        ← 事件契约（task_status/task_progress/task_interaction）
+  client.go / server.go             ← ACP Client/Agent 角色（worker 子进程与外部入口）
+  outcome.go                        ← DispatchOutcome（Continue/Suspend/Complete/Fail）+ AgentRuntime 契约
+  service.go                        ← TaskService 写路径 + ExecutionCoordinator
+  interaction_manager.go            ← Interaction 应用服务（创建/查询/Resolve/Reject/幂等）
+  orchestrator.go                   ← 驱动单次 Execution：prepare → spawn → prompt → 收集产物 → DispatchOutcome
+  event_bus.go                      ← 统一领域事件总线（SSE 回放窗口 / Last-Event-ID）
+  scheduler.go                      ← DAG 调度与 Feature 投影（纯函数）
+  workspace.go                      ← git 操作：DetectGit / HeadCommit / AddWorktree / RemoveWorktree / CollectCommits
 
 daemon/internal/plugins/dispatcher/  ← dispatcher 插件（daemon 侧适配）
-  plugin.go                       ← plugin.Plugin 生命周期 + 命令注册 + 事件广播
-  workers.go                      ← worker 注册表（config → launch 描述）
-  worktree.go                     ← git worktree 隔离与清理
-  review.go                       ← HITL 审批门禁（复用 hitl.Decision 通道）
-  commands.go                     ← /dispatch /workers 命令实现
+  plugin.go                         ← 插件生命周期 + Review/交付/取消节点 + ACP ingress + 任务观察
+  feature.go / feature_console.go   ← /orchestration 命令、导入幂等、收尾、Feature console 投影
+  scheduler_wiring.go               ← 事件驱动 tick、恢复、级联/移除依赖
+  agent_tools.go                    ← feature_* agent 工具
+  api.go                            ← REST + SSE API（<DispatchDir>/api.sock）
+  register.go                       ← 插件注册
 ```
-
 依赖方向：`daemon/internal/plugins/dispatcher → ai-dispatch → (stdlib)`；`ai-runtime` 不感知 dispatcher。
 
 ## 4. 任务模型与状态机
@@ -60,7 +68,8 @@ type Task struct {
     Source     string    // "repl" | "acp:<client-name>"
     Kind       string    // "code" | "general"，决定隔离要求与产物形态
     Prompt     string    // 任务描述（自然语言）
-    Repo       string    // code 任务必填且必须为 git 仓库；general 任务可选
+    Repo       string    // code 任务必填且必须为 git 仓库；general 任务可选（= Cwd[0]）
+    Cwd        []string  // 授权工作目录列表；feature task 的 cwd 不得超出 feature cwd scope
     Worker     string    // worker 名称
     Status     Status
     BaseCommit string    // 仅 code 任务：派发时的 HEAD SHA，commit 收集边界
@@ -313,7 +322,34 @@ Render 输出形态：
 
 ## 12. Feature 编排与审查台（当前公共接口）
 
-Feature orchestration is the only public worker orchestration model. It is default-on and has no enable gates. Worker configuration is under `orchestration:`; the old public `dispatch:` configuration is removed. Internal Go module/import paths remain `ai-dispatch`, and the worker ACP socket stays at `<config-dir>/dispatch/acp.sock` without standalone task submission or recovery.
+当前实现采用 Task / Execution / Interaction 三层领域模型 + Feature 编排层，完整规划见
+[dispatcher-domain-model-refactor.md](dispatcher-domain-model-refactor.md)。
+
+### 12.1 领域模型
+
+| 领域对象 | 状态 | 说明 |
+|---|---|---|
+| Task | `created` / `queued` / `running` / `completed` / `failed` / `cancelled` | 表达工作是否完成，不表达 Agent 是否在跑；终态后不能再创建有效 Execution |
+| Execution | `created` / `running` / `suspended` / `completed` / `failed` / `cancelled` | 一次 Agent 执行过程；恢复沿用原 ID，重试创建新 Execution（sequence+1）；一个 Task 可有多次 Execution |
+| Interaction | `pending` / `resolved` / `rejected` / `expired` / `cancelled` | `approval` / `review` / `user_input` / `selection`；幂等响应、同一 Execution 只允许一个阻塞 PENDING |
+| Feature | 读时派生：pending / running / review（可选）/ awaiting_finalize / done / closed_partial | 唯一落盘的 feature 级终态是 `FeatureFinalize` |
+
+- 下游就绪 = 上游 Task 全部 `completed`（review 节点 RESOLVED 且交付完成之后，不是 worker 执行结束）。
+- 上游非 completed 终态（failed / cancelled）→ 下游保持 queued 并派生 `blocked_reason`；操作者二选一：级联取消 / 移除依赖（确认 + 审计）。
+- 持久化：`tasks.jsonl`、`features.jsonl`、`executions.jsonl`、`interactions.jsonl`（JSONL 单写宿主；旧状态快照只读兼容映射，不重写旧文件）。
+- 旧 Task 状态（`dispatching` / `working` / `awaiting_review` / `merging` / `done` / `rejected`）已移除；Review / Approval 不再是 Task 状态。
+
+### 12.2 可选 review 节点与交付节点
+
+manifest 的 task 可声明 `"review": false`（缺省 / `true` = 流程包含 review 节点）：
+
+- 含 review 节点：worker 执行成功（产物已收集）→ Execution `suspended` + 创建 REVIEW Interaction；`resolve` → 交付节点；`reject` → Task `failed`（`error_code = REVIEW_REJECTED`），下游阻塞。
+- 不含 review 节点：执行成功直接进入交付节点，不创建 REVIEW Interaction，下游立即解锁。
+- 交付节点唯一路径：code 任务 `ff merge` → 清理 worktree/分支 → Execution `completed` → Task `completed`；general 任务直接完成。人工 Resolve 与自动交付共用同一实现与同一把状态迁移锁（并行 code 任务合并串行）。
+- 自动交付失败（ff 冲突 / 分叉 / worktree 异常）不丢产物：Execution 保持挂起并创建 REVIEW Interaction 交人工，下游保持阻塞。
+- 审计：feature 创建、review resolve/reject、人工/自动交付、级联、移除依赖、收尾与终态判定全部落 `audit/dispatch.jsonl`。
+
+Worker 配置（`orchestration:`）与 `/orchestration` 命令保持不变：
 
 ```yaml
 orchestration:
@@ -325,22 +361,33 @@ orchestration:
   max_parallel: 2
 ```
 
-The public command is `/orchestration`:
-
-- `/orchestration import <manifest.json|tasks.md> --dry-run` previews; use `--confirm` to import.
+- `/orchestration import <manifest.json|tasks.md> --dry-run` previews; use `--confirm` to import. Feature manifest 的 `cwd` 可声明授权工作目录 scope（多目录保序，缺省 `/tmp`）；task `cwd` 可收窄为 scope 内目录，解析 symlink 后不得越界；`sandbox.allowed_work_dir` 非空时 feature cwd 也须在边界内。general 任务不再回退进程 cwd。
 - `/orchestration list` and `/orchestration show <feature_id>` inspect Features and their children.
 - `/orchestration cascade <feature_id> <task_key> --confirm`, `/orchestration detach <feature_id> <task_key> <upstream_key> --confirm`, and `/orchestration finalize <feature_id> --confirm` manage Feature lifecycle.
 - `/orchestration workers` lists configured workers.
 
-There is no `/dispatch` or free-text/`--detach` task submission and no generic task approve/reject/cancel/complete command. Feature actions are scoped by `feature_id + task_key`; the daemon validates every action against `allowed_actions`. Feature children use the existing worker lifecycle and trace. Standalone persisted task/event rows are test data only: they are not migrated, rewritten, deleted, or recovered as standalone work, and no worktree or branch is touched by that policy.
+There is no `/dispatch` or free-text/`--detach` task submission and no generic task approve/reject/cancel/complete command. Feature actions are scoped by `feature_id + task_key`; the daemon validates every action against `allowed_actions`. Standalone persisted task rows are not recovered as standalone work and no worktree or branch is touched by that policy.
 
-### ACP console contract
+### ACP console contract（第一阶段对外协议）
 
-- `--console/features` lists Features.
-- `--console/feature <id>` returns the Feature snapshot and its children.
+- `--console/features` lists Features（counts 的 `review` 来自 PENDING REVIEW Interaction）。
+- `--console/feature <id>` returns the Feature snapshot and its children; task projection includes `current_execution_id`、`pending_interactions` 与 operator 的 `allowed_actions`。
 - `--console/feature-diff <id>` returns the Feature aggregate diff.
-- `--console/orchestration/tasks` returns the task catalog update `goworker_orchestration_task_list`, containing Feature children only and including `feature_id` and `feature_task_key` on each child. It is not a standalone task catalog.
-- `--orchestration/action {JSON}` accepts `{feature_id, action, task_key?, upstream_key?}`. Actions are `approve`, `reject`, `cancel`, `cascade`, `detach`, and `finalize`; authorization remains daemon-owned and Feature-scoped.
+- `--console/orchestration/tasks` returns the task catalog update `goworker_orchestration_task_list`（Feature children only），每条含 `feature_id`、`feature_task_key`、`display_status`、`pending_interactions`、`current_execution_id`、`error_code`。
+- `--console/task <id>` returns task detail，含 `executions` 历史。
+- `--orchestration/action {JSON}` accepts `{feature_id, action, task_key?, upstream_key?, request_id?}`. Actions are `resolve`, `reject`, `cancel`, `cascade`, `detach`, and `finalize`; `resolve` / `reject` settle the task's pending REVIEW Interaction（`request_id` 幂等），authorization remains daemon-owned and Feature-scoped.
 - Read-only task detail and trace remain task-scoped, but accept only tasks owned by a Feature.
 
-The frozen, unimplemented direct-task MCP proposal in [spec 011](../specs/011-dispatcher-mcp/spec.md) is superseded. Do not add a second task submission surface. See the [Feature orchestration specification](../specs/012-feature-orchestrator/spec.md) and [acceptance gates](../specs/012-feature-orchestrator/quickstart.md).
+### REST + SSE（已确定的目标协议形态）
+
+Daemon 在 `<config-dir>/dispatch/api.sock` 提供 REST + SSE（`goworker web` 通过 `GOWORKER_DISPATCH_API_SOCKET` 传给网关）：
+
+- Feature：`POST /api/features/import`（`manifest` / `request_key` / `dry_run`）· `GET /api/features` · `GET /api/features/{featureId}` · `POST /api/features/{featureId}/finalize` · `POST /api/features/{featureId}/tasks/{taskKey}/cascade` · `POST /api/features/{featureId}/tasks/{taskKey}/detach`
+- Task：`POST /api/tasks` · `GET /api/tasks` · `GET /api/tasks/{taskId}` · `POST /api/tasks/{taskId}/cancel`
+- Execution：`GET /api/tasks/{taskId}/executions` · `GET /api/executions/{executionId}` · `POST /api/executions/{executionId}/retry`
+- Interaction：`GET /api/tasks/{taskId}/interactions` · `GET /api/interactions/{interactionId}` · `POST /api/interactions/{interactionId}/resolve` · `POST /api/interactions/{interactionId}/reject`（body `{request_id?, response?}`；幂等、仅 PENDING 可处理，终态不再接受新响应）
+- Task 查询返回 `status`、`currentExecutionId`、`displayStatus`（`PENDING` / `RUNNING` / `SUSPENDED` / `WAITING_FOR_APPROVAL` / `WAITING_FOR_REVIEW` / `WAITING_FOR_INPUT` / `WAITING_FOR_SELECTION` / `COMPLETED` / `FAILED` / `CANCELLED`）与 `pendingInteractions`。
+- `GET /api/events`（SSE）：发布 `feature.created/updated/finalized`、`task.*`、`execution.*`、`interaction.*` 领域事件，携带 Task / Execution 关联 ID；支持 `Last-Event-ID` 断线重连，重连后客户端经 REST 重取完整状态；事件发布失败不影响已提交的领域状态。
+- 客户端（Web / VS Code）只按服务端给出的 `status` / `displayStatus` / `pendingInteractions` 渲染，不假设所有任务经过固定 review 流程。
+
+The frozen, unimplemented direct-task MCP proposal in [spec 011](../specs/011-dispatcher-mcp/spec.md) is superseded. Do not add a second task submission surface. See the [Feature orchestration specification](../specs/012-feature-orchestrator/spec.md), [domain model refactor tasks](../specs/013-dispatcher-domain-model/tasks.md), and [acceptance gates](../specs/012-feature-orchestrator/quickstart.md).

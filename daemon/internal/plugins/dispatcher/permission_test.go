@@ -11,6 +11,7 @@ import (
 	aiacp "github.com/tinguo/goworker/ai-acp"
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	dispatch "github.com/tinguo/goworker/ai-dispatch"
+	"github.com/tinguo/goworker/ai-dispatch/task"
 	runtimeconfig "github.com/tinguo/goworker/ai-runtime/config"
 )
 
@@ -283,5 +284,104 @@ func TestRunOptions_AskWithoutTaskIDFallsBackToDeny(t *testing.T) {
 	}
 	if opts := p.runOptions("fake", "task_1", context.Background()); len(opts) != 1 {
 		t.Errorf("opts = %d, want 1（有 taskID 时装 ask 策略）", len(opts))
+	}
+}
+
+func seedRunningTaskWithExecution(t *testing.T, p *DispatcherPlugin, taskID string) (string, string) {
+	t.Helper()
+	feature := task.Feature{
+		ID: "feat_" + taskID, Title: "permission test", ImportState: "complete",
+		Keys: []string{"T001"}, Tasks: map[string]string{"T001": taskID},
+	}
+	if err := p.featureStore.Add(&feature); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	child := &task.Task{
+		ID: taskID, Source: "feature", FeatureID: feature.ID, Key: "T001",
+		Kind: task.KindGeneral, Prompt: "perm", Repo: t.TempDir(), Worker: "fake",
+		Status: task.StatusQueued, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := p.store.Add(child); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := p.orch.Executions().BeginNew(taskID, "acp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exec, err = p.orch.Executions().Start(exec.ID); err != nil {
+		t.Fatal(err)
+	}
+	child.Status = task.StatusRunning
+	child.CurrentExecutionID = exec.ID
+	if err := p.store.Update(child); err != nil {
+		t.Fatal(err)
+	}
+	return feature.ID, exec.ID
+}
+
+func TestAskPermissionApproval_CreatesSuspendsAndSettlesInteraction(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	_, execID := seedRunningTaskWithExecution(t, p, "task_perm_ok")
+
+	suspendedDuring := make(chan string, 1)
+	observer := newACPPeer(t, func(protocol.PermissionRequest) (any, error) {
+		exec, _ := p.orch.Executions().Get(execID)
+		suspendedDuring <- string(exec.Status)
+		return protocol.SelectedPermissionOutcome("allow_once"), nil
+	})
+	p.addLiveRoute("task_perm_ok", acpRoute{server: observer, sessionID: "sess-1"})
+
+	optionID, err := p.askPermissionApproval("fake", "task_perm_ok", context.Background())(context.Background(), testPermissionRequest())
+	if err != nil {
+		t.Fatalf("askPermissionApproval: %v", err)
+	}
+	if optionID != "allow_once" {
+		t.Fatalf("optionID = %q", optionID)
+	}
+	select {
+	case status := <-suspendedDuring:
+		if status != string(task.ExecutionSuspended) {
+			t.Fatalf("execution during approval wait = %s, want suspended", status)
+		}
+	default:
+		t.Fatal("observer did not observe execution suspension")
+	}
+
+	items := p.interactionsM.ListByTask("task_perm_ok")
+	if len(items) != 1 {
+		t.Fatalf("interactions = %+v, want 1 approval interaction", items)
+	}
+	item := items[0]
+	if item.Type != task.InteractionApproval || item.Status != task.InteractionResolved || item.ExecutionID != execID {
+		t.Fatalf("approval interaction = %+v", item)
+	}
+	if !strings.Contains(string(item.Response), "allow_once") {
+		t.Fatalf("interaction response = %s", item.Response)
+	}
+	exec, _ := p.orch.Executions().Get(execID)
+	if exec.Status != task.ExecutionRunning {
+		t.Fatalf("execution after approval = %s, want running (resumed)", exec.Status)
+	}
+}
+
+func TestAskPermissionApproval_NoObserverDeniesAndSettlesRejected(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	_, execID := seedRunningTaskWithExecution(t, p, "task_perm_deny")
+
+	if _, err := p.askPermissionApproval("fake", "task_perm_deny", context.Background())(context.Background(), testPermissionRequest()); err == nil {
+		t.Fatal("no observer should deny")
+	}
+	items := p.interactionsM.ListByTask("task_perm_deny")
+	if len(items) != 1 || items[0].Type != task.InteractionApproval || items[0].Status != task.InteractionRejected {
+		t.Fatalf("interactions = %+v, want one rejected approval", items)
+	}
+	exec, _ := p.orch.Executions().Get(execID)
+	if exec.Status != task.ExecutionRunning {
+		t.Fatalf("execution after denial = %s, want running (resumed)", exec.Status)
+	}
+	// 用户拒绝工具调用不直接终结 Task：Task 继续保持 RUNNING，由 agent 选择后续方案。
+	if tk, _ := p.store.Get("task_perm_deny"); tk.Status != task.StatusRunning {
+		t.Fatalf("task after tool denial = %s, want running", tk.Status)
 	}
 }

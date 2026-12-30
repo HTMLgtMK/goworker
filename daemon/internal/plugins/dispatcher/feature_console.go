@@ -11,7 +11,6 @@ import (
 	"github.com/tinguo/goworker/ai-acp/protocol"
 	"github.com/tinguo/goworker/ai-dispatch"
 	"github.com/tinguo/goworker/ai-dispatch/task"
-	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
 type featureListDTO struct {
@@ -28,18 +27,28 @@ type featureListUpdate struct {
 	Features      []featureListDTO `json:"features"`
 }
 
+type interactionSummaryDTO struct {
+	ID      string                 `json:"id"`
+	Type    task.InteractionType   `json:"type"`
+	Status  task.InteractionStatus `json:"status"`
+	Payload json.RawMessage        `json:"payload,omitempty"`
+}
+
 type featureTaskDTO struct {
-	Key            string      `json:"key"`
-	TaskID         string      `json:"task_id"`
-	Title          string      `json:"title"`
-	Status         task.Status `json:"status"`
-	Worker         string      `json:"worker"`
-	Kind           task.Kind   `json:"kind"`
-	DependsOn      []string    `json:"depends_on"`
-	Commits        []string    `json:"commits"`
-	DiffStat       string      `json:"diff_stat"`
-	BlockedReason  string      `json:"blocked_reason"`
-	AllowedActions []string    `json:"allowed_actions"`
+	Key                 string                  `json:"key"`
+	TaskID              string                  `json:"task_id"`
+	Title               string                  `json:"title"`
+	Status              task.Status             `json:"status"`
+	Worker              string                  `json:"worker"`
+	Kind                task.Kind               `json:"kind"`
+	Cwd                 []string                `json:"cwd,omitempty"`
+	DependsOn           []string                `json:"depends_on"`
+	Commits             []string                `json:"commits"`
+	DiffStat            string                  `json:"diff_stat"`
+	BlockedReason       string                  `json:"blocked_reason"`
+	CurrentExecutionID  string                  `json:"current_execution_id,omitempty"`
+	PendingInteractions []interactionSummaryDTO `json:"pending_interactions,omitempty"`
+	AllowedActions      []string                `json:"allowed_actions"`
 }
 
 type orchestrationActionRequest struct {
@@ -47,6 +56,7 @@ type orchestrationActionRequest struct {
 	Action      string `json:"action"`
 	TaskKey     string `json:"task_key,omitempty"`
 	UpstreamKey string `json:"upstream_key,omitempty"`
+	RequestID   string `json:"request_id,omitempty"`
 }
 
 type featureFinalizeDTO struct {
@@ -61,6 +71,7 @@ type featureConsoleDTO struct {
 	ID             string                 `json:"id"`
 	Title          string                 `json:"title"`
 	Source         string                 `json:"source,omitempty"`
+	Cwd            []string               `json:"cwd,omitempty"`
 	Status         string                 `json:"status"`
 	Counts         dispatch.FeatureCounts `json:"counts"`
 	Tasks          []featureTaskDTO       `json:"tasks"`
@@ -95,7 +106,7 @@ func (h *acpIngress) consoleFeatures(sessionID, args string, rep dispatch.Report
 	result := featureListUpdate{SessionUpdate: "goworker_feature_list", Version: 1, Features: make([]featureListDTO, 0, len(features))}
 	for _, feature := range features {
 		tasks := h.plugin.tasksForFeature(feature)
-		counts := dispatch.Rollup(tasks)
+		counts := dispatch.Rollup(tasks, h.plugin.interactionsForFeature(feature))
 		result.Features = append(result.Features, featureListDTO{
 			ID: feature.ID, Title: feature.Title, Status: dispatch.FeatureStatus(feature, counts),
 			Counts: counts, UpdatedAt: formatConsoleTime(featureUpdatedAt(feature, tasks)),
@@ -114,22 +125,28 @@ func (h *acpIngress) consoleFeature(sessionID, args string, rep dispatch.Reporte
 		return "", statusError(fmt.Sprintf("feature %q not found", parts[0]))
 	}
 	tasks := dispatch.DependencyOrder(h.plugin.tasksForFeature(feature))
-	counts := dispatch.Rollup(tasks)
+	counts := dispatch.Rollup(tasks, h.plugin.interactionsForFeature(feature))
 	titles := make(map[string]string, len(feature.Manifest))
 	for _, definition := range feature.Manifest {
 		titles[definition.Key] = definition.Title
 	}
 	result := featureConsoleDTO{
-		ID: feature.ID, Title: feature.Title, Source: feature.Source,
+		ID: feature.ID, Title: feature.Title, Source: feature.Source, Cwd: append([]string(nil), feature.Cwd...),
 		Status: dispatch.FeatureStatus(feature, counts), Counts: counts,
 		Tasks: make([]featureTaskDTO, 0, len(tasks)), DAG: make([][2]string, 0),
 		AllowedActions: h.featureActions(sessionID, feature, tasks), Finalize: featureFinalizeProjection(feature, tasks),
 	}
 	for _, tk := range tasks {
+		var pending []interactionSummaryDTO
+		for _, item := range h.plugin.interactionsM.PendingByTask(tk.ID) {
+			pending = append(pending, interactionSummaryDTO{ID: item.ID, Type: item.Type, Status: item.Status, Payload: item.Payload})
+		}
 		result.Tasks = append(result.Tasks, featureTaskDTO{
 			Key: tk.Key, TaskID: tk.ID, Title: titles[tk.Key], Status: tk.Status,
-			Worker: tk.Worker, Kind: tk.Kind, DependsOn: append([]string{}, tk.DependsOn...),
-			Commits: append([]string{}, tk.Commits...), DiffStat: tk.DiffStat, BlockedReason: tk.BlockedReason,
+			Worker: tk.Worker, Kind: tk.Kind, Cwd: append([]string(nil), tk.Cwd...),
+			DependsOn: append([]string{}, tk.DependsOn...),
+			Commits:   append([]string{}, tk.Commits...), DiffStat: tk.DiffStat, BlockedReason: tk.BlockedReason,
+			CurrentExecutionID: tk.CurrentExecutionID, PendingInteractions: pending,
 			AllowedActions: h.featureTaskActions(sessionID, feature, tk, tasks),
 		})
 		for _, dependency := range tk.DependsOn {
@@ -200,13 +217,13 @@ func (h *acpIngress) featureTaskActions(sessionID string, feature task.Feature, 
 		return []string{}
 	}
 	actions := make([]string, 0, 4)
-	if child.Status == task.StatusAwaitingReview {
-		actions = append(actions, "approve", "reject")
+	if _, pending := h.plugin.pendingReview(child.ID); pending {
+		actions = append(actions, "resolve", "reject")
 	}
 	if !child.Status.Terminal() {
 		actions = append(actions, "cancel")
 	}
-	if child.Status == task.StatusFailed || child.Status == task.StatusRejected || child.Status == task.StatusCancelled {
+	if child.Status == task.StatusFailed || child.Status == task.StatusCancelled {
 		if len(dispatch.CascadeClosure(tasks, child.Key)) > 0 {
 			actions = append(actions, "cascade")
 		}
@@ -238,9 +255,10 @@ func (h *acpIngress) orchestrationAction(ctx context.Context, sessionID, payload
 		if !isAllowedAction(h.featureActions(sessionID, feature, tasks), request.Action) {
 			return "", statusError("finalize is not allowed for this feature")
 		}
-		command := &model.Context{Ctx: ctx, Session: model.Session{Username: "ACP operator"}, FrontendContext: model.FrontendContext{Writer: write}}
-		if err := h.plugin.handleFeatureFinalize(command, []string{feature.ID, "--confirm"}); err != nil {
-			return "", err
+		result := h.plugin.finalizeFeature(ctx, "ACP operator", feature.ID, true)
+		formatFeatureFinalize(result, write)
+		if !result.OK || !result.Recorded {
+			return "", statusError(fmt.Sprintf("finalize failed: %s", result.Error))
 		}
 		return protocol.StopEndTurn, nil
 	}
@@ -258,19 +276,27 @@ func (h *acpIngress) orchestrationAction(ctx context.Context, sessionID, payload
 	}
 
 	switch request.Action {
-	case "approve":
-		h.plugin.doApprove(ctx, child.ID, write)
+	case "resolve":
+		h.plugin.doResolve(ctx, child.ID, request.RequestID, write)
 	case "reject":
-		h.plugin.doReject(ctx, child.ID, write)
+		h.plugin.doReject(ctx, child.ID, request.RequestID, write)
 	case "cancel":
 		h.plugin.doCancel(ctx, child.ID, write)
 	case "cascade":
-		h.plugin.featureCascade(feature.ID, child.Key, true, write)
+		result := h.plugin.cascadeFeature(feature.ID, child.Key, true)
+		formatCascadeResult(result, write)
+		if !result.OK || !result.Applied {
+			return "", statusError(fmt.Sprintf("cascade failed: %s", result.Error))
+		}
 	case "detach":
 		if request.UpstreamKey == "" {
 			return "", statusError("upstream_key is required for detach")
 		}
-		h.plugin.featureDetach(feature.ID, child.Key, request.UpstreamKey, true, write)
+		result := h.plugin.detachFeature(feature.ID, child.Key, request.UpstreamKey, true)
+		formatDetachResult(result, write)
+		if !result.OK || !result.Applied {
+			return "", statusError(fmt.Sprintf("detach failed: %s", result.Error))
+		}
 	default:
 		return "", statusError(fmt.Sprintf("unsupported orchestration action %q", request.Action))
 	}
@@ -289,7 +315,7 @@ func isAllowedAction(actions []string, action string) bool {
 func featureFinalizeProjection(feature task.Feature, tasks []task.Task) featureFinalizeDTO {
 	if feature.Finalize != nil {
 		return featureFinalizeDTO{
-			Ready: true, Status: feature.Finalize.Status, AggregateStat: feature.Finalize.AggregateStat,
+			Ready: true, Status: string(feature.Finalize.Status), AggregateStat: feature.Finalize.AggregateStat,
 			Cleaned: feature.Finalize.Cleaned, PendingCleanup: append([]string(nil), feature.Finalize.PendingCleanup...),
 		}
 	}

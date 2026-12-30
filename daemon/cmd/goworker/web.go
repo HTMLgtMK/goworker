@@ -39,6 +39,7 @@ type webSettings struct {
 	Host                string
 	Workspace           string // 空 = 不注入 GOWORKER_WEB_WORKSPACE（网关取自身 cwd）
 	OrchestrationSocket string
+	DispatchAPISocket   string
 	EntrySource         string // flag / env / config / auto，仅用于启动提示
 }
 
@@ -112,6 +113,7 @@ func resolveWebSettings(ov webOverrides) (webSettings, error) {
 		Host:                host,
 		Workspace:           workspace,
 		OrchestrationSocket: filepath.Join(appconfig.DefaultDir(), "dispatch", "acp.sock"),
+		DispatchAPISocket:   filepath.Join(appconfig.DefaultDir(), "dispatch", "api.sock"),
 		EntrySource:         entrySource,
 	}, nil
 }
@@ -292,6 +294,7 @@ func webChildEnv(settings webSettings) []string {
 	env = appendEnvOverride(env, "GOWORKER_WEB_PORT", settings.Port)
 	env = appendEnvOverride(env, "GOWORKER_WEB_HOST", settings.Host)
 	env = appendEnvOverride(env, "GOWORKER_ORCHESTRATION_SOCKET", settings.OrchestrationSocket)
+	env = appendEnvOverride(env, "GOWORKER_DISPATCH_API_SOCKET", settings.DispatchAPISocket)
 	if settings.Workspace != "" {
 		env = appendEnvOverride(env, "GOWORKER_WEB_WORKSPACE", settings.Workspace)
 	}

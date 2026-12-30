@@ -15,16 +15,16 @@ var (
 	_ statusbar.Registerer = (*TaskAddon)(nil)
 )
 
-// TaskAddon 显示 dispatcher 的任务概况：运行中/待审批计数 + 最新进度摘要。
+// TaskAddon 显示 dispatcher 的任务概况：运行中/待 review 计数 + 最新进度摘要。
 //
 // dispatcher 任务跑在后台 goroutine（无命令 Context），事件经 Engine 事件总线
-// 到达前端：dispatcher 插件 hub.Notify(task_status/task_progress) →
+// 到达前端：dispatcher 插件 hub.Notify(task_status/task_progress/task_interaction) →
 // stdin 前端桥接 listener → sb.Publish → 本 addon 订阅。
 // Bar 未运行时事件积压在 channel（满则丢弃），不阻塞 dispatcher。
 type TaskAddon struct {
-	mu      sync.Mutex
-	running int
-	review  int
+	mu        sync.Mutex
+	running   int
+	reviewIDs map[string]struct{}
 	// summaries 按 taskID 记录各运行中任务的最新进度摘要，
 	// 多任务并跑时 Render 轮换显示（Tick 每帧推进一轮）。
 	summaries map[string]string
@@ -39,11 +39,12 @@ type TaskAddon struct {
 func NewTaskAddon() *TaskAddon {
 	return &TaskAddon{
 		events:    make(chan struct{}, 16),
+		reviewIDs: make(map[string]struct{}),
 		summaries: make(map[string]string),
 	}
 }
 
-// OnRegister 实现 statusbar.Registerer，订阅 dispatcher 的两类事件。
+// OnRegister 实现 statusbar.Registerer，订阅 dispatcher 的事件。
 func (a *TaskAddon) OnRegister(b *statusbar.Bar) {
 	b.Subscribe(task.EventTaskStatus, func(payload any) {
 		if e, ok := payload.(task.StatusEvent); ok {
@@ -59,30 +60,30 @@ func (a *TaskAddon) OnRegister(b *statusbar.Bar) {
 			a.applyProgress(e)
 		}
 	})
+	b.Subscribe(task.EventTaskInteraction, func(payload any) {
+		if e, ok := payload.(task.InteractionEvent); ok {
+			a.applyInteraction(e)
+		}
+		select {
+		case a.events <- struct{}{}:
+		default:
+		}
+	})
 }
 
-// applyStatus 按迁移方向维护计数：
-//
-//	进入 working → running++；working 迁出且落终态 → running--
-//	进入 awaiting_review → review++；迁出 awaiting_review（含 merging）→ review--
+// applyStatus 维护运行计数：进入 running → running++；running 迁出 → running--。
+// review 计数不再挂在 Task 状态上，由 REVIEW Interaction 事件驱动。
 func (a *TaskAddon) applyStatus(e task.StatusEvent) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if e.To == task.StatusWorking && e.From != task.StatusWorking {
+	if e.To == task.StatusRunning && e.From != task.StatusRunning {
 		a.running++
 	}
-	if e.From == task.StatusWorking && e.To != task.StatusWorking {
+	if e.From == task.StatusRunning && e.To != task.StatusRunning {
 		if a.running > 0 {
 			a.running--
 		}
-	}
-	if e.To == task.StatusAwaitingReview && e.From != task.StatusAwaitingReview {
-		a.review++
-	}
-	if e.From == task.StatusAwaitingReview && e.To != task.StatusAwaitingReview {
-		if a.review > 0 {
-			a.review--
-		}
+		delete(a.reviewIDs, e.TaskID)
 	}
 	// 任务终态：移出摘要轮换
 	if e.To.Terminal() {
@@ -98,6 +99,20 @@ func (a *TaskAddon) applyStatus(e task.StatusEvent) {
 				a.rotate = 0
 			}
 		}
+	}
+}
+
+// applyInteraction 维护待 review 计数：REVIEW 交互创建 → 计入；终态 → 移出。
+func (a *TaskAddon) applyInteraction(e task.InteractionEvent) {
+	if e.Type != task.InteractionReview {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e.Status == task.InteractionPending {
+		a.reviewIDs[e.TaskID] = struct{}{}
+	} else {
+		delete(a.reviewIDs, e.TaskID)
 	}
 }
 
@@ -136,20 +151,25 @@ func (a *TaskAddon) Tick(ctx context.Context) {
 func (a *TaskAddon) Render() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.running == 0 && a.review == 0 && len(a.summaries) == 0 {
+	run := a.running - len(a.reviewIDs)
+	if run < 0 {
+		run = 0
+	}
+	review := len(a.reviewIDs)
+	if run == 0 && review == 0 && len(a.summaries) == 0 {
 		return ""
 	}
 	var out string
-	if a.running > 0 {
-		out += fmt.Sprintf("dispatch %d run", a.running)
+	if run > 0 {
+		out += fmt.Sprintf("dispatch %d run", run)
 	}
-	if a.review > 0 {
+	if review > 0 {
 		if out != "" {
 			out += " "
 		}
-		out += fmt.Sprintf("!%d review", a.review)
+		out += fmt.Sprintf("!%d review", review)
 	}
-	if a.running > 0 && len(a.order) > 0 {
+	if run > 0 && len(a.order) > 0 {
 		// 从当前轮换位起找第一个仍有摘要的任务
 		for i := 0; i < len(a.order); i++ {
 			id := a.order[(a.rotate+i)%len(a.order)]

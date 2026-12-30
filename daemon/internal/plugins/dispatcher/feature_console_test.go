@@ -96,10 +96,10 @@ func TestFeatureConsolePayloadsAndRoleActions(t *testing.T) {
 		diffStat := ""
 		blockedReason := ""
 		if definition.Key == "T001" {
-			status = task.StatusDone
+			status = task.StatusCompleted
 		}
 		if definition.Key == "T002" {
-			status = task.StatusAwaitingReview
+			status = task.StatusRunning
 			commits = []string{"abc123 implement review task"}
 			diffStat = "2 files changed, 8 insertions(+), 1 deletion(-)"
 		}
@@ -114,6 +114,16 @@ func TestFeatureConsolePayloadsAndRoleActions(t *testing.T) {
 		}
 		if err := p.store.Add(child); err != nil {
 			t.Fatal(err)
+		}
+		if definition.Key == "T002" {
+			seedPendingReview(t, p, child.ID)
+			stored, _ := p.store.Get(child.ID)
+			stored.Commits = commits
+			stored.DiffStat = diffStat
+			if err := p.store.Update(&stored); err != nil {
+				t.Fatal(err)
+			}
+			continue
 		}
 		if status != task.StatusQueued {
 			child.Status = status
@@ -225,7 +235,7 @@ func TestFeatureConsolePayloadsAndRoleActions(t *testing.T) {
 		item := raw.(map[string]any)
 		if item["key"] == "T002" {
 			actions := item["allowed_actions"].([]any)
-			if !containsAction(actions, "approve") || !containsAction(actions, "reject") {
+			if !containsAction(actions, "resolve") || !containsAction(actions, "reject") {
 				t.Fatalf("operator review actions = %#v", actions)
 			}
 			return
@@ -247,9 +257,8 @@ func TestOrchestrationActionsAreFeatureScopedAndOperatorOnly(t *testing.T) {
 	if err := p.store.Add(child); err != nil {
 		t.Fatal(err)
 	}
-	setTaskStatus(t, p, child, task.StatusDispatching)
-	setTaskStatus(t, p, child, task.StatusWorking)
-	setTaskStatus(t, p, child, task.StatusAwaitingReview)
+	setTaskStatus(t, p, child, task.StatusRunning)
+	seedPendingReview(t, p, child.ID)
 
 	ingress := &acpIngress{plugin: p}
 	ingress.SetSession("operator", t.TempDir())
@@ -257,13 +266,13 @@ func TestOrchestrationActionsAreFeatureScopedAndOperatorOnly(t *testing.T) {
 	ingress.SetSession("viewer", t.TempDir())
 	ingress.SetSessionMetadata("viewer", map[string]json.RawMessage{"goworker": json.RawMessage(`{"role":"viewer"}`)})
 
-	validAction := `{"feature_id":"feat_action","action":"approve","task_key":"T001"}`
+	validAction := `{"feature_id":"feat_action","action":"resolve","task_key":"T001"}`
 	if _, err := ingress.Run(context.Background(), "viewer", "--orchestration/action "+validAction, &featureConsoleReporter{}); err == nil || !strings.Contains(err.Error(), "operator role required") {
 		t.Fatalf("viewer action error = %v", err)
 	}
 	for _, payload := range []string{
-		`{"feature_id":"feat_action","action":"approve","task_key":"task_action"}`,
-		`{"feature_id":"feat_missing","action":"approve","task_key":"T001"}`,
+		`{"feature_id":"feat_action","action":"resolve","task_key":"task_action"}`,
+		`{"feature_id":"feat_missing","action":"resolve","task_key":"T001"}`,
 		`{"feature_id":"feat_action","action":"complete","task_key":"T001"}`,
 	} {
 		if _, err := ingress.Run(context.Background(), "operator", "--orchestration/action "+payload, &featureConsoleReporter{}); err == nil {
@@ -283,8 +292,8 @@ func TestOrchestrationActionsAreFeatureScopedAndOperatorOnly(t *testing.T) {
 		t.Fatalf("valid feature action: %v", err)
 	}
 	updated, ok := p.store.Get(child.ID)
-	if !ok || updated.Status != task.StatusDone {
-		t.Fatalf("approved task = %+v, found=%t", updated, ok)
+	if !ok || updated.Status != task.StatusCompleted {
+		t.Fatalf("resolved task = %+v, found=%t", updated, ok)
 	}
 }
 

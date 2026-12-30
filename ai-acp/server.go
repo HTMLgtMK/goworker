@@ -220,7 +220,9 @@ func NewServer(rwc io.ReadWriteCloser, handler SessionHandler, options ...Server
 }
 
 // Start begins serving and closes Done only after the connection and all
-// in-flight prompt handlers have stopped.
+// in-flight prompt handlers have stopped. A client disconnect no longer cancels
+// in-flight prompts: they keep running detached until session/cancel or an
+// explicit Server.Close (daemon shutdown).
 func (s *Server) Start() {
 	s.startOnce.Do(func() {
 		s.mu.Lock()
@@ -229,7 +231,6 @@ func (s *Server) Start() {
 		s.Peer.Start()
 		go func() {
 			<-s.Peer.Done()
-			s.cancelAll()
 			s.prompts.Wait()
 			s.doneOnce.Do(func() { close(s.done) })
 		}()
@@ -414,7 +415,11 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (any,
 		return nil, errors.New("acp: session/prompt requires sessionId and prompt")
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
+	// Detach the run context from the request context: protocol.Conn cancels
+	// request contexts when the transport closes, but a prompt run must survive
+	// client disconnect/reconnect (脱管继续). Values (binding, client identity)
+	// are preserved; cancellation is controlled by session/cancel or Close.
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()

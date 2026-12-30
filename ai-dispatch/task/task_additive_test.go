@@ -125,7 +125,7 @@ func TestStore_ReadsLegacySnapshotWithoutFeatureFields(t *testing.T) {
 		t.Fatalf("legacy timestamps mangled: %+v", got.UpdatedAt)
 	}
 	// 散任务 story 不变：仍可正常迁移。
-	if err := got.Transition(StatusDispatching); err != nil {
+	if err := got.Transition(StatusRunning); err != nil {
 		t.Fatal(err)
 	}
 	got.UpdatedAt = time.Now()

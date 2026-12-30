@@ -16,18 +16,62 @@ import (
 // 频控由订阅方决定）。
 type ProgressFunc func(taskID string, update protocol.SessionUpdateBody)
 
-// Orchestrator 把 Task 状态机与 ACP Client 串成派发链路：
-// 准备隔离工作区 → spawn worker → 驱动回合 → 收集产物 → awaiting_review。
+// Orchestrator 驱动单个 Task 的 Execution：准备隔离工作区 → spawn worker →
+// 驱动回合 → 收集产物 → 返回统一 DispatchOutcome。Task 终态（交付/拒绝/取消）
+// 由上层编排服务基于 outcome 推进。
 type Orchestrator struct {
-	store    *task.Store
-	opener   Opener // nil 时用 ProcessOpener
-	progress ProgressFunc
-	// onStatus 状态迁移回调（save 落盘时 diff 触发），宿主用于广播事件
+	store        *task.Store
+	executions   *task.ExecutionStore
+	interactions *task.InteractionStore
+	tasks        *TaskService
+	coord        *ExecutionCoordinator
+	opener       Opener // nil 时用 ProcessOpener
+	progress     ProgressFunc
+	// onStatus 状态迁移回调（落盘时 diff 触发），宿主用于广播事件
 	onStatus func(t *task.Task, from, to task.Status)
+	onEvent  func(DomainEvent)
 }
 
 func NewOrchestrator(store *task.Store) *Orchestrator {
-	return &Orchestrator{store: store}
+	o := &Orchestrator{store: store, executions: task.NewMemoryExecutionStore()}
+	o.rebuildServices()
+	return o
+}
+
+func (o *Orchestrator) rebuildServices() {
+	o.tasks = NewTaskService(o.store, o.executions, o.interactions)
+	o.tasks.SetStatusListener(o.onStatus)
+	o.coord = NewExecutionCoordinator(o.executions, o.interactions)
+	o.coord.SetEventListener(o.onEvent)
+}
+
+// SetExecutionStore 注入持久的 Execution store（daemon 启动时传 executions.jsonl）。
+func (o *Orchestrator) SetExecutionStore(executions *task.ExecutionStore) {
+	if executions == nil {
+		return
+	}
+	o.executions = executions
+	o.rebuildServices()
+}
+
+// SetInteractionStore 注入 Interaction store（进度挂起/恢复使用）。
+func (o *Orchestrator) SetInteractionStore(interactions *task.InteractionStore) {
+	o.interactions = interactions
+	o.rebuildServices()
+}
+
+// Tasks 返回共享的 Task 写路径服务。
+func (o *Orchestrator) Tasks() *TaskService { return o.tasks }
+
+// Executions 返回共享的 Execution 协调器。
+func (o *Orchestrator) Executions() *ExecutionCoordinator { return o.coord }
+
+// SetEventListener 注册领域事件回调（execution.* 事件经 ExecutionCoordinator）。
+func (o *Orchestrator) SetEventListener(fn func(DomainEvent)) {
+	o.onEvent = fn
+	if o.coord != nil {
+		o.coord.SetEventListener(fn)
+	}
 }
 
 // SetOpener 注入连接建立方式（测试用）。
@@ -39,11 +83,16 @@ func (o *Orchestrator) SetProgress(fn ProgressFunc) { o.progress = fn }
 // SetStatusListener 注册状态迁移回调（含首次入队 queued）。
 func (o *Orchestrator) SetStatusListener(fn func(t *task.Task, from, to task.Status)) {
 	o.onStatus = fn
+	if o.tasks != nil {
+		o.tasks.SetStatusListener(fn)
+	}
 }
 
-// Outcome 是一个任务跑到终点的结果。
+// Outcome 是一个任务跑到本次执行终点的结果。
 type Outcome struct {
 	Task       task.Task
+	Execution  task.Execution
+	Dispatch   DispatchOutcome
 	StopReason string
 }
 
@@ -51,7 +100,8 @@ type Outcome struct {
 type RunOption func(*runConfig)
 
 type runConfig struct {
-	permission func(context.Context, protocol.PermissionRequest) (string, error)
+	permission  func(context.Context, protocol.PermissionRequest) (string, error)
+	maxAttempts int
 }
 
 // WithPermissionPolicy 覆盖本次派发的权限应答策略；nil = 拒绝（无人值守默认）。
@@ -59,41 +109,176 @@ func WithPermissionPolicy(fn func(context.Context, protocol.PermissionRequest) (
 	return func(rc *runConfig) { rc.permission = fn }
 }
 
-// Run 派发单个任务到 awaiting_review / failed / cancelled。
-// awaiting_review 返回 nil error；其余情况返回 error 且任务已落终态并清理。
+// WithRetryPolicy 设置 Execution 失败后的最大尝试次数（含首次）；<=0 视为 1。
+func WithRetryPolicy(maxAttempts int) RunOption {
+	return func(rc *runConfig) {
+		if maxAttempts > 0 {
+			rc.maxAttempts = maxAttempts
+		}
+	}
+}
+
+// Run 驱动任务直到本次执行结束：成功返回 Outcome（Task 仍为 RUNNING，等待上层
+// 交付/审查/收尾），失败返回 error 且任务已落终态并清理；取消落 CANCELLED。
 func (o *Orchestrator) Run(ctx context.Context, t *task.Task, spec WorkerSpec, opts ...RunOption) (Outcome, error) {
-	rc := runConfig{}
+	rc := runConfig{maxAttempts: 1}
 	for _, opt := range opts {
 		opt(&rc)
 	}
-	// 崩溃恢复：任务从 store 重放出来时可能停在 dispatching/working（worker 会话
-	// 曾建立）。此时跳过入队/建工作区，按能力协商走 session/load 续接。
-	resuming := t.Status == task.StatusDispatching || t.Status == task.StatusWorking
 
-	if !resuming {
-		// 先落 queued 快照，后续任何失败路径都能以 Update 记录终态
-		if err := o.save(t); err != nil {
+	if _, exists := o.store.Get(t.ID); !exists {
+		if t.Status == "" {
+			t.Status = task.StatusCreated
+		}
+		if err := o.tasks.Save(t); err != nil {
 			return Outcome{}, err
 		}
-		if err := o.prepare(ctx, t); err != nil {
-			return Outcome{}, o.failOrCancel(ctx, t, err)
+	}
+	if t.Status == task.StatusCreated {
+		if err := t.Queue(); err != nil {
+			return Outcome{}, err
 		}
-		if err := o.save(t); err != nil {
-			return Outcome{}, o.fail(ctx, t, err)
+		if err := o.tasks.Save(t); err != nil {
+			return Outcome{}, err
 		}
-		if err := t.Transition(task.StatusDispatching); err != nil {
-			return Outcome{}, o.fail(ctx, t, err)
-		}
-		if err := o.save(t); err != nil {
-			return Outcome{}, o.fail(ctx, t, err)
-		}
-	} else if err := o.verifyWorkspace(ctx, t); err != nil {
-		return Outcome{}, o.fail(ctx, t, err)
 	}
 
+	resuming := t.Status == task.StatusRunning
+	switch t.Status {
+	case task.StatusRunning:
+		if err := o.verifyWorkspace(ctx, t); err != nil {
+			o.failTask(ctx, t, nil, err)
+			return Outcome{Task: *t, Dispatch: FailOutcome{Error: ExecutionError{Message: err.Error()}}}, err
+		}
+	case task.StatusQueued:
+		if err := o.prepare(ctx, t); err != nil {
+			if ctx.Err() != nil {
+				o.cancelInto(ctx, t, nil, ctx.Err())
+				return Outcome{Task: *t, Dispatch: FailOutcome{Error: ExecutionError{Code: "CANCELLED", Message: ctx.Err().Error()}}}, ctx.Err()
+			}
+			o.failTask(ctx, t, nil, err)
+			return Outcome{Task: *t, Dispatch: FailOutcome{Error: ExecutionError{Message: err.Error()}}}, err
+		}
+		if err := o.tasks.Save(t); err != nil {
+			o.failTask(ctx, t, nil, err)
+			return Outcome{Task: *t, Dispatch: FailOutcome{Error: ExecutionError{Message: err.Error()}}}, err
+		}
+	default:
+		err := fmt.Errorf("%w: task %s is %s and cannot start an execution", task.ErrInvalidTransition, t.ID, t.Status)
+		return Outcome{Task: *t, Dispatch: FailOutcome{Error: ExecutionError{Message: err.Error()}}}, err
+	}
+
+	exec, resumeSession, err := o.acquireExecution(t, runtimeType(spec), resuming)
+	if err != nil {
+		o.failTask(ctx, t, nil, err)
+		return Outcome{Task: *t, Dispatch: FailOutcome{Error: ExecutionError{Message: err.Error()}}}, err
+	}
+
+	var lastErr error
+	for attempt := 1; ; attempt++ {
+		stopReason, dispatchOutcome, runErr := o.runAttempt(ctx, t, &exec, spec, rc, resumeSession)
+		if runErr == nil {
+			return Outcome{Task: *t, Execution: exec, Dispatch: dispatchOutcome, StopReason: stopReason}, nil
+		}
+		if ctx.Err() != nil {
+			o.cancelInto(ctx, t, &exec, ctx.Err())
+			return Outcome{
+				Task: *t, Execution: exec,
+				Dispatch: FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Code: "CANCELLED", Message: ctx.Err().Error()}},
+			}, ctx.Err()
+		}
+		if failed, ferr := o.coord.Fail(exec.ID, "EXECUTION_FAILED", runErr.Error()); ferr == nil {
+			exec = failed
+		}
+		if attempt < rc.maxAttempts {
+			retry, rerr := o.coord.Retry(exec.ID)
+			if rerr != nil {
+				lastErr = rerr
+				break
+			}
+			updated, serr := o.tasks.SwitchExecution(t.ID, retry.ID)
+			if serr != nil {
+				lastErr = serr
+				break
+			}
+			*t = updated
+			exec = retry
+			resumeSession = false
+			if started, serr := o.coord.Start(exec.ID); serr != nil {
+				lastErr = serr
+				break
+			} else {
+				exec = started
+			}
+			continue
+		}
+		lastErr = runErr
+		break
+	}
+	o.failTask(ctx, t, &exec, lastErr)
+	return Outcome{
+		Task: *t, Execution: exec,
+		Dispatch: FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Code: "EXECUTION_FAILED", Message: lastErr.Error()}},
+	}, lastErr
+}
+
+func runtimeType(spec WorkerSpec) string {
+	if spec.Name == "" {
+		return "acp"
+	}
+	return "acp"
+}
+
+// acquireExecution 获取本次尝试的 Execution：崩溃恢复沿用原 Execution ID，
+// 重试/首次执行创建新 Execution；Task 同步迁移到 RUNNING。
+func (o *Orchestrator) acquireExecution(t *task.Task, runtimeType string, resuming bool) (task.Execution, bool, error) {
+	if resuming {
+		if active, ok := o.coord.ActiveForTask(t.ID); ok {
+			switch active.Status {
+			case task.ExecutionCreated:
+				started, err := o.coord.Start(active.ID)
+				return started, true, err
+			case task.ExecutionSuspended:
+				resumed, err := o.coord.Resume(active.ID)
+				return resumed, true, err
+			default:
+				return active, true, nil
+			}
+		}
+	}
+	exec, err := o.coord.BeginNew(t.ID, runtimeType)
+	if err != nil {
+		return task.Execution{}, false, err
+	}
+	resume := false
+	if t.Status == task.StatusQueued {
+		updated, err := o.tasks.StartExecution(t.ID, exec.ID)
+		if err != nil {
+			return task.Execution{}, false, err
+		}
+		*t = updated
+	} else {
+		updated, err := o.tasks.SwitchExecution(t.ID, exec.ID)
+		if err != nil {
+			return task.Execution{}, false, err
+		}
+		*t = updated
+		resume = resuming
+	}
+	started, err := o.coord.Start(exec.ID)
+	if err != nil {
+		return task.Execution{}, false, err
+	}
+	return started, resume, nil
+}
+
+// runAttempt 跑一次 Execution：连接 worker、建立/恢复会话、执行 prompt、收集产物。
+func (o *Orchestrator) runAttempt(
+	ctx context.Context, t *task.Task, exec *task.Execution, spec WorkerSpec, rc runConfig, resumeSession bool,
+) (string, DispatchOutcome, error) {
 	client, err := o.startWorker(ctx, spec)
 	if err != nil {
-		return Outcome{}, o.failOrCancel(ctx, t, err)
+		return "", FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Message: err.Error()}}, err
 	}
 	defer func() {
 		// processConn.Close 在 worker 卡死时会 5s 强杀并返回诊断错误 ——
@@ -105,24 +290,22 @@ func (o *Orchestrator) Run(ctx context.Context, t *task.Task, spec WorkerSpec, o
 
 	init, err := client.Initialize(ctx)
 	if err != nil {
-		return Outcome{}, o.failOrCancel(ctx, t, fmt.Errorf("initialize worker %q: %w", spec.Name, err))
+		return "", FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Message: err.Error()}},
+			fmt.Errorf("initialize worker %q: %w", spec.Name, err)
 	}
 	cwd := t.Worktree
 	if cwd == "" {
-		cwd = t.Repo
+		cwd = primaryCwd(t)
 	}
-	sessionID, err := o.establishSession(ctx, client, init, t, cwd, resuming)
+	sessionID, err := o.establishSession(ctx, client, init, t, cwd, resumeSession)
 	if err != nil {
-		return Outcome{}, o.failOrCancel(ctx, t, err)
+		return "", FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Message: err.Error()}}, err
 	}
-
-	if t.Status != task.StatusWorking {
-		if err := t.Transition(task.StatusWorking); err != nil {
-			return Outcome{}, o.fail(ctx, t, err)
-		}
+	if err := o.tasks.Save(t); err != nil {
+		return "", FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Message: err.Error()}}, err
 	}
-	if err := o.save(t); err != nil {
-		return Outcome{}, o.fail(ctx, t, err)
+	if updated, err := o.coord.SetRuntimeSession(exec.ID, sessionID); err == nil {
+		*exec = updated
 	}
 
 	client.SetCallbacks(ClientCallbacks{
@@ -137,32 +320,33 @@ func (o *Orchestrator) Run(ctx context.Context, t *task.Task, spec WorkerSpec, o
 	stop, err := client.Prompt(ctx, sessionID, []protocol.ContentBlock{protocol.TextBlock(t.Prompt)})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			// 用户取消：落 cancelled 终态（区别于失败），错误随 ctx 返回
-			o.cancelInto(ctx, t, ctxErr)
-			return Outcome{}, ctxErr
+			return "", FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Message: ctxErr.Error()}}, ctxErr
 		}
-		return Outcome{}, o.fail(ctx, t, fmt.Errorf("prompt: %w", err))
+		return "", FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Message: err.Error()}},
+			fmt.Errorf("prompt: %w", err)
 	}
 
 	if t.Kind == task.KindCode {
 		commits, err := CollectCommits(ctx, t.Worktree, t.BaseCommit)
 		if err != nil {
-			return Outcome{}, o.fail(ctx, t, fmt.Errorf("collect commits: %w", err))
+			return "", FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Message: err.Error()}},
+				fmt.Errorf("collect commits: %w", err)
 		}
 		t.Commits = commits
 		diffStat, err := CollectDiffStat(ctx, t.Worktree, t.BaseCommit)
 		if err != nil {
-			return Outcome{}, o.fail(ctx, t, fmt.Errorf("collect diff stat: %w", err))
+			return "", FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Message: err.Error()}},
+				fmt.Errorf("collect diff stat: %w", err)
 		}
 		t.DiffStat = diffStat
 	}
-	if err := t.Transition(task.StatusAwaitingReview); err != nil {
-		return Outcome{}, o.fail(ctx, t, err)
+	if err := o.tasks.Save(t); err != nil {
+		return "", FailOutcome{ExecutionID: exec.ID, Error: ExecutionError{Message: err.Error()}}, err
 	}
-	if err := o.save(t); err != nil {
-		return Outcome{}, o.fail(ctx, t, err)
-	}
-	return Outcome{Task: *t, StopReason: stop}, nil
+	return stop, CompleteOutcome{
+		ExecutionID: exec.ID,
+		Result:      ExecutionResult{StopReason: stop, Commits: append([]string(nil), t.Commits...), DiffStat: t.DiffStat},
+	}, nil
 }
 
 // establishSession 建立或恢复 worker 会话：崩溃恢复且 worker 声明 loadSession
@@ -204,12 +388,22 @@ func (o *Orchestrator) verifyWorkspace(ctx context.Context, t *task.Task) error 
 	return nil
 }
 
+// primaryCwd 返回任务声明的首个授权目录；旧任务没有 Cwd 时回退到 Repo。
+func primaryCwd(t *task.Task) string {
+	if len(t.Cwd) > 0 {
+		return t.Cwd[0]
+	}
+	return t.Repo
+}
+
 // prepare 按 Kind 做派发前置：code 任务校验 git 仓库并建 worktree；
 // general 任务仅补齐默认工作目录。成功后把结果写回 t（BaseCommit/Worktree/Branch）。
-// git 调用全部吃调用方 ctx（见 verifyWorkspace 注释）。
 func (o *Orchestrator) prepare(ctx context.Context, t *task.Task) error {
 	switch t.Kind {
 	case task.KindCode:
+		if len(t.Cwd) > 0 {
+			t.Repo = t.Cwd[0]
+		}
 		if t.Repo == "" {
 			return errors.New("code task requires repo")
 		}
@@ -227,6 +421,9 @@ func (o *Orchestrator) prepare(ctx context.Context, t *task.Task) error {
 			return fmt.Errorf("add worktree: %w", err)
 		}
 	case task.KindGeneral:
+		if len(t.Cwd) > 0 {
+			t.Repo = t.Cwd[0]
+		}
 		if t.Repo == "" {
 			home, err := os.UserHomeDir()
 			if err != nil {
@@ -240,22 +437,6 @@ func (o *Orchestrator) prepare(ctx context.Context, t *task.Task) error {
 	return nil
 }
 
-// save 把任务快照写入 store；新任务 Add，已存在 Update。
-// 状态变化时触发 onStatus（含首次入队，from 为空）。
-func (o *Orchestrator) save(t *task.Task) error {
-	old, exists := o.store.Get(t.ID)
-	var err error
-	if exists {
-		err = o.store.Update(t)
-	} else {
-		err = o.store.Add(t)
-	}
-	if err == nil && o.onStatus != nil && old.Status != t.Status {
-		o.onStatus(t, old.Status, t.Status)
-	}
-	return err
-}
-
 func (o *Orchestrator) startWorker(ctx context.Context, spec WorkerSpec) (*Client, error) {
 	opener := o.opener
 	if opener == nil {
@@ -264,34 +445,40 @@ func (o *Orchestrator) startWorker(ctx context.Context, spec WorkerSpec) (*Clien
 	return StartWorkerWithOpener(ctx, spec, opener)
 }
 
-// cancelInto 把任务落 cancelled 并清理 code 任务的 worktree；迁移不了（如已终态）回退 failed。
-func (o *Orchestrator) cancelInto(ctx context.Context, t *task.Task, cause error) {
-	if err := t.Transition(task.StatusCancelled); err != nil {
-		_ = t.FailInto(cause.Error())
+// cancelInto 取消当前 Execution 并落 cancelled 终态、清理 code 任务 worktree。
+func (o *Orchestrator) cancelInto(ctx context.Context, t *task.Task, exec *task.Execution, cause error) {
+	if exec != nil && exec.ID != "" {
+		if cancelled, err := o.coord.Cancel(exec.ID); err == nil {
+			*exec = cancelled
+		}
 	}
-	_ = o.save(t)
+	if !t.Status.Terminal() {
+		if err := t.Cancel(); err != nil {
+			_ = t.FailInto(cause.Error())
+		}
+		_ = o.tasks.Save(t)
+	}
 	o.cleanupCodeWorkspace(ctx, t)
 }
 
-func (o *Orchestrator) failOrCancel(ctx context.Context, t *task.Task, cause error) error {
-	if ctx.Err() != nil {
-		err := ctx.Err()
-		o.cancelInto(ctx, t, err)
-		return err
+// failTask 结束当前 Execution 并把任务落 failed、清理 code 任务 worktree。
+// 已在终态（如 cancelled）则只保快照。
+func (o *Orchestrator) failTask(ctx context.Context, t *task.Task, exec *task.Execution, cause error) {
+	if exec != nil && exec.ID != "" {
+		if current, ok := o.coord.Get(exec.ID); ok && !current.Status.Terminal() {
+			if failed, err := o.coord.Fail(exec.ID, "EXECUTION_FAILED", cause.Error()); err == nil {
+				*exec = failed
+			}
+		}
 	}
-	return o.fail(ctx, t, cause)
-}
-
-// fail 把任务落 failed 并清理 code 任务的 worktree；已在终态则只保快照。
-func (o *Orchestrator) fail(ctx context.Context, t *task.Task, cause error) error {
-	if err := t.FailInto(cause.Error()); err != nil {
-		// 已在终态（如 cancelled），仅落盘
-		_ = o.save(t)
-		return cause
+	if !t.Status.Terminal() {
+		if err := t.FailInto(cause.Error()); err != nil {
+			_ = o.tasks.Save(t)
+			return
+		}
+		_ = o.tasks.Save(t)
 	}
-	_ = o.save(t)
 	o.cleanupCodeWorkspace(ctx, t)
-	return cause
 }
 
 // cleanupCodeWorkspace 清理失败/取消 code 任务的 worktree（保留分支便于排查）。

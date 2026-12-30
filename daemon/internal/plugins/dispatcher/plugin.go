@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,10 +30,14 @@ type DispatcherPlugin struct {
 	paths runtimeconfig.Paths
 	hub   *model.Hub
 
-	store        *task.Store
-	featureStore *task.FeatureStore
-	eventLog     *task.EventLog
-	orch         *dispatch.Orchestrator
+	store         *task.Store
+	featureStore  *task.FeatureStore
+	executions    *task.ExecutionStore
+	interactions  *task.InteractionStore
+	interactionsM *dispatch.InteractionManager
+	bus           *dispatch.EventBus
+	eventLog      *task.EventLog
+	orch          *dispatch.Orchestrator
 
 	// running 追踪在跑的任务：taskID → cancel。Stop 时统一取消并等待退出。
 	// Feature 子任务必须登记在 running，避免 cancel 清理 worker 正在使用的 worktree。
@@ -41,14 +46,16 @@ type DispatcherPlugin struct {
 	wg            sync.WaitGroup
 	featureTicks  chan struct{}
 	featureTickMu sync.Mutex
-	// transitionMu 串行化任务终态迁移（approve/reject/cancel/complete）：
-	// 这些操作都是 Get→检查→Transition→Update，无 CAS 时 REPL 与 ACP service
-	// 并发 approve+reject 会以最后写入者获胜，被拒任务可能变成 done（评审 I1）。
+	// transitionMu 串行化任务终态迁移与交付节点（resolve/reject/cancel/deliver）：
+	// 这些操作都是 Get→检查→Transition→Update，无 CAS 时并发 resolve+reject
+	// 会以最后写入者获胜；人工交付与自动交付也必须串行执行 ff 合并。
 	transitionMu sync.Mutex
 
 	// ACP 入口：socket listener、活跃连接与任务→连接的进度路由
-	listener   net.Listener
-	acpServers map[*dispatch.Server]struct{}
+	listener    net.Listener
+	apiListener net.Listener
+	apiServer   *http.Server
+	acpServers  map[*dispatch.Server]struct{}
 	// stopped 在 Stop 时关闭：acceptLoop 与 Stop 的登记竞态窗口内，
 	// 晚到的连接直接关掉，不会登记进 Stop 快照之外的死角（评审 M5）。
 	stopped    chan struct{}
@@ -127,18 +134,57 @@ func (p *DispatcherPlugin) Init(h *model.Hub) error {
 		return fmt.Errorf("orchestration: open feature store: %w", err)
 	}
 	p.featureStore = featureStore
+	executions, err := task.OpenExecutions(filepath.Join(p.paths.DispatchDir, "executions.jsonl"))
+	if err != nil {
+		_ = featureStore.Close()
+		_ = store.Close()
+		return fmt.Errorf("orchestration: open execution store: %w", err)
+	}
+	p.executions = executions
+	interactions, err := task.OpenInteractions(filepath.Join(p.paths.DispatchDir, "interactions.jsonl"))
+	if err != nil {
+		_ = executions.Close()
+		_ = featureStore.Close()
+		_ = store.Close()
+		return fmt.Errorf("orchestration: open interaction store: %w", err)
+	}
+	p.interactions = interactions
+	p.interactionsM = dispatch.NewInteractionManager(interactions)
+	p.interactionsM.SetOnSettled(func(item task.Interaction, settled bool) {
+		if !settled {
+			return
+		}
+		// 非 REVIEW 交互（工具审批/补充输入/选择）完成后恢复挂起的 Execution（沿用原 ID）。
+		if item.Type != task.InteractionReview && item.ExecutionID != "" && p.orch != nil {
+			if exec, ok := p.orch.Executions().Get(item.ExecutionID); ok &&
+				exec.Status == task.ExecutionSuspended &&
+				len(p.interactionsM.PendingByExecution(item.ExecutionID)) == 0 {
+				if _, err := p.orch.Executions().Resume(item.ExecutionID); err != nil {
+					slog.Warn("orchestration: resume execution after interaction", "execution", item.ExecutionID, "error", err)
+				}
+			}
+		}
+		p.publishInteractionEvent(item)
+		p.requestFeatureTick()
+	})
 	eventLog, err := task.OpenEventLog(filepath.Join(p.paths.DispatchDir, "task-events.jsonl"))
 	if err != nil {
+		_ = interactions.Close()
+		_ = executions.Close()
 		_ = featureStore.Close()
 		_ = store.Close()
 		return fmt.Errorf("orchestration: open task event log: %w", err)
 	}
 	p.eventLog = eventLog
 	p.orch = dispatch.NewOrchestrator(store)
+	p.orch.SetExecutionStore(executions)
+	p.orch.SetInteractionStore(interactions)
+	p.bus = dispatch.NewEventBus(1024)
 	p.orch.SetStatusListener(func(t *task.Task, from, to task.Status) {
 		p.notifyStatus(t, from, to)
 		p.requestFeatureTick()
 	})
+	p.orch.SetEventListener(func(evt dispatch.DomainEvent) { p.bus.Publish(evt) })
 	p.orch.SetProgress(func(taskID string, u protocol.SessionUpdateBody) {
 		if err := p.eventLog.Append(task.TaskEvent{
 			TaskID: taskID,
@@ -159,6 +205,7 @@ func (p *DispatcherPlugin) Init(h *model.Hub) error {
 			})
 		}
 	})
+	p.expireStaleRuntimeInteractions()
 	p.resumeFeatureImports()
 
 	if err := p.registerFeatureAgentTools(h); err != nil {
@@ -184,6 +231,27 @@ func (p *DispatcherPlugin) Start() error {
 		return fmt.Errorf("orchestration: listen %s: %w", sockPath, err)
 	}
 	p.listener = ln
+
+	apiSock := filepath.Join(p.paths.DispatchDir, "api.sock")
+	_ = os.Remove(apiSock)
+	apiListener, err := net.Listen("unix", apiSock)
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("orchestration: listen %s: %w", apiSock, err)
+	}
+	_ = os.Chmod(apiSock, 0o600)
+	p.apiListener = apiListener
+	p.apiServer = &http.Server{
+		Handler:           p.apiHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		if err := p.apiServer.Serve(apiListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Warn("orchestration: REST/SSE server stopped", "err", err)
+		}
+	}()
 
 	p.wg.Add(1)
 	go p.acceptLoop()
@@ -236,6 +304,9 @@ func (p *DispatcherPlugin) Stop() error {
 	if p.listener != nil {
 		_ = p.listener.Close()
 	}
+	if p.apiServer != nil {
+		_ = p.apiServer.Close()
+	}
 	for server := range p.acpServers {
 		_ = server.Close()
 	}
@@ -260,6 +331,7 @@ func (p *DispatcherPlugin) Stop() error {
 		time.Sleep(50 * time.Millisecond)
 	}
 	_ = os.Remove(filepath.Join(p.paths.DispatchDir, "acp.sock"))
+	_ = os.Remove(filepath.Join(p.paths.DispatchDir, "api.sock"))
 	if p.eventLog != nil {
 		if err := p.eventLog.Close(); err != nil {
 			return err
@@ -267,6 +339,16 @@ func (p *DispatcherPlugin) Stop() error {
 	}
 	if p.featureStore != nil {
 		if err := p.featureStore.Close(); err != nil {
+			return err
+		}
+	}
+	if p.interactions != nil {
+		if err := p.interactions.Close(); err != nil {
+			return err
+		}
+	}
+	if p.executions != nil {
+		if err := p.executions.Close(); err != nil {
 			return err
 		}
 	}
@@ -356,29 +438,40 @@ func (h *acpIngress) Run(ctx context.Context, sessionID, prompt string, rep disp
 	}
 }
 
+type consolePendingInteractionDTO struct {
+	ID     string                 `json:"id"`
+	Type   task.InteractionType   `json:"type"`
+	Status task.InteractionStatus `json:"status"`
+}
+
 type consoleTaskSummaryDTO struct {
-	ID             string `json:"id"`
-	Source         string `json:"source"`
-	Kind           string `json:"kind"`
-	Status         string `json:"status"`
-	Worker         string `json:"worker"`
-	Prompt         string `json:"prompt"`
-	FeatureID      string `json:"feature_id,omitempty"`
-	FeatureTaskKey string `json:"feature_task_key,omitempty"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
-	ExpiresAt      string `json:"expires_at,omitempty"`
+	ID                  string                         `json:"id"`
+	Source              string                         `json:"source"`
+	Kind                string                         `json:"kind"`
+	Status              string                         `json:"status"`
+	DisplayStatus       string                         `json:"display_status,omitempty"`
+	Worker              string                         `json:"worker"`
+	Prompt              string                         `json:"prompt"`
+	FeatureID           string                         `json:"feature_id,omitempty"`
+	FeatureTaskKey      string                         `json:"feature_task_key,omitempty"`
+	CurrentExecutionID  string                         `json:"current_execution_id,omitempty"`
+	ErrorCode           string                         `json:"error_code,omitempty"`
+	PendingInteractions []consolePendingInteractionDTO `json:"pending_interactions,omitempty"`
+	CreatedAt           string                         `json:"created_at"`
+	UpdatedAt           string                         `json:"updated_at"`
+	ExpiresAt           string                         `json:"expires_at,omitempty"`
 }
 
 type consoleTaskDetailDTO struct {
 	consoleTaskSummaryDTO
-	Repo          string   `json:"repo,omitempty"`
-	BaseCommit    string   `json:"base_commit,omitempty"`
-	Worktree      string   `json:"worktree,omitempty"`
-	Branch        string   `json:"branch,omitempty"`
-	WorkerSession string   `json:"worker_session,omitempty"`
-	Commits       []string `json:"commits,omitempty"`
-	Error         string   `json:"error,omitempty"`
+	Repo          string           `json:"repo,omitempty"`
+	BaseCommit    string           `json:"base_commit,omitempty"`
+	Worktree      string           `json:"worktree,omitempty"`
+	Branch        string           `json:"branch,omitempty"`
+	WorkerSession string           `json:"worker_session,omitempty"`
+	Commits       []string         `json:"commits,omitempty"`
+	Error         string           `json:"error,omitempty"`
+	Executions    []task.Execution `json:"executions,omitempty"`
 }
 
 type consoleCatalogUpdate struct {
@@ -407,7 +500,7 @@ func (h *acpIngress) consoleOrchestrationTasks(sessionID, args string, rep dispa
 	})
 	summaries := make([]consoleTaskSummaryDTO, 0, len(children))
 	for _, child := range children {
-		summaries = append(summaries, consoleTaskSummary(child))
+		summaries = append(summaries, h.plugin.consoleTaskSummary(child))
 	}
 	return h.writeConsoleUpdate(sessionID, rep, consoleCatalogUpdate{
 		SessionUpdate: "goworker_orchestration_task_list", Version: 1, Tasks: summaries,
@@ -435,7 +528,7 @@ func (h *acpIngress) consoleTask(sessionID, args string, rep dispatch.Reporter) 
 	if !ok {
 		return "", statusError(fmt.Sprintf("feature task %q not found", id))
 	}
-	detail := consoleTaskDetail(item)
+	detail := h.plugin.consoleTaskDetail(item)
 	return h.writeConsoleUpdate(sessionID, rep, consoleCatalogUpdate{
 		SessionUpdate: "goworker_task_detail", Version: 1, Task: &detail,
 	})
@@ -458,20 +551,36 @@ func (h *acpIngress) writeConsoleUpdate(sessionID string, rep dispatch.Reporter,
 	return protocol.StopEndTurn, nil
 }
 
-func consoleTaskSummary(item task.Task) consoleTaskSummaryDTO {
+func (p *DispatcherPlugin) consoleTaskSummary(item task.Task) consoleTaskSummaryDTO {
+	pending := p.interactionsM.PendingByTask(item.ID)
+	refs := make([]consolePendingInteractionDTO, 0, len(pending))
+	for _, entry := range pending {
+		refs = append(refs, consolePendingInteractionDTO{ID: entry.ID, Type: entry.Type, Status: entry.Status})
+	}
+	var execPtr *task.Execution
+	if item.CurrentExecutionID != "" {
+		if exec, ok := p.orch.Executions().Get(item.CurrentExecutionID); ok {
+			execPtr = &exec
+		}
+	}
 	return consoleTaskSummaryDTO{
-		ID: item.ID, Source: item.Source, Kind: string(item.Kind), Status: string(item.Status), Worker: item.Worker,
-		Prompt: item.Prompt, FeatureID: item.FeatureID, FeatureTaskKey: item.Key,
-		CreatedAt: formatConsoleTime(item.CreatedAt), UpdatedAt: formatConsoleTime(item.UpdatedAt),
+		ID: item.ID, Source: item.Source, Kind: string(item.Kind), Status: string(item.Status),
+		DisplayStatus: task.DisplayStatus(item, execPtr, pending),
+		Worker:        item.Worker,
+		Prompt:        item.Prompt, FeatureID: item.FeatureID, FeatureTaskKey: item.Key,
+		CurrentExecutionID: item.CurrentExecutionID, ErrorCode: item.ErrorCode,
+		PendingInteractions: refs,
+		CreatedAt:           formatConsoleTime(item.CreatedAt), UpdatedAt: formatConsoleTime(item.UpdatedAt),
 		ExpiresAt: formatConsoleTime(item.ExpiresAt),
 	}
 }
 
-func consoleTaskDetail(item task.Task) consoleTaskDetailDTO {
+func (p *DispatcherPlugin) consoleTaskDetail(item task.Task) consoleTaskDetailDTO {
 	commits := append([]string(nil), item.Commits...)
 	return consoleTaskDetailDTO{
-		consoleTaskSummaryDTO: consoleTaskSummary(item), Repo: item.Repo, BaseCommit: item.BaseCommit,
+		consoleTaskSummaryDTO: p.consoleTaskSummary(item), Repo: item.Repo, BaseCommit: item.BaseCommit,
 		Worktree: item.Worktree, Branch: item.Branch, WorkerSession: item.WorkerSession, Commits: commits, Error: item.Error,
+		Executions: p.orch.Executions().ListByTask(item.ID),
 	}
 }
 
@@ -503,11 +612,10 @@ func (h *acpIngress) attach(ctx context.Context, sessionID, args string, rep dis
 	history, cursor, live, unsubscribe := h.plugin.eventLog.Subscribe(id)
 	defer unsubscribe()
 	h.writeAttachedUpdates(id, 0, rep, sessionID, history, false)
-	current, ok := h.plugin.store.Get(id)
-	if !ok {
+	if _, ok := h.plugin.store.Get(id); !ok {
 		return "", statusError(fmt.Sprintf("task %q not found", id))
 	}
-	if tailComplete(current.Status) {
+	if h.plugin.attachComplete(id) {
 		return protocol.StopEndTurn, nil
 	}
 
@@ -519,6 +627,9 @@ func (h *acpIngress) attach(ctx context.Context, sessionID, args string, rep dis
 			events, next := h.plugin.eventLog.EventsAfter(id, cursor)
 			complete := h.writeAttachedUpdates(id, cursor, rep, sessionID, events, true)
 			cursor = next
+			if !complete {
+				complete = h.plugin.attachComplete(id)
+			}
 			if complete {
 				return protocol.StopEndTurn, nil
 			}
@@ -604,17 +715,45 @@ func (p *DispatcherPlugin) notifyStatus(t *task.Task, from, to task.Status) {
 			TaskID: t.ID, From: from, To: to, Kind: t.Kind, Worker: t.Worker,
 		},
 	})
+	if p.bus != nil {
+		evtType := "task.updated"
+		switch {
+		case from == "":
+			evtType = "task.created"
+		case to == task.StatusQueued && from == task.StatusCreated:
+			evtType = "task.queued"
+		case to == task.StatusRunning && from == task.StatusQueued:
+			evtType = "task.started"
+		case to == task.StatusCompleted:
+			evtType = "task.completed"
+		case to == task.StatusFailed:
+			evtType = "task.failed"
+		case to == task.StatusCancelled:
+			evtType = "task.cancelled"
+		}
+		p.bus.Publish(dispatch.DomainEvent{
+			Type: evtType, TaskID: t.ID, ExecutionID: t.CurrentExecutionID, FeatureID: t.FeatureID,
+			Data: map[string]any{"from": string(from), "to": string(to)},
+		})
+		if from == "" && to == task.StatusQueued {
+			p.bus.Publish(dispatch.DomainEvent{
+				Type: "task.queued", TaskID: t.ID, FeatureID: t.FeatureID,
+				Data: map[string]any{"status": string(to)},
+			})
+		}
+	}
 }
 
-// updateTask 插件侧流转（approve/reject/cancel）的落盘 + 事件广播。
-func (p *DispatcherPlugin) updateTask(t *task.Task) error {
-	old, _ := p.store.Get(t.ID)
-	if err := p.store.Update(t); err != nil {
-		return err
+func (p *DispatcherPlugin) publishFeatureEvent(evtType, featureID string) {
+	if p.bus == nil {
+		return
 	}
-	p.notifyStatus(t, old.Status, t.Status)
-	p.requestFeatureTick()
-	return nil
+	p.bus.Publish(dispatch.DomainEvent{Type: evtType, FeatureID: featureID})
+}
+
+// updateTask 插件侧流转的落盘 + 事件广播（统一经 TaskService 写路径）。
+func (p *DispatcherPlugin) updateTask(t *task.Task) error {
+	return p.orch.Tasks().Save(t)
 }
 
 // runOptions 按 worker 配置生成派发选项：无人值守权限应答策略。
@@ -648,21 +787,84 @@ func (p *DispatcherPlugin) runOptions(worker, taskID string, runCtx context.Cont
 		if taskID == "" {
 			return nil // 无任务身份 = 问不到人，保守拒绝
 		}
-		policy := p.askPermissionPolicy(taskID)
-		return []dispatch.RunOption{dispatch.WithPermissionPolicy(func(pctx context.Context, req protocol.PermissionRequest) (string, error) {
-			ctx, cancel := context.WithCancel(pctx)
-			defer cancel()
-			go func() {
-				select {
-				case <-runCtx.Done():
-					cancel()
-				case <-ctx.Done():
-				}
-			}()
-			return policy(ctx, req)
-		})}
+		return []dispatch.RunOption{dispatch.WithPermissionPolicy(p.askPermissionApproval(worker, taskID, runCtx))}
 	default:
 		return nil // "" / "deny"：默认拒绝
+	}
+}
+
+// askPermissionApproval 把 ACP 工具权限审批收敛为 APPROVAL Interaction：
+// 请求进来先持久化 PENDING 交互并挂起 Execution，回答到达后幂等结算并恢复执行。
+// 过渡期内回调路由（看板/观察者）仍作为 ACP Runtime Adapter 的内部实现保留，
+// 领域层只认 Interaction 一种审批状态。
+func (p *DispatcherPlugin) askPermissionApproval(worker, taskID string, runCtx context.Context) func(context.Context, protocol.PermissionRequest) (string, error) {
+	return func(pctx context.Context, req protocol.PermissionRequest) (string, error) {
+		ctx, cancel := context.WithCancel(pctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-runCtx.Done():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
+		interactionID := ""
+		if tk, ok := p.store.Get(taskID); ok && tk.CurrentExecutionID != "" && p.interactionsM != nil {
+			payload, _ := json.Marshal(map[string]any{
+				"tool_call": req.ToolCall,
+				"options":   req.Options,
+			})
+			item := task.NewInteraction(taskID, tk.CurrentExecutionID, task.InteractionApproval)
+			item.RequestedBy = worker
+			item.Assignee = "acp-observers"
+			item.Payload = payload
+			created, err := p.interactionsM.Request(&item)
+			if err == nil {
+				interactionID = created.ID
+				p.publishInteractionEvent(created)
+				if _, serr := p.orch.Executions().Suspend(tk.CurrentExecutionID); serr != nil {
+					slog.Debug("orchestration: suspend execution for approval", "task", taskID, "error", serr)
+				}
+			} else {
+				slog.Warn("orchestration: create approval interaction", "task", taskID, "error", err)
+			}
+		}
+
+		optionID, err := p.askPermissionPolicy(taskID)(ctx, req)
+		if interactionID != "" {
+			if err != nil {
+				target := task.InteractionRejected
+				if runCtx.Err() != nil || ctx.Err() != nil {
+					target = task.InteractionCancelled
+				}
+				response, _ := json.Marshal(map[string]any{"error": err.Error()})
+				_, _, _ = p.interactionsM.Settle(interactionID, target, response, interactionID)
+			} else {
+				response, _ := json.Marshal(map[string]any{"option_id": optionID})
+				if _, _, serr := p.interactionsM.Resolve(interactionID, response, interactionID); serr != nil {
+					slog.Warn("orchestration: settle approval interaction", "task", taskID, "error", serr)
+				}
+			}
+		}
+		return optionID, err
+	}
+}
+
+// expireStaleRuntimeInteractions 重启恢复：APPROVAL/USER_INPUT/SELECTION 依赖存活
+// Worker 的回调栈，无法跨进程恢复，统一取消；REVIEW 交互保持 PENDING，由持久化的
+// Feature 编排状态继续承载，操作者可继续处理。
+func (p *DispatcherPlugin) expireStaleRuntimeInteractions() {
+	if p.interactionsM == nil {
+		return
+	}
+	for _, item := range p.interactionsM.Store().List() {
+		if item.Status != task.InteractionPending || item.Type == task.InteractionReview {
+			continue
+		}
+		if _, _, err := p.interactionsM.Settle(item.ID, task.InteractionCancelled, nil, ""); err != nil {
+			slog.Warn("orchestration: expire stale interaction", "interaction", item.ID, "error", err)
+		}
 	}
 }
 
@@ -781,9 +983,69 @@ func (p *DispatcherPlugin) launch(t *task.Task) {
 			slog.Warn("orchestration task ended", "task", t.ID, "err", err)
 			return
 		}
-		slog.Info("orchestration task awaiting review", "task", t.ID, "stop", outcome.StopReason,
-			"commits", len(outcome.Task.Commits))
+		reviewNode := p.taskReviewNode(t)
+		p.transitionMu.Lock()
+		if runCtx.Err() != nil {
+			// worker 返回后、后处理开始前被 doCancel 发了 cancel：补落 cancelled。
+			p.cancelPostRunTaskLocked(t.ID)
+			p.clearRunning(t.ID)
+			p.transitionMu.Unlock()
+			return
+		}
+		fresh, ok := p.store.Get(t.ID)
+		if !ok || fresh.Status != task.StatusRunning {
+			p.clearRunning(t.ID)
+			p.transitionMu.Unlock()
+			return
+		}
+		if reviewNode {
+			// 流程含 review 节点：挂起 Execution 并创建 REVIEW Interaction，等人工裁决。
+			p.suspendExecutionForReview(&fresh, map[string]any{
+				"reason":      "review_required",
+				"commits":     fresh.Commits,
+				"diff_stat":   fresh.DiffStat,
+				"stop_reason": outcome.StopReason,
+			})
+		} else {
+			p.finishAutoDeliveryLocked(runCtx, &fresh)
+		}
+		// 在持锁期间摘掉 running 标记：之后的 doCancel 会走完整取消路径而不是只看
+		// running 表发 cancel（消除 post-run 取消竞态）。
+		p.clearRunning(t.ID)
+		p.transitionMu.Unlock()
+		if reviewNode {
+			slog.Info("orchestration task awaiting review", "task", t.ID, "stop", outcome.StopReason,
+				"commits", len(outcome.Task.Commits))
+		} else {
+			slog.Info("orchestration task delivered", "task", t.ID, "stop", outcome.StopReason,
+				"commits", len(outcome.Task.Commits))
+		}
 	}()
+}
+
+func (p *DispatcherPlugin) clearRunning(taskID string) {
+	p.mu.Lock()
+	delete(p.running, taskID)
+	p.mu.Unlock()
+}
+
+// cancelPostRunTaskLocked 处理 worker 已返回、后处理尚未开始的取消窗口。
+// 调用方必须持有 transitionMu。
+func (p *DispatcherPlugin) cancelPostRunTaskLocked(taskID string) {
+	if current, ok := p.store.Get(taskID); ok && current.Status.Terminal() {
+		return
+	}
+	if _, err := p.orch.Executions().CancelForTask(taskID); err != nil {
+		slog.Warn("orchestration: cancel execution after run", "task", taskID, "error", err)
+	}
+	if _, err := p.orch.Tasks().Cancel(taskID); err != nil {
+		slog.Warn("orchestration: cancel task after run", "task", taskID, "error", err)
+		return
+	}
+	if fresh, ok := p.store.Get(taskID); ok && fresh.Kind == task.KindCode && fresh.Worktree != "" {
+		_ = dispatch.RemoveWorktree(context.Background(), fresh.Repo, fresh.Worktree, fresh.Branch, true)
+	}
+	p.audit("cancel", taskID, "post-run")
 }
 
 func (p *DispatcherPlugin) workerSpec(name string) dispatch.WorkerSpec {
@@ -806,67 +1068,200 @@ func updatePayload(update protocol.SessionUpdateBody) json.RawMessage {
 }
 
 func tailComplete(status task.Status) bool {
-	return status == task.StatusAwaitingReview || status.Terminal()
+	return status.Terminal()
 }
 
-func (p *DispatcherPlugin) doApprove(execCtx context.Context, id string, write func(string)) {
-	// 状态迁移串行化：多个 Feature action 可能并发审批或拒绝；没有 CAS 时，
-	// 基于旧快照的后写可能覆盖相反决策。
+// attachComplete 报告 --attach 观察流是否可以收尾：任务终态，或任务挂起等待交互
+// （worker 阶段结束、等人工 review/approval）。
+func (p *DispatcherPlugin) attachComplete(taskID string) bool {
+	t, ok := p.store.Get(taskID)
+	if !ok {
+		return true
+	}
+	if tailComplete(t.Status) {
+		return true
+	}
+	if p.awaitingInteraction(taskID) {
+		return true
+	}
+	if active, ok := p.orch.Executions().ActiveForTask(taskID); ok && active.Status == task.ExecutionSuspended {
+		return true
+	}
+	return false
+}
+
+// ---- review / delivery / cancel ----
+
+func (p *DispatcherPlugin) pendingReview(taskID string) (task.Interaction, bool) {
+	for _, item := range p.interactionsM.PendingByTask(taskID) {
+		if item.Type == task.InteractionReview {
+			return item, true
+		}
+	}
+	return task.Interaction{}, false
+}
+
+// taskReviewNode 读取 feature manifest 声明的 review 节点；老 feature 快照
+// 没有定义时默认 true，保持存量行为。
+func (p *DispatcherPlugin) taskReviewNode(t *task.Task) bool {
+	if t.FeatureID == "" || t.Key == "" {
+		return false
+	}
+	feature, ok := p.featureStore.Get(t.FeatureID)
+	if !ok {
+		return true
+	}
+	for _, definition := range feature.Manifest {
+		if definition.Key == t.Key {
+			return definition.ReviewEnabled()
+		}
+	}
+	return true
+}
+
+func (p *DispatcherPlugin) openReviewInteraction(t *task.Task, payload map[string]any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		slog.Error("orchestration: encode review payload", "task", t.ID, "error", err)
+		data = nil
+	}
+	item := task.NewInteraction(t.ID, t.CurrentExecutionID, task.InteractionReview)
+	item.RequestedBy = "orchestrator"
+	item.Payload = data
+	if _, err := p.interactionsM.Request(&item); err != nil {
+		slog.Error("orchestration: create review interaction", "task", t.ID, "error", err)
+	}
+	p.publishInteractionEvent(item)
+}
+
+func (p *DispatcherPlugin) publishInteractionEvent(item task.Interaction) {
+	if p.bus != nil {
+		evtType := "interaction.updated"
+		switch item.Status {
+		case task.InteractionPending:
+			evtType = "interaction.created"
+		case task.InteractionResolved:
+			evtType = "interaction.resolved"
+		case task.InteractionRejected:
+			evtType = "interaction.rejected"
+		case task.InteractionExpired:
+			evtType = "interaction.expired"
+		case task.InteractionCancelled:
+			evtType = "interaction.cancelled"
+		}
+		featureID := ""
+		if p.store != nil {
+			if tk, ok := p.store.Get(item.TaskID); ok {
+				featureID = tk.FeatureID
+			}
+		}
+		p.bus.Publish(dispatch.DomainEvent{
+			Type: evtType, TaskID: item.TaskID, ExecutionID: item.ExecutionID, FeatureID: featureID,
+			Data: map[string]any{"interactionId": item.ID, "interactionType": string(item.Type)},
+		})
+	}
+	if p.hub != nil {
+		p.hub.Notify(model.Event{
+			Type: model.EventType(task.EventTaskInteraction),
+			Payload: task.InteractionEvent{
+				InteractionID: item.ID, TaskID: item.TaskID, ExecutionID: item.ExecutionID,
+				Type: item.Type, Status: item.Status,
+			},
+		})
+	}
+	if p.eventLog != nil {
+		p.eventLog.Signal(item.TaskID)
+	}
+}
+
+func (p *DispatcherPlugin) suspendExecutionForReview(t *task.Task, payload map[string]any) {
+	if t.CurrentExecutionID != "" {
+		if _, err := p.orch.Executions().Suspend(t.CurrentExecutionID); err != nil {
+			slog.Warn("orchestration: suspend execution for review", "task", t.ID, "error", err)
+		}
+	}
+	p.openReviewInteraction(t, payload)
+}
+
+// finishAutoDelivery 处理流程不含 review 节点的自动交付；交付失败转为创建 REVIEW
+// Interaction 交人工，下游保持阻塞。
+func (p *DispatcherPlugin) finishAutoDelivery(ctx context.Context, t *task.Task) {
 	p.transitionMu.Lock()
 	defer p.transitionMu.Unlock()
-
-	t, ok := p.store.Get(id)
-	if !ok {
-		write(fmt.Sprintf("✘ 任务 %s 不存在\n", id))
+	if ctx.Err() != nil {
+		p.cancelPostRunTaskLocked(t.ID)
+		p.clearRunning(t.ID)
 		return
 	}
-	if t.Status != task.StatusAwaitingReview {
-		write(fmt.Sprintf("✘ 任务 %s 状态为 %s，仅 awaiting_review 可审批\n", id, t.Status))
+	fresh, ok := p.store.Get(t.ID)
+	if !ok || fresh.Status != task.StatusRunning {
+		p.clearRunning(t.ID)
 		return
 	}
-	p.audit("approve", t.ID, "")
-
-	if t.Kind == task.KindGeneral {
-		if err := t.Transition(task.StatusDone); err != nil {
-			write(fmt.Sprintf("✘ %v\n", err))
-			return
-		}
-		if err := p.updateTask(&t); err != nil {
-			write(fmt.Sprintf("✘ %v\n", err))
-			return
-		}
-		write(fmt.Sprintf("✔ 任务 %s 已完成\n", id))
-		return
-	}
-
-	// code 任务：ff 合并进派发时的分支头
-	if out, err := gitMergeFF(t.Repo, t.Branch); err != nil {
-		write(fmt.Sprintf("✘ ff 合并失败（可能有分叉或冲突）：\n%s\n请重试 Feature 子任务审批，或拒绝该任务。\n", strings.TrimSpace(out)))
-		return
-	}
-	if err := p.finishCodeTask(execCtx, &t, "approved"); err != nil {
-		write(fmt.Sprintf("✘ %v\n", err))
-		return
-	}
-	write(fmt.Sprintf("✔ 任务 %s 已合并并完成\n", id))
+	p.finishAutoDeliveryLocked(ctx, &fresh)
+	p.clearRunning(t.ID)
 }
 
-func (p *DispatcherPlugin) finishCodeTask(execCtx context.Context, t *task.Task, via string) error {
-	if err := t.Transition(task.StatusMerging); err != nil {
+// finishAutoDeliveryLocked 执行无 review 节点的自动交付；调用方必须持有 transitionMu。
+func (p *DispatcherPlugin) finishAutoDeliveryLocked(ctx context.Context, fresh *task.Task) {
+	if _, pending := p.pendingReview(fresh.ID); pending {
+		return
+	}
+	if err := p.deliverTaskLocked(ctx, fresh, "auto"); err != nil {
+		slog.Warn("orchestration: auto delivery failed; handing to review", "task", fresh.ID, "error", err)
+		p.suspendExecutionForReview(fresh, map[string]any{
+			"reason":    "auto_delivery_failed",
+			"error":     err.Error(),
+			"commits":   fresh.Commits,
+			"diff_stat": fresh.DiffStat,
+		})
+	}
+}
+
+// deliverTask 是唯一交付路径：人工 Resolve 与无 review 节点自动交付共用同一实现。
+func (p *DispatcherPlugin) deliverTask(ctx context.Context, taskID, via string) error {
+	p.transitionMu.Lock()
+	defer p.transitionMu.Unlock()
+	t, ok := p.store.Get(taskID)
+	if !ok {
+		return fmt.Errorf("task %s not found", taskID)
+	}
+	return p.deliverTaskLocked(ctx, &t, via)
+}
+
+// deliverTaskLocked 交付节点：code 任务 ff merge → 清理 worktree/分支 → Execution
+// COMPLETED → Task COMPLETED。调用方必须持有 transitionMu（人工 Resolve 与自动交付
+// 共享同一把状态迁移锁，并行 code 任务合并串行）。
+func (p *DispatcherPlugin) deliverTaskLocked(ctx context.Context, t *task.Task, via string) error {
+	if t.Status != task.StatusRunning {
+		return fmt.Errorf("task %s is %s; only running tasks can be delivered", t.ID, t.Status)
+	}
+	if t.Kind == task.KindCode {
+		if t.Branch != "" && t.Repo != "" {
+			if out, err := gitMergeFF(t.Repo, t.Branch); err != nil {
+				return fmt.Errorf("ff merge failed: %s", strings.TrimSpace(out))
+			}
+		}
+		if t.Worktree != "" || t.Branch != "" {
+			_ = dispatch.RemoveWorktree(ctx, t.Repo, t.Worktree, t.Branch, true)
+		}
+	}
+	if t.CurrentExecutionID != "" {
+		if _, err := p.orch.Executions().Complete(t.CurrentExecutionID); err != nil {
+			return fmt.Errorf("complete execution: %w", err)
+		}
+	}
+	if err := t.Complete(); err != nil {
 		return err
 	}
 	if err := p.updateTask(t); err != nil {
 		return err
 	}
-	_ = dispatch.RemoveWorktree(execCtx, t.Repo, t.Worktree, t.Branch, true)
-	if err := t.Transition(task.StatusDone); err != nil {
-		return err
-	}
-	p.audit("done", t.ID, via)
-	return p.updateTask(t)
+	p.audit("deliver", t.ID, via)
+	return nil
 }
 
-func (p *DispatcherPlugin) doReject(execCtx context.Context, id string, write func(string)) {
+func (p *DispatcherPlugin) doResolve(execCtx context.Context, id, requestID string, write func(string)) {
 	p.transitionMu.Lock()
 	defer p.transitionMu.Unlock()
 
@@ -875,11 +1270,64 @@ func (p *DispatcherPlugin) doReject(execCtx context.Context, id string, write fu
 		write(fmt.Sprintf("✘ 任务 %s 不存在\n", id))
 		return
 	}
-	if t.Status != task.StatusAwaitingReview {
-		write(fmt.Sprintf("✘ 任务 %s 状态为 %s，仅 awaiting_review 可拒绝\n", id, t.Status))
+	if t.Status != task.StatusRunning {
+		write(fmt.Sprintf("✘ 任务 %s 状态为 %s，没有可处理的 review\n", id, t.Status))
 		return
 	}
-	if err := t.Transition(task.StatusRejected); err != nil {
+	item, pending := p.pendingReview(id)
+	if !pending {
+		write(fmt.Sprintf("✘ 任务 %s 没有待处理的 review 交互\n", id))
+		return
+	}
+	response, _ := json.Marshal(map[string]any{"decision": "resolved"})
+	if _, _, err := p.interactionsM.Resolve(item.ID, response, requestID); err != nil {
+		write(fmt.Sprintf("✘ %v\n", err))
+		return
+	}
+	p.audit("review_resolve", t.ID, requestID)
+	if err := p.deliverTaskLocked(execCtx, &t, "manual"); err != nil {
+		// 交付失败不丢产物：重新创建 REVIEW Interaction 交人工处理
+		p.suspendExecutionForReview(&t, map[string]any{
+			"reason":    "delivery_failed",
+			"error":     err.Error(),
+			"commits":   t.Commits,
+			"diff_stat": t.DiffStat,
+		})
+		write(fmt.Sprintf("✘ 交付失败，已重新创建 review 交互：%v\n", err))
+		return
+	}
+	write(fmt.Sprintf("✔ 任务 %s 已交付并完成\n", id))
+}
+
+func (p *DispatcherPlugin) doReject(execCtx context.Context, id, requestID string, write func(string)) {
+	p.transitionMu.Lock()
+	defer p.transitionMu.Unlock()
+
+	t, ok := p.store.Get(id)
+	if !ok {
+		write(fmt.Sprintf("✘ 任务 %s 不存在\n", id))
+		return
+	}
+	if t.Status != task.StatusRunning {
+		write(fmt.Sprintf("✘ 任务 %s 状态为 %s，没有可拒绝的 review\n", id, t.Status))
+		return
+	}
+	item, pending := p.pendingReview(id)
+	if !pending {
+		write(fmt.Sprintf("✘ 任务 %s 没有待处理的 review 交互\n", id))
+		return
+	}
+	response, _ := json.Marshal(map[string]any{"decision": "rejected"})
+	if _, _, err := p.interactionsM.Reject(item.ID, response, requestID); err != nil {
+		write(fmt.Sprintf("✘ %v\n", err))
+		return
+	}
+	if t.CurrentExecutionID != "" {
+		if _, err := p.orch.Executions().Complete(t.CurrentExecutionID); err != nil {
+			slog.Warn("orchestration: complete execution after reject", "task", id, "error", err)
+		}
+	}
+	if err := t.FailWithCode(task.ErrorCodeReviewRejected, "review rejected"); err != nil {
 		write(fmt.Sprintf("✘ %v\n", err))
 		return
 	}
@@ -890,8 +1338,8 @@ func (p *DispatcherPlugin) doReject(execCtx context.Context, id string, write fu
 	if t.Kind == task.KindCode && t.Worktree != "" {
 		_ = dispatch.RemoveWorktree(execCtx, t.Repo, t.Worktree, t.Branch, true)
 	}
-	p.audit("reject", t.ID, "")
-	write(fmt.Sprintf("✘ 任务 %s 已拒绝，产物已清理\n", id))
+	p.audit("reject", t.ID, requestID)
+	write(fmt.Sprintf("✘ 任务 %s 已拒绝，任务 FAILED（REVIEW_REJECTED），产物已清理\n", id))
 }
 
 func (p *DispatcherPlugin) doCancel(execCtx context.Context, id string, write func(string)) {
@@ -914,8 +1362,7 @@ func (p *DispatcherPlugin) doCancel(execCtx context.Context, id string, write fu
 	if running {
 		p.audit("cancel", t.ID, "running")
 		cancel()
-		// 竞态自查（评审 M2）：cancel 与 orch.Run 写 awaiting_review、退出
-		// p.running 之间存在窗口 —— 重读 store，别对已待审的任务谎报"取消中"。
+		// 竞态自查（评审 M2）：cancel 与 orch.Run 落状态之间存在窗口 —— 重读 store。
 		if fresh, ok := p.store.Get(id); ok && fresh.Status != t.Status {
 			write(fmt.Sprintf("ℹ 任务 %s 已进入 %s，无需取消\n", id, fresh.Status))
 			return
@@ -923,12 +1370,13 @@ func (p *DispatcherPlugin) doCancel(execCtx context.Context, id string, write fu
 		write(fmt.Sprintf("⏳ 任务 %s 取消中（worker 中断后落 cancelled）\n", id))
 		return
 	}
-	if err := t.Transition(task.StatusCancelled); err != nil {
-		write(fmt.Sprintf("✘ 任务 %s 无法取消: %v\n", id, err))
+	// 取消传播：终止当前 Execution 并取消其 Pending Interaction。
+	if _, err := p.orch.Executions().CancelForTask(id); err != nil {
+		write(fmt.Sprintf("✘ 终止执行失败：%v\n", err))
 		return
 	}
-	if err := p.updateTask(&t); err != nil {
-		write(fmt.Sprintf("✘ %v\n", err))
+	if _, err := p.orch.Tasks().Cancel(id); err != nil {
+		write(fmt.Sprintf("✘ 任务 %s 无法取消: %v\n", id, err))
 		return
 	}
 	if t.Kind == task.KindCode && t.Worktree != "" {

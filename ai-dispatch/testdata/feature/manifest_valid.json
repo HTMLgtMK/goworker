@@ -1,4 +1,5 @@
 {
+  "cwd": ["/tmp"],
   "title": "Dispatcher MCP 接入",
   "source": "specs/011-dispatcher-mcp/tasks.md",
   "tasks": [

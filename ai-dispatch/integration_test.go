@@ -390,7 +390,7 @@ func TestServer_TaskRoundtrip(t *testing.T) {
 	}
 }
 
-func TestServer_ConnectionCloseCancelsPrompt(t *testing.T) {
+func TestServer_ConnectionCloseKeepsPromptDetachedUntilExplicitClose(t *testing.T) {
 	handler := &contextHandler{
 		entered:   make(chan struct{}),
 		cancelled: make(chan struct{}),
@@ -419,15 +419,31 @@ func TestServer_ConnectionCloseCancelsPrompt(t *testing.T) {
 	if err := fc.close(); err != nil {
 		t.Fatalf("close client: %v", err)
 	}
+	// Client disconnect must not cancel the running prompt (WS reload / network drop).
+	select {
+	case <-handler.cancelled:
+		t.Fatal("connection close canceled detached prompt")
+	case <-time.After(120 * time.Millisecond):
+	}
+	select {
+	case <-server.Done():
+		t.Fatal("server reported done while detached prompt still running")
+	default:
+	}
+
+	// Explicit close (daemon shutdown) still cancels the detached prompt.
+	if err := server.Close(); err != nil {
+		t.Fatalf("close server: %v", err)
+	}
 	select {
 	case <-handler.cancelled:
 	case <-time.After(time.Second):
-		t.Fatal("connection close did not cancel prompt")
+		t.Fatal("explicit close did not cancel detached prompt")
 	}
 	select {
 	case <-server.Done():
 	case <-time.After(time.Second):
-		t.Fatal("server did not stop after client close")
+		t.Fatal("server did not stop after detached prompt ended")
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -18,13 +19,22 @@ const MaxManifestTasks = 100
 
 // ManifestTask 是清单里的一条任务声明。格式见 specs/012/contracts/feature-orchestration.md。
 type ManifestTask struct {
-	Key       string    `json:"key"`
-	Title     string    `json:"title"`
-	Prompt    string    `json:"prompt,omitempty"`
-	Worker    string    `json:"worker,omitempty"`
-	Kind      task.Kind `json:"kind,omitempty"`
-	DependsOn []string  `json:"depends_on,omitempty"`
+	Key    string    `json:"key"`
+	Title  string    `json:"title"`
+	Prompt string    `json:"prompt,omitempty"`
+	Worker string    `json:"worker,omitempty"`
+	Kind   task.Kind `json:"kind,omitempty"`
+	// Cwd 是该任务的授权工作目录列表；为空时继承 feature 的 Cwd 列表。
+	// 第一个目录是 worker 会话的 primary cwd，其余目录仍必须落在 feature scope 内。
+	Cwd       []string `json:"cwd,omitempty"`
+	DependsOn []string `json:"depends_on,omitempty"`
+	// Review 声明该任务流程是否包含 review 节点；nil 等价 true（归一化时省略，
+	// 保持存量 manifest 指纹不变）。
+	Review *bool `json:"review,omitempty"`
 }
+
+// ReviewEnabled 报告该任务流程是否包含 review 节点。
+func (t ManifestTask) ReviewEnabled() bool { return t.Review == nil || *t.Review }
 
 // PromptOrTitle returns the explicit prompt or falls back to the task title.
 func (t ManifestTask) PromptOrTitle() string {
@@ -34,11 +44,14 @@ func (t ManifestTask) PromptOrTitle() string {
 	return strings.TrimSpace(t.Title)
 }
 
-// Manifest 是一次导入的权威输入：feature 标题 + 任务清单。
+// Manifest 是一次导入的权威输入：feature 标题 + feature 级 cwd 授权 scope + 任务清单。
 type Manifest struct {
-	Title  string         `json:"title"`
-	Source string         `json:"source,omitempty"`
-	Tasks  []ManifestTask `json:"tasks"`
+	Title  string `json:"title"`
+	Source string `json:"source,omitempty"`
+	// Cwd 是 feature 的授权工作目录 scope（绝对目录，多个目录保持主目录在首位）。
+	// 每个 task 的 Cwd 不得超出这个 scope。
+	Cwd   []string       `json:"cwd,omitempty"`
+	Tasks []ManifestTask `json:"tasks"`
 }
 
 // ManifestOptions 控制校验时依赖的外部判定。
@@ -62,6 +75,7 @@ func normalizeManifest(m Manifest) Manifest {
 	out := Manifest{
 		Title:  strings.TrimSpace(m.Title),
 		Source: strings.TrimSpace(m.Source),
+		Cwd:    normalizeCwdList(m.Cwd),
 		Tasks:  make([]ManifestTask, len(m.Tasks)),
 	}
 	for i, t := range m.Tasks {
@@ -71,9 +85,14 @@ func normalizeManifest(m Manifest) Manifest {
 			Prompt: strings.TrimSpace(t.Prompt),
 			Worker: strings.TrimSpace(t.Worker),
 			Kind:   task.Kind(strings.TrimSpace(string(t.Kind))),
+			Cwd:    normalizeCwdList(t.Cwd),
 		}
 		if nt.Kind == "" {
 			nt.Kind = task.KindCode
+		}
+		if t.Review != nil && !*t.Review {
+			disabled := false
+			nt.Review = &disabled
 		}
 		if len(t.DependsOn) > 0 {
 			seen := make(map[string]bool, len(t.DependsOn))
@@ -92,6 +111,43 @@ func normalizeManifest(m Manifest) Manifest {
 		out.Tasks[i] = nt
 	}
 	return out
+}
+
+// normalizeCwdList 去空白、Lexical clean、去重并保序（首位是 primary cwd，不能排序）。
+func normalizeCwdList(list []string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(list))
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		cleaned := filepath.Clean(raw)
+		if seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		out = append(out, cleaned)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// cwdWithinRoot 报告 cleaned 路径是否等于 root 或在其子树下（纯 lexical）。
+func cwdWithinRoot(path, root string) bool {
+	if path == root {
+		return true
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(path, prefix)
 }
 
 // Fingerprint 对归一化 manifest 求 SHA-256，作为导入幂等键。
@@ -115,6 +171,14 @@ func ValidateManifest(m Manifest, opts ManifestOptions) (Manifest, error) {
 	if len(n.Tasks) > MaxManifestTasks {
 		return Manifest{}, fmt.Errorf("manifest: too many tasks (%d > %d)", len(n.Tasks), MaxManifestTasks)
 	}
+	if len(n.Cwd) == 0 {
+		return Manifest{}, fmt.Errorf("manifest: cwd is required")
+	}
+	for i, dir := range n.Cwd {
+		if !filepath.IsAbs(dir) {
+			return Manifest{}, fmt.Errorf("manifest: cwd[%d]: must be an absolute directory path, got %q", i, dir)
+		}
+	}
 
 	seen := make(map[string]bool, len(n.Tasks))
 	for i, t := range n.Tasks {
@@ -130,6 +194,14 @@ func ValidateManifest(m Manifest, opts ManifestOptions) (Manifest, error) {
 		}
 		if !task.ValidKind(t.Kind) {
 			return Manifest{}, fmt.Errorf("manifest: tasks[%d] (%s): invalid kind %q (code|general)", i, t.Key, t.Kind)
+		}
+		for j, dir := range t.Cwd {
+			if !filepath.IsAbs(dir) {
+				return Manifest{}, fmt.Errorf("manifest: tasks[%d] (%s): cwd[%d] must be an absolute directory path, got %q", i, t.Key, j, dir)
+			}
+			if !withinAnyCwd(dir, n.Cwd) {
+				return Manifest{}, fmt.Errorf("manifest: tasks[%d] (%s): cwd %q is outside feature cwd scope", i, t.Key, dir)
+			}
 		}
 		for _, d := range t.DependsOn {
 			if d == t.Key {
@@ -151,6 +223,15 @@ func ValidateManifest(m Manifest, opts ManifestOptions) (Manifest, error) {
 		return Manifest{}, fmt.Errorf("manifest: dependency cycle: %s", strings.Join(cycle, " -> "))
 	}
 	return n, nil
+}
+
+func withinAnyCwd(dir string, scope []string) bool {
+	for _, root := range scope {
+		if cwdWithinRoot(dir, root) {
+			return true
+		}
+	}
+	return false
 }
 
 func findCycle(tasks []ManifestTask) []string {

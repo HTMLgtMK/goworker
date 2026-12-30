@@ -8,7 +8,18 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
+
+// FeatureRepository 是 Feature 聚合的持久化接口（get / findByFingerprint / list / save）。
+type FeatureRepository interface {
+	Get(id string) (Feature, bool)
+	FindByFingerprint(fingerprint string) (Feature, bool)
+	List() []Feature
+	Save(feature *Feature) error
+}
+
+var _ FeatureRepository = (*FeatureStore)(nil)
 
 // FeatureStore 以 JSONL 追加快照持久化 feature：每行一条完整快照，重放时同 ID
 // 后行覆盖前行；半行写入（崩溃残留）在重放时静默跳过。风格对齐 Store。
@@ -22,7 +33,7 @@ type FeatureStore struct {
 
 // OpenFeatures 打开（或创建）feature store 并重放已有记录。
 func OpenFeatures(path string) (*FeatureStore, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("feature: mkdir: %w", err)
 	}
 	if err := trimFeaturePartialLine(path); err != nil {
@@ -35,9 +46,13 @@ func OpenFeatures(path string) (*FeatureStore, error) {
 	if err := s.replay(); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("feature: open %s: %w", path, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("restrict %s: %w", path, err)
 	}
 	s.file = f
 	return s, nil
@@ -191,6 +206,21 @@ func (s *FeatureStore) FindByRequestKey(key string) (Feature, bool) {
 		}
 	}
 	return Feature{}, false
+}
+
+// Save 追加 feature 快照：不存在则新建，存在则覆盖（同 ID 后行覆盖前行）。
+func (s *FeatureStore) Save(f *Feature) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := f.Validate(); err != nil {
+		return err
+	}
+	if _, ok := s.features[f.ID]; ok {
+		clone := f.Clone()
+		clone.UpdatedAt = time.Now().UTC()
+		return s.appendLocked(&clone)
+	}
+	return s.appendLocked(f)
 }
 
 // Close 落盘关闭。

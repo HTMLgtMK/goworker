@@ -122,3 +122,22 @@ func TestEventLog_SlowSubscriberRecoversEveryEvent(t *testing.T) {
 		t.Fatal("subscriber was not notified")
 	}
 }
+
+func TestEventLog_SignalWakesSubscribersWithoutDurableEvent(t *testing.T) {
+	log, err := OpenEventLog(t.TempDir() + "/events.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	_, cursor, live, unsubscribe := log.Subscribe("task_signal")
+	defer unsubscribe()
+	log.Signal("task_signal")
+	select {
+	case <-live:
+	default:
+		t.Fatal("Signal did not wake subscriber")
+	}
+	if events, next := log.EventsAfter("task_signal", cursor); len(events) != 0 || next != cursor {
+		t.Fatalf("Signal wrote durable events: %+v next=%d", events, next)
+	}
+}

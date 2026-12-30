@@ -152,8 +152,8 @@ func TestOrchestrator_CodeTaskHappyPath(t *testing.T) {
 	if outcome.StopReason != protocol.StopEndTurn {
 		t.Errorf("stopReason = %q", outcome.StopReason)
 	}
-	if outcome.Task.Status != task.StatusAwaitingReview {
-		t.Errorf("status = %q, want awaiting_review", outcome.Task.Status)
+	if outcome.Task.Status != task.StatusRunning {
+		t.Errorf("status = %q, want running (awaiting delivery/review)", outcome.Task.Status)
 	}
 	if outcome.Task.BaseCommit == "" || outcome.Task.Worktree == "" || outcome.Task.Branch == "" {
 		t.Errorf("code task workspace fields incomplete: %+v", outcome.Task)
@@ -170,13 +170,13 @@ func TestOrchestrator_CodeTaskHappyPath(t *testing.T) {
 		mu.Unlock()
 	}
 
-	// awaiting_review 保留 worktree 供审批
+	// worker 结束后保留 worktree 供交付/审查节点使用
 	if !DetectGit(context.Background(), outcome.Task.Worktree) {
 		t.Error("worktree should survive until review")
 	}
 	// store 快照与内存一致
 	saved, ok := store.Get(tk.ID)
-	if !ok || saved.Status != task.StatusAwaitingReview || len(saved.Commits) != 1 {
+	if !ok || saved.Status != task.StatusRunning || len(saved.Commits) != 1 {
 		t.Errorf("stored task = %+v ok=%v", saved, ok)
 	}
 
@@ -236,7 +236,7 @@ func TestOrchestrator_GeneralTaskSkipsWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if outcome.Task.Status != task.StatusAwaitingReview {
+	if outcome.Task.Status != task.StatusRunning {
 		t.Errorf("status = %q", outcome.Task.Status)
 	}
 	if outcome.Task.Worktree != "" || outcome.Task.BaseCommit != "" || outcome.Task.Commits != nil {
@@ -375,7 +375,7 @@ func TestOrchestrator_CrashRecovery_LoadsWorkerSession(t *testing.T) {
 	if err := store.Add(tk); err != nil {
 		t.Fatal(err)
 	}
-	tk.Status = task.StatusWorking // 模拟崩溃残留：已推进到 working
+	tk.Status = task.StatusRunning // 模拟崩溃残留：已推进到 working
 	if err := store.Update(tk); err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +394,7 @@ func TestOrchestrator_CrashRecovery_LoadsWorkerSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if outcome.Task.Status != task.StatusAwaitingReview {
+	if outcome.Task.Status != task.StatusRunning {
 		t.Errorf("status = %q", outcome.Task.Status)
 	}
 	if got := worker.loaded; len(got) != 1 || got[0] != "sess_prev" {
@@ -429,7 +429,7 @@ func TestOrchestrator_CrashRecovery_FallsBackToNewSession(t *testing.T) {
 	if err := store.Add(tk); err != nil {
 		t.Fatal(err)
 	}
-	tk.Status = task.StatusWorking // 模拟崩溃残留：已推进到 working
+	tk.Status = task.StatusRunning // 模拟崩溃残留：已推进到 working
 	if err := store.Update(tk); err != nil {
 		t.Fatal(err)
 	}
@@ -482,5 +482,29 @@ func TestOrchestrator_FreshTaskHasNoWorkerSession(t *testing.T) {
 	}
 	if tk.WorkerSession != "sess_new" {
 		t.Errorf("WorkerSession = %q, want persisted new session id", tk.WorkerSession)
+	}
+}
+
+func TestOrchestrator_GeneralTaskUsesPrimaryCwd(t *testing.T) {
+	dir := t.TempDir()
+	store, err := task.Open(filepath.Join(t.TempDir(), "tasks.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	orch := NewOrchestrator(store)
+	orch.SetOpener(workerOpener(t, newCommitWorker))
+	now := time.Now()
+	tk := &task.Task{
+		ID: task.NewID(), Source: "repl", Kind: task.KindGeneral, Prompt: "work in cwd",
+		Cwd: []string{dir, t.TempDir()}, Worker: "fake", Status: task.StatusQueued,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	outcome, err := orch.Run(context.Background(), tk, WorkerSpec{Name: "fake", Command: "fake"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Task.Repo != dir {
+		t.Fatalf("general task repo = %q, want primary cwd %s", outcome.Task.Repo, dir)
 	}
 }
