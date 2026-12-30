@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,11 @@ type Reporter = aiacp.Reporter
 // SessionAware receives the cwd declared by session/new.
 type SessionAware interface {
 	SetSession(sessionID, cwd string)
+}
+
+// SessionMetadataAware receives optional session metadata declared in session/new.
+type SessionMetadataAware interface {
+	SetSessionMetadata(sessionID string, metadata map[string]json.RawMessage)
 }
 
 // SessionServerAware receives the dispatch wrapper as well as session context
@@ -126,10 +132,11 @@ func (a *taskAdapter) CreateSession(ctx context.Context, req protocol.NewSession
 	}
 	if aware, ok := a.handler.(SessionServerAware); ok {
 		aware.SetSessionServer(sessionID.String(), req.Cwd, a.server)
-		return sessionID, nil
-	}
-	if aware, ok := a.handler.(SessionAware); ok {
+	} else if aware, ok := a.handler.(SessionAware); ok {
 		aware.SetSession(sessionID.String(), req.Cwd)
+	}
+	if aware, ok := a.handler.(SessionMetadataAware); ok {
+		aware.SetSessionMetadata(sessionID.String(), req.Meta)
 	}
 	return sessionID, nil
 }

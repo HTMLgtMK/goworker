@@ -6,6 +6,7 @@
 
 - [会话生命周期与控制面](lifecycle-and-control.md)：连接绑定、延迟收口、事件订阅引用、会话短提交 与 ACP 控制面边界。
 - [Android ACP 协议](../mobile/PROTOCOL.md)：方法、字段、错误、事件游标、兼容策略和 Android Host 生命周期；这是客户端/daemon wire 行为的主要说明。
+- [Feature orchestration and worker ACP substrate](../../docs/dispatcher.md): current Feature-only public commands, Feature-scoped ACP console contract, and retained internal worker socket/path.
 
 ## 按问题查找
 

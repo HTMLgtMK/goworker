@@ -12,17 +12,14 @@ import (
 
 func init() {
 	pluginregistry.Register(pluginregistry.Descriptor{
-		Name: "dispatcher",
+		Name: "orchestration",
 		New:  newDispatcherPlugin,
 	})
 }
 
 func newDispatcherPlugin(_ context.Context, deps pluginregistry.Dependencies) (model.Plugin, error) {
 	if deps.Runtime == nil {
-		return nil, fmt.Errorf("dispatcher: runtime config is required")
-	}
-	if !deps.Runtime.Dispatch.Enabled {
-		return nil, nil
+		return nil, fmt.Errorf("orchestration: runtime config is required")
 	}
 	return NewPlugin(deps.Runtime, deps.Paths), nil
 }

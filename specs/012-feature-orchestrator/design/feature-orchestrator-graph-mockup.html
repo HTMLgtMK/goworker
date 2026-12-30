@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Feature Orchestrator Graph Mockup</title>
+  <style>
+    :root {
+      --surface-base: #fbfaf7;
+      --surface: #ffffff;
+      --surface-soft: #f5f2ec;
+      --surface-hover: #efece5;
+      --line: #e3ded3;
+      --line-strong: #cec8ba;
+      --text: #2b2925;
+      --text-dim: #57524a;
+      --text-faint: #6f6a60;
+      --accent: #9c5522;
+      --green: #3f7d43;
+      --green-soft: #eaf5eb;
+      --amber: #8a6212;
+      --amber-soft: #fbf1dd;
+      --blue: #2f6f9e;
+      --blue-soft: #eaf2f8;
+      --gray-soft: #f0ede7;
+      --radius: 14px;
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--surface-base); color: var(--text); font-family: var(--font-ui); font-size: 16px; }
+    button { font: inherit; }
+
+    .page { max-width: 1440px; margin: 0 auto; padding: 28px 36px 48px; }
+
+    .feature-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 28px;
+      margin-bottom: 22px;
+    }
+    .feature-title { margin: 0 0 6px; font-size: 27px; line-height: 1.16; font-weight: 700; letter-spacing: -.025em; }
+    .feature-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; color: var(--text-faint); font-size: 13px; }
+    .feature-meta code { font-family: var(--font-mono); }
+    .feature-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+    .feature-actions button {
+      padding: 8px 13px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: default;
+    }
+    .feature-actions button:hover { background: var(--surface-hover); }
+    .rollup { width: min(360px, 40vw); padding-top: 4px; }
+    .rollup-bar { display: flex; height: 8px; overflow: hidden; border-radius: 99px; background: var(--surface-soft); margin-bottom: 7px; }
+    .rollup-bar i { display: block; height: 100%; }
+    .rollup-bar [data-segment="done"] { background: var(--green); width: 40%; }
+    .rollup-bar [data-segment="review"] { background: var(--amber); width: 20%; }
+    .rollup-bar [data-segment="running"] { background: var(--blue); width: 20%; }
+    .rollup-summary { color: var(--text-dim); font-size: 13px; text-align: right; }
+
+    .graph-panel {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: 0 4px 16px rgba(90, 70, 40, .06);
+      overflow: hidden;
+    }
+    .graph-panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--line);
+    }
+    .graph-panel-head h2 { margin: 0; font-size: 17px; letter-spacing: -.01em; }
+    .graph-panel-head span { color: var(--text-faint); font-family: var(--font-mono); font-size: 12px; letter-spacing: .05em; }
+    .edge-legend { display: flex; align-items: center; gap: 18px; color: var(--text-faint); font-size: 12px; }
+    .edge-legend-item { display: inline-flex; align-items: center; gap: 7px; }
+    .edge-legend-item i { width: 24px; height: 0; border-top: 2px solid var(--accent); }
+    .edge-legend-item.return i { border-top: 2px dashed var(--text-faint); }
+
+    .graph-scroll { overflow: auto; }
+    .graph-stage {
+      position: relative;
+      width: 1180px;
+      height: 680px;
+      margin: 0 auto;
+      padding: 24px 0 20px;
+    }
+    .graph-edges {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      overflow: visible;
+    }
+    .graph-edges .dispatch { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+    .graph-edges .return { fill: none; stroke: var(--text-faint); stroke-width: 1.5; stroke-dasharray: 5 5; opacity: .85; }
+
+    .orchestrator {
+      position: absolute;
+      left: 22px;
+      top: 284px;
+      width: 222px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 14px;
+      border: 1.5px solid var(--accent);
+      border-radius: 16px;
+      background: color-mix(in srgb, var(--surface) 94%, var(--accent));
+      box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 10%, transparent);
+    }
+    .orchestrator-icon {
+      width: 42px;
+      height: 42px;
+      display: grid;
+      place-items: center;
+      flex: none;
+      border-radius: 12px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 20px;
+      font-weight: 700;
+    }
+    .orchestrator-name { font-size: 16px; font-weight: 750; }
+    .orchestrator-meta { margin-top: 2px; color: var(--text-faint); font-size: 13px; }
+
+    .agent-node {
+      position: absolute;
+      left: 500px;
+      width: 650px;
+      border: 1px solid var(--line);
+      border-radius: 13px;
+      background: var(--surface);
+      transition: border-color .15s ease, box-shadow .15s ease;
+    }
+    .agent-node[data-agent="claude"] { top: 22px; }
+    .agent-node[data-agent="codex"] { top: 238px; }
+    .agent-node[data-agent="reviewer"] { top: 468px; }
+    .agent-node.selected {
+      border-color: color-mix(in srgb, var(--accent) 68%, var(--line));
+      box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 9%, transparent);
+    }
+    .agent-head {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface-soft);
+      border-radius: 13px 13px 0 0;
+    }
+    .agent-avatar {
+      width: 36px;
+      height: 36px;
+      display: grid;
+      place-items: center;
+      flex: none;
+      border: 1px solid var(--line-strong);
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .agent-identity { flex: 1; min-width: 0; }
+    .agent-name { display: block; font-size: 16px; font-weight: 750; }
+    .agent-sub { display: block; margin-top: 2px; color: var(--text-faint); font-size: 13px; }
+    .state-badge {
+      flex: none;
+      padding: 4px 9px;
+      border-radius: 99px;
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .state-badge.done { color: var(--green); background: var(--green-soft); }
+    .state-badge.review { color: var(--amber); background: var(--amber-soft); }
+    .state-badge.running { color: var(--blue); background: var(--blue-soft); }
+    .state-badge.waiting { color: var(--text-faint); background: var(--gray-soft); }
+
+    .agent-tasks {
+      position: relative;
+      display: grid;
+      gap: 8px;
+      padding: 10px 12px 12px 42px;
+    }
+    .agent-tasks::before {
+      content: "";
+      position: absolute;
+      left: 24px;
+      top: 0;
+      bottom: 26px;
+      width: 1px;
+      background: var(--line-strong);
+    }
+    .task-node {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-height: 44px;
+      padding: 8px 11px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: var(--surface-soft);
+    }
+    .task-node::before {
+      content: "";
+      position: absolute;
+      left: -18px;
+      top: 50%;
+      width: 18px;
+      height: 1px;
+      background: var(--line-strong);
+    }
+    .task-node.selected { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--surface) 84%, var(--accent)); }
+    .task-key { flex: none; color: var(--text-faint); font-family: var(--font-mono); font-size: 13px; white-space: nowrap; }
+    .task-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; }
+    .task-status { flex: none; font-size: 12px; font-weight: 650; }
+    .task-status.done { color: var(--green); }
+    .task-status.review { color: var(--amber); }
+    .task-status.running { color: var(--blue); }
+    .task-status.waiting { color: var(--text-faint); }
+    .task-deps { flex: none; color: var(--text-faint); font-family: var(--font-mono); font-size: 12px; }
+
+    @media (max-width: 900px) {
+      .page { padding-right: 18px; padding-left: 18px; }
+      .feature-head { flex-direction: column; }
+      .rollup { width: 100%; }
+      .rollup-summary { text-align: left; }
+      .graph-panel-head { align-items: flex-start; flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="feature-head">
+      <div>
+        <h1 class="feature-title">查长沙今日天气</h1>
+        <div class="feature-meta">
+          <code>feat_b3f96ad8c1f38f13</code>
+          <span>user-request</span>
+        </div>
+        <div class="feature-actions">
+          <button type="button">聚合 diff</button>
+          <button type="button">收尾 Feature</button>
+        </div>
+      </div>
+      <div class="rollup">
+        <div class="rollup-bar" aria-hidden="true">
+          <i data-segment="done"></i>
+          <i data-segment="review"></i>
+          <i data-segment="running"></i>
+        </div>
+        <div class="rollup-summary">2 已合入 · 1 待审批 · 1 运行中 · 1 等待依赖</div>
+      </div>
+    </header>
+
+    <section class="graph-panel" aria-label="Feature orchestrator graph">
+      <div class="graph-panel-head">
+        <h2>执行图</h2>
+        <div class="edge-legend" aria-label="连线说明">
+          <span class="edge-legend-item"><i></i>派发</span>
+          <span class="edge-legend-item return"><i></i>回报</span>
+          <span>5 tasks · 3 agents</span>
+        </div>
+      </div>
+
+      <div class="graph-scroll">
+        <div class="graph-stage">
+          <svg class="graph-edges" viewBox="0 0 1180 680" aria-hidden="true">
+            <defs>
+              <marker id="arrow-dispatch" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M1 1 L8 5 L1 9" fill="none" stroke="#9c5522" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              </marker>
+              <marker id="arrow-return" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M1 1 L8 5 L1 9" fill="none" stroke="#6f6a60" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </marker>
+            </defs>
+
+            <path class="dispatch" d="M 244 314 C 350 314, 392 54, 500 54" marker-end="url(#arrow-dispatch)"/>
+            <path class="return" d="M 500 72 C 392 72, 350 336, 244 336" marker-end="url(#arrow-return)"/>
+
+            <path class="dispatch" d="M 244 324 C 350 324, 392 270, 500 270" marker-end="url(#arrow-dispatch)"/>
+            <path class="return" d="M 500 288 C 392 288, 350 346, 244 346" marker-end="url(#arrow-return)"/>
+
+            <path class="dispatch" d="M 244 334 C 350 334, 392 500, 500 500" marker-end="url(#arrow-dispatch)"/>
+            <path class="return" d="M 500 518 C 392 518, 350 356, 244 356" marker-end="url(#arrow-return)"/>
+          </svg>
+
+          <section class="orchestrator" aria-label="Orchestrator">
+            <div class="orchestrator-icon" aria-hidden="true">O</div>
+            <div>
+              <div class="orchestrator-name">Orchestrator</div>
+              <div class="orchestrator-meta">5 tasks · 3 agents</div>
+            </div>
+          </section>
+
+          <section class="agent-node selected" data-agent="claude" aria-label="claude tasks">
+            <div class="agent-head">
+              <div class="agent-avatar">CL</div>
+              <div class="agent-identity">
+                <span class="agent-name">claude</span>
+                <span class="agent-sub">2 tasks</span>
+              </div>
+              <span class="state-badge running">运行中</span>
+            </div>
+            <div class="agent-tasks">
+              <div class="task-node">
+                <span class="task-key">T001</span>
+                <span class="task-title">梳理需求并拆分验收任务</span>
+                <span class="task-status done">已合入</span>
+              </div>
+              <div class="task-node selected">
+                <span class="task-key">T003</span>
+                <span class="task-title">实现 Feature 分派与依赖调度</span>
+                <span class="task-status running">运行中</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="agent-node" data-agent="codex" aria-label="codex tasks">
+            <div class="agent-head">
+              <div class="agent-avatar">CX</div>
+              <div class="agent-identity">
+                <span class="agent-name">codex</span>
+                <span class="agent-sub">2 tasks</span>
+              </div>
+              <span class="state-badge review">待审批</span>
+            </div>
+            <div class="agent-tasks">
+              <div class="task-node selected">
+                <span class="task-key">T002</span>
+                <span class="task-title">接入天气数据源并解析结果</span>
+                <span class="task-status review">待审批</span>
+              </div>
+              <div class="task-node">
+                <span class="task-key">T004</span>
+                <span class="task-title">补充错误处理与回归测试</span>
+                <span class="task-status waiting">等待 T003</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="agent-node" data-agent="reviewer" aria-label="reviewer tasks">
+            <div class="agent-head">
+              <div class="agent-avatar">QA</div>
+              <div class="agent-identity">
+                <span class="agent-name">reviewer</span>
+                <span class="agent-sub">1 task</span>
+              </div>
+              <span class="state-badge done">已合入</span>
+            </div>
+            <div class="agent-tasks">
+              <div class="task-node">
+                <span class="task-key">T005</span>
+                <span class="task-title">验证审批、依赖解锁与恢复</span>
+                <span class="task-status done">已合入</span>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+  </div>
+</body>
+</html>

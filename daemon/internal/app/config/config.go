@@ -24,15 +24,15 @@ import (
 
 // Config 是 goworker 的整体配置。
 type Config struct {
-	Frontend FrontendConfig               `yaml:"frontend"`
-	LLM      runtimeconfig.LLMConfig      `yaml:"llm"`
-	Reviewer runtimeconfig.ReviewerConfig `yaml:"reviewer,omitempty"`
-	Memory   runtimeconfig.MemoryConfig   `yaml:"memory"`
-	Sandbox  SandboxConfig                `yaml:"sandbox"`
-	Session  runtimeconfig.SessionConfig  `yaml:"session"`
-	MCP      runtimeconfig.MCPConfig      `yaml:"mcp"`
-	Dispatch runtimeconfig.DispatchConfig `yaml:"dispatch"`
-	Log      logger.Config                `yaml:"log"`
+	Frontend      FrontendConfig                    `yaml:"frontend"`
+	LLM           runtimeconfig.LLMConfig           `yaml:"llm"`
+	Reviewer      runtimeconfig.ReviewerConfig      `yaml:"reviewer,omitempty"`
+	Memory        runtimeconfig.MemoryConfig        `yaml:"memory"`
+	Sandbox       SandboxConfig                     `yaml:"sandbox"`
+	Session       runtimeconfig.SessionConfig       `yaml:"session"`
+	MCP           runtimeconfig.MCPConfig           `yaml:"mcp"`
+	Orchestration runtimeconfig.OrchestrationConfig `yaml:"orchestration"`
+	Log           logger.Config                     `yaml:"log"`
 }
 
 type FrontendConfig struct {
@@ -162,13 +162,13 @@ func fromSandbox(s sandbox.SandboxConfig) SandboxConfig {
 // ToRuntime 复制出 ai-runtime 的聚合配置，供插件消费。
 func (c *Config) ToRuntime() *runtimeconfig.Config {
 	return &runtimeconfig.Config{
-		LLM:      c.LLM.Clone(),
-		Reviewer: c.Reviewer.Clone(),
-		Memory:   c.Memory,
-		Sandbox:  c.Sandbox.ToSandbox(),
-		Session:  c.Session,
-		MCP:      c.MCP,
-		Dispatch: c.Dispatch,
+		LLM:           c.LLM.Clone(),
+		Reviewer:      c.Reviewer.Clone(),
+		Memory:        c.Memory,
+		Sandbox:       c.Sandbox.ToSandbox(),
+		Session:       c.Session,
+		MCP:           c.MCP,
+		Orchestration: c.Orchestration,
 	}
 }
 
@@ -179,7 +179,7 @@ func (c *Config) ApplyRuntime(r *runtimeconfig.Config) {
 	c.Memory = r.Memory
 	c.Session = r.Session
 	c.MCP = r.MCP
-	c.Dispatch = r.Dispatch
+	c.Orchestration = r.Orchestration
 	c.Sandbox = fromSandbox(r.Sandbox)
 }
 
@@ -696,7 +696,7 @@ func Load(path string) *Config {
 		slog.Error("config: invalid session configuration", "err", err)
 		return nil
 	}
-	if err := cfg.Dispatch.Validate(); err != nil {
+	if err := cfg.Orchestration.Validate(); err != nil {
 		slog.Error("config: invalid dispatch configuration", "err", err)
 		return nil
 	}

@@ -1,6 +1,7 @@
 package dispatcher
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,8 +56,8 @@ func startFeatureScheduler(t *testing.T, p *DispatcherPlugin) {
 }
 
 func TestFeatureSchedulerLaunchesAfterApproval(t *testing.T) {
-	p, hub := newTestPlugin(t)
-	p.cfg.Dispatch.MaxParallel = 1
+	p, _ := newTestPlugin(t)
+	p.cfg.Orchestration.MaxParallel = 1
 	seedFeature(t, p, "feat_approval",
 		newFeatureTask("task_parent", "T001", "parent"),
 		newFeatureTask("task_child", "T002", "child", "T001"),
@@ -68,15 +69,13 @@ func TestFeatureSchedulerLaunchesAfterApproval(t *testing.T) {
 	if !ok || child.Status != task.StatusQueued {
 		t.Fatalf("dependent task launched before approval: %+v", child)
 	}
-	if out := runCmd(t, p, hub, "/dispatch", "approve", "task_parent"); !strings.Contains(out, "已完成") {
-		t.Fatalf("approve parent: %q", out)
-	}
+	p.doApprove(context.Background(), "task_parent", func(string) {})
 	waitForStatus(t, p, "task_child", task.StatusAwaitingReview)
 }
 
 func TestFeatureSchedulerUsesSharedRunningSlots(t *testing.T) {
 	p, _ := newTestPlugin(t)
-	p.cfg.Dispatch.MaxParallel = 1
+	p.cfg.Orchestration.MaxParallel = 1
 	seedFeature(t, p, "feat_capacity", newFeatureTask("task_feature", "T001", "feature task"))
 
 	p.mu.Lock()
@@ -95,7 +94,7 @@ func TestFeatureSchedulerUsesSharedRunningSlots(t *testing.T) {
 }
 
 func TestFeatureSchedulerCancelRacesWithDependencyUnlock(t *testing.T) {
-	p, hub := newTestPlugin(t)
+	p, _ := newTestPlugin(t)
 	seedFeature(t, p, "feat_cancel_race",
 		newFeatureTask("task_parent_race", "T001", "parent"),
 		newFeatureTask("task_child_race", "T002", "child", "T001"),
@@ -107,11 +106,11 @@ func TestFeatureSchedulerCancelRacesWithDependencyUnlock(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_ = runCmd(t, p, hub, "/dispatch", "approve", "task_parent_race")
+		p.doApprove(context.Background(), "task_parent_race", func(string) {})
 	}()
 	go func() {
 		defer wg.Done()
-		_ = runCmd(t, p, hub, "/dispatch", "cancel", "task_child_race")
+		p.doCancel(context.Background(), "task_child_race", func(string) {})
 	}()
 	wg.Wait()
 
@@ -181,7 +180,7 @@ func TestFeatureCascadeCancelsOnlyQueuedDeadEndClosure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	preview := runCmd(t, p, hub, "/feature", "cascade", "feat_cascade", "T001")
+	preview := runCmd(t, p, hub, "/orchestration", "cascade", "feat_cascade", "T001")
 	if !strings.Contains(preview, "T002") || !strings.Contains(preview, "T003") || strings.Contains(preview, "T004") || strings.Contains(preview, "T005") {
 		t.Fatalf("cascade preview included wrong closure: %q", preview)
 	}
@@ -189,7 +188,7 @@ func TestFeatureCascadeCancelsOnlyQueuedDeadEndClosure(t *testing.T) {
 		t.Fatalf("preview mutated downstream task: %s", got.Status)
 	}
 
-	confirmed := runCmd(t, p, hub, "/feature", "cascade", "feat_cascade", "T001", "--confirm")
+	confirmed := runCmd(t, p, hub, "/orchestration", "cascade", "feat_cascade", "T001", "--confirm")
 	if !strings.Contains(confirmed, "T002") || !strings.Contains(confirmed, "T003") {
 		t.Fatalf("cascade result = %q", confirmed)
 	}
@@ -219,11 +218,11 @@ func TestFeatureDetachRemovesOnlyQueuedDependency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	preview := runCmd(t, p, hub, "/feature", "detach", "feat_detach", "T002", "T001")
+	preview := runCmd(t, p, hub, "/orchestration", "detach", "feat_detach", "T002", "T001")
 	if !strings.Contains(preview, "T001") {
 		t.Fatalf("detach preview = %q", preview)
 	}
-	confirmed := runCmd(t, p, hub, "/feature", "detach", "feat_detach", "T002", "T001", "--confirm")
+	confirmed := runCmd(t, p, hub, "/orchestration", "detach", "feat_detach", "T002", "T001", "--confirm")
 	if !strings.Contains(confirmed, "已移除") {
 		t.Fatalf("detach result = %q", confirmed)
 	}
@@ -232,7 +231,7 @@ func TestFeatureDetachRemovesOnlyQueuedDependency(t *testing.T) {
 		t.Fatalf("detached task = %+v", waiting)
 	}
 
-	blocked := runCmd(t, p, hub, "/feature", "detach", "feat_detach", "T003", "T001", "--confirm")
+	blocked := runCmd(t, p, hub, "/orchestration", "detach", "feat_detach", "T003", "T001", "--confirm")
 	if !strings.Contains(blocked, "未开始") {
 		t.Fatalf("running task detach should fail: %q", blocked)
 	}

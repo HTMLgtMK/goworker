@@ -448,32 +448,33 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Sandbox.Mode != "normal" {
 		t.Errorf("Sandbox.Mode = %q, want normal", cfg.Sandbox.Mode)
 	}
+	if len(cfg.Orchestration.Workers) != 0 || cfg.Orchestration.DefaultWorker != "" || cfg.Orchestration.MaxParallel != 0 || len(cfg.Orchestration.Routes) != 0 {
+		t.Errorf("Orchestration = %#v, want empty config", cfg.Orchestration)
+	}
 }
 
-func TestDispatchConfigValidate(t *testing.T) {
+func TestOrchestrationConfigValidate(t *testing.T) {
 	worker := WorkerConfig{Name: "worker-a", Command: "worker"}
 	validWorkers := []WorkerConfig{worker, {Name: "worker-b", Command: "other"}}
 	tests := []struct {
 		name    string
-		config  DispatchConfig
+		config  OrchestrationConfig
 		wantErr string
 	}{
-		{name: "disabled empty is valid"},
-		{name: "valid disabled configuration", config: DispatchConfig{Workers: []WorkerConfig{worker}}},
-		{name: "valid enabled configuration", config: DispatchConfig{
-			Enabled: true, Workers: validWorkers, DefaultWorker: "worker-a", MaxParallel: 2,
+		{name: "empty configuration is valid"},
+		{name: "workers are optional", config: OrchestrationConfig{Workers: []WorkerConfig{worker}}},
+		{name: "valid worker configuration", config: OrchestrationConfig{
+			Workers: validWorkers, DefaultWorker: "worker-a", MaxParallel: 2,
 			Routes: []RouteConfig{{Keywords: []string{"bug"}, Worker: "worker-b"}},
 		}},
-		{name: "empty worker name", config: DispatchConfig{Workers: []WorkerConfig{{Command: "worker"}}}, wantErr: "name is required"},
-		{name: "duplicate worker name", config: DispatchConfig{Workers: []WorkerConfig{worker, worker}}, wantErr: "duplicate name"},
-		{name: "empty worker command", config: DispatchConfig{Workers: []WorkerConfig{{Name: "worker-a"}}}, wantErr: "command is required"},
-		{name: "unknown default worker", config: DispatchConfig{Workers: []WorkerConfig{worker}, DefaultWorker: "missing"}, wantErr: "is not in workers"},
-		{name: "negative max parallel", config: DispatchConfig{MaxParallel: -1}, wantErr: "must be >= 0"},
-		{name: "invalid permission policy", config: DispatchConfig{Workers: []WorkerConfig{{Name: "worker-a", Command: "worker", OnPermission: "prompt"}}}, wantErr: "invalid on_permission"},
-		{name: "route without keywords", config: DispatchConfig{Workers: []WorkerConfig{worker}, Routes: []RouteConfig{{Worker: "worker-a"}}}, wantErr: "keywords is required"},
-		{name: "route references unknown worker", config: DispatchConfig{Workers: []WorkerConfig{worker}, Routes: []RouteConfig{{Keywords: []string{"bug"}, Worker: "missing"}}}, wantErr: "worker \"missing\" is not in workers"},
-		{name: "enabled without workers", config: DispatchConfig{Enabled: true}, wantErr: "requires at least one worker"},
-		{name: "enabled without default worker", config: DispatchConfig{Enabled: true, Workers: []WorkerConfig{worker}}, wantErr: "default_worker is required"},
+		{name: "empty worker name", config: OrchestrationConfig{Workers: []WorkerConfig{{Command: "worker"}}}, wantErr: "name is required"},
+		{name: "duplicate worker name", config: OrchestrationConfig{Workers: []WorkerConfig{worker, worker}}, wantErr: "duplicate name"},
+		{name: "empty worker command", config: OrchestrationConfig{Workers: []WorkerConfig{{Name: "worker-a"}}}, wantErr: "command is required"},
+		{name: "unknown default worker", config: OrchestrationConfig{Workers: []WorkerConfig{worker}, DefaultWorker: "missing"}, wantErr: "is not in workers"},
+		{name: "negative max parallel", config: OrchestrationConfig{MaxParallel: -1}, wantErr: "must be >= 0"},
+		{name: "invalid permission policy", config: OrchestrationConfig{Workers: []WorkerConfig{{Name: "worker-a", Command: "worker", OnPermission: "prompt"}}}, wantErr: "invalid on_permission"},
+		{name: "route without keywords", config: OrchestrationConfig{Workers: []WorkerConfig{worker}, Routes: []RouteConfig{{Worker: "worker-a"}}}, wantErr: "keywords is required"},
+		{name: "route references unknown worker", config: OrchestrationConfig{Workers: []WorkerConfig{worker}, Routes: []RouteConfig{{Keywords: []string{"bug"}, Worker: "missing"}}}, wantErr: "worker \"missing\" is not in workers"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -491,15 +492,15 @@ func TestDispatchConfigValidate(t *testing.T) {
 	}
 }
 
-func TestDispatchConfigResolveDefaultWorker(t *testing.T) {
+func TestOrchestrationConfigResolveDefaultWorker(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
-		config  DispatchConfig
+		config  OrchestrationConfig
 		want    string
 		wantErr bool
 	}{
-		{name: "explicit default", config: DispatchConfig{DefaultWorker: "chosen", Workers: []WorkerConfig{{Name: "first"}}}, want: "chosen"},
-		{name: "first worker fallback", config: DispatchConfig{Workers: []WorkerConfig{{Name: "first"}, {Name: "second"}}}, want: "first"},
+		{name: "explicit default", config: OrchestrationConfig{DefaultWorker: "chosen", Workers: []WorkerConfig{{Name: "first"}}}, want: "chosen"},
+		{name: "first worker fallback", config: OrchestrationConfig{Workers: []WorkerConfig{{Name: "first"}, {Name: "second"}}}, want: "first"},
 		{name: "no workers", wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -517,8 +518,8 @@ func TestDispatchConfigResolveDefaultWorker(t *testing.T) {
 	}
 }
 
-func TestDispatchConfigMatchWorker(t *testing.T) {
-	cfg := DispatchConfig{Routes: []RouteConfig{
+func TestOrchestrationConfigMatchWorker(t *testing.T) {
+	cfg := OrchestrationConfig{Routes: []RouteConfig{
 		{Keywords: []string{"", "panic"}, Worker: "first"},
 		{Keywords: []string{"PANIC", "crash"}, Worker: "second"},
 	}}
@@ -538,8 +539,8 @@ func TestDispatchConfigMatchWorker(t *testing.T) {
 	}
 }
 
-func TestDispatchConfigWorker(t *testing.T) {
-	cfg := DispatchConfig{Workers: []WorkerConfig{{Name: "one", Command: "cmd"}}}
+func TestOrchestrationConfigWorker(t *testing.T) {
+	cfg := OrchestrationConfig{Workers: []WorkerConfig{{Name: "one", Command: "cmd"}}}
 	if got, ok := cfg.Worker("one"); !ok || got.Command != "cmd" {
 		t.Fatalf("Worker(one) = %#v, %v", got, ok)
 	}

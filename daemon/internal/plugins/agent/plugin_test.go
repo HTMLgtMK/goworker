@@ -152,6 +152,68 @@ func countCoreTools(tools []core.Tool, name string) int {
 	return count
 }
 
+func TestCollectToolsExecutesRegisteredHandlerWithStructuredArguments(t *testing.T) {
+	cfg := runtimeconfig.Default()
+	hub, _ := testHub(cfg)
+	want := map[string]any{"feature_id": "feat_test", "request_key": "agent-import-1"}
+	hub.Tools = func() []model.Tool {
+		return []model.Tool{{
+			Name: "feature_import",
+			Metadata: map[string]string{
+				"risk_level": "critical", "requires_permission": "true", "permission_policy": "always_hitl",
+			},
+			Handler: func(ctx *model.Context, params []byte) (any, error) {
+				if ctx.Ctx == nil {
+					t.Fatal("request context was not forwarded")
+				}
+				var got map[string]any
+				if err := json.Unmarshal(params, &got); err != nil {
+					return nil, err
+				}
+				return map[string]any{"received": got}, nil
+			},
+		}}
+	}
+	p := &AgentPlugin{hub: hub, cfg: cfg}
+	tools := p.collectToolsWithResources(nil, nil, runtimeagent.ToolCollectionOptions{DisableDefaultTools: true})
+	if len(tools) != 1 {
+		t.Fatalf("tools = %d, want one", len(tools))
+	}
+	if tools[0].Metadata["permission_policy"] != "always_hitl" || tools[0].Metadata["risk_level"] != "critical" {
+		t.Fatalf("tool metadata = %#v, explicit approval policy was lost", tools[0].Metadata)
+	}
+	got, err := tools[0].Execute(context.Background(), want)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var result map[string]map[string]any
+	if err := json.Unmarshal([]byte(got), &result); err != nil {
+		t.Fatalf("result %q is not JSON: %v", got, err)
+	}
+	if !reflect.DeepEqual(result["received"], want) {
+		t.Fatalf("handler args = %#v, want %#v", result["received"], want)
+	}
+}
+
+func TestCollectToolsFallsBackToCommandForHandlerlessTools(t *testing.T) {
+	cfg := runtimeconfig.Default()
+	hub, _ := testHub(cfg)
+	var evaluated string
+	hub.Tools = func() []model.Tool { return []model.Tool{{Name: "legacy_tool"}} }
+	hub.Eval = func(_ *model.Context, input string) error {
+		evaluated = input
+		return nil
+	}
+	p := &AgentPlugin{hub: hub, cfg: cfg}
+	tools := p.collectToolsWithResources(nil, nil, runtimeagent.ToolCollectionOptions{DisableDefaultTools: true})
+	if _, err := tools[0].Execute(context.Background(), map[string]any{"ignored": true}); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if evaluated != "/legacy_tool" {
+		t.Fatalf("evaluated = %q, want /legacy_tool", evaluated)
+	}
+}
+
 func TestCollectToolsPreservesRegisteredToolMetadata(t *testing.T) {
 	cfg := runtimeconfig.Default()
 	hub, _ := testHub(cfg)

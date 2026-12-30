@@ -259,6 +259,45 @@ func TestServerUsesInjectedApplicationSessionCreator(t *testing.T) {
 	}
 }
 
+type metadataAwareHandler struct {
+	*lifecycleAwareHandler
+	metadata map[string]json.RawMessage
+}
+
+func (h *metadataAwareHandler) SetSessionMetadata(_ string, metadata map[string]json.RawMessage) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.metadata = make(map[string]json.RawMessage, len(metadata))
+	for key, value := range metadata {
+		h.metadata[key] = append(json.RawMessage(nil), value...)
+	}
+}
+
+func (h *metadataAwareHandler) metadataSnapshot() map[string]json.RawMessage {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make(map[string]json.RawMessage, len(h.metadata))
+	for key, value := range h.metadata {
+		out[key] = append(json.RawMessage(nil), value...)
+	}
+	return out
+}
+
+func TestServerForwardsSessionMetadataToAwareHandler(t *testing.T) {
+	handler := &metadataAwareHandler{lifecycleAwareHandler: newLifecycleAwareHandler()}
+	conn := serveWith(t, handler, WithSessionCreator(handler))
+	initialize(t, conn)
+	want := map[string]json.RawMessage{"goworker": json.RawMessage(`{"role":"viewer"}`)}
+	var response protocol.NewSessionResponse
+	if err := conn.Call(context.Background(), protocol.MethodSessionNew, protocol.NewSessionRequest{Cwd: "/repo", Meta: want}, &response); err != nil {
+		t.Fatalf("session/new: %v", err)
+	}
+	got := handler.metadataSnapshot()
+	if string(got["goworker"]) != string(want["goworker"]) {
+		t.Fatalf("session metadata = %s, want %s", got["goworker"], want["goworker"])
+	}
+}
+
 func TestInjectedCreatorInitializesBothAwareHandlerOnceConcurrently(t *testing.T) {
 	handler := newLifecycleAwareHandler()
 	conn := serveWith(t, handler, WithSessionCreator(handler))

@@ -1,8 +1,11 @@
 package dispatcher
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,7 +32,7 @@ func TestFeatureImportPreviewsAndConfirmsAtomically(t *testing.T) {
 	p, hub := newTestPlugin(t)
 	path := writeManifestFixture(t, "manifest_valid.json")
 
-	preview := runCmd(t, p, hub, "/feature", "import", path)
+	preview := runCmd(t, p, hub, "/orchestration", "import", path)
 	for _, want := range []string{"预览", "7 tasks", "7 dependencies", "ready", "blocked"} {
 		if !strings.Contains(preview, want) {
 			t.Errorf("preview missing %q: %s", want, preview)
@@ -39,7 +42,7 @@ func TestFeatureImportPreviewsAndConfirmsAtomically(t *testing.T) {
 		t.Fatalf("preview must not persist anything: tasks=%d features=%d", len(p.store.List()), len(p.featureStore.List()))
 	}
 
-	created := runCmd(t, p, hub, "/feature", "import", path, "--confirm", "--request-key", "import-1")
+	created := runCmd(t, p, hub, "/orchestration", "import", path, "--confirm", "--request-key", "import-1")
 	if !strings.Contains(created, "已创建") {
 		t.Fatalf("create output = %q", created)
 	}
@@ -57,7 +60,7 @@ func TestFeatureImportPreviewsAndConfirmsAtomically(t *testing.T) {
 	}
 
 	// 同请求键、同内容重试返回同一 feature，不多建任务。
-	retry := runCmd(t, p, hub, "/feature", "import", path, "--confirm", "--request-key", "import-1")
+	retry := runCmd(t, p, hub, "/orchestration", "import", path, "--confirm", "--request-key", "import-1")
 	if !strings.Contains(retry, feature.ID) || len(p.store.List()) != 7 || len(p.featureStore.List()) != 1 {
 		t.Fatalf("idempotent retry = %q; tasks=%d features=%d", retry, len(p.store.List()), len(p.featureStore.List()))
 	}
@@ -66,7 +69,7 @@ func TestFeatureImportPreviewsAndConfirmsAtomically(t *testing.T) {
 func TestFeatureImportRejectsInvalidManifestWithoutPartialWrite(t *testing.T) {
 	p, hub := newTestPlugin(t)
 	path := writeManifestFixture(t, "manifest_cycle.json")
-	out := runCmd(t, p, hub, "/feature", "import", path, "--confirm")
+	out := runCmd(t, p, hub, "/orchestration", "import", path, "--confirm")
 	if !strings.Contains(out, "cycle") {
 		t.Fatalf("error must identify cycle: %q", out)
 	}
@@ -78,7 +81,7 @@ func TestFeatureImportRejectsInvalidManifestWithoutPartialWrite(t *testing.T) {
 func TestFeatureImportIdempotencyConflict(t *testing.T) {
 	p, hub := newTestPlugin(t)
 	path := writeManifestFixture(t, "manifest_valid.json")
-	_ = runCmd(t, p, hub, "/feature", "import", path, "--confirm", "--request-key", "same-key")
+	_ = runCmd(t, p, hub, "/orchestration", "import", path, "--confirm", "--request-key", "same-key")
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -94,7 +97,7 @@ func TestFeatureImportIdempotencyConflict(t *testing.T) {
 	if err := os.WriteFile(changed, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out := runCmd(t, p, hub, "/feature", "import", changed, "--confirm", "--request-key", "same-key")
+	out := runCmd(t, p, hub, "/orchestration", "import", changed, "--confirm", "--request-key", "same-key")
 	if !strings.Contains(out, "idempotency_conflict") {
 		t.Fatalf("conflict response = %q", out)
 	}
@@ -106,7 +109,7 @@ func TestFeatureImportIdempotencyConflict(t *testing.T) {
 func TestFeatureImportTasksMarkdownDraftDoesNotGuessDependencies(t *testing.T) {
 	p, hub := newTestPlugin(t)
 	path := writeManifestFixture(t, "tasks.sample.md")
-	out := runCmd(t, p, hub, "/feature", "import", path)
+	out := runCmd(t, p, hub, "/orchestration", "import", path)
 	if !strings.Contains(out, "3 tasks") || !strings.Contains(out, "0 dependencies") {
 		t.Fatalf("markdown draft preview = %q", out)
 	}
@@ -118,7 +121,7 @@ func TestFeatureImportTasksMarkdownDraftDoesNotGuessDependencies(t *testing.T) {
 func TestFeatureImportWritesAudit(t *testing.T) {
 	p, hub := newTestPlugin(t)
 	path := writeManifestFixture(t, "manifest_valid.json")
-	_ = runCmd(t, p, hub, "/feature", "import", path, "--confirm", "--request-key", "audit-test")
+	_ = runCmd(t, p, hub, "/orchestration", "import", path, "--confirm", "--request-key", "audit-test")
 	data, err := os.ReadFile(filepath.Join(p.paths.AuditDir, "dispatch.jsonl"))
 	if err != nil {
 		t.Fatalf("read audit: %v", err)
@@ -171,35 +174,35 @@ func TestFeatureImportRecoversPartiallyWrittenTaskSet(t *testing.T) {
 	}
 }
 
-func TestResumeInterruptedDoesNotLaunchFeatureChildren(t *testing.T) {
+func TestFeatureSchedulerIgnoresTasksMissingFromFeatureSnapshot(t *testing.T) {
 	p, _ := newTestPlugin(t)
 	tk := &task.Task{
-		ID: "task_feature_child", Source: "feature", FeatureID: "feat_existing", Key: "T002",
-		DependsOn: []string{"T001"}, Kind: task.KindCode, Prompt: "child", Repo: t.TempDir(),
-		Worker: "fake", Status: task.StatusQueued, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		ID: "task_orphan_feature_child", Source: "feature", FeatureID: "feat_missing", Key: "T002",
+		Kind: task.KindGeneral, Prompt: "child", Worker: "fake", Status: task.StatusQueued,
+		CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	if err := p.store.Add(tk); err != nil {
 		t.Fatal(err)
 	}
-	p.resumeInterrupted()
+	p.runFeatureTick()
 	p.mu.Lock()
 	running := len(p.running)
 	p.mu.Unlock()
 	if running != 0 {
-		t.Fatalf("legacy recovery launched feature child before dependency scheduler: running=%d", running)
+		t.Fatalf("task without a feature snapshot was launched: running=%d", running)
 	}
 }
 
 func TestFeatureListAndShowCommands(t *testing.T) {
 	p, hub := newTestPlugin(t)
 	path := writeManifestFixture(t, "manifest_valid.json")
-	out := runCmd(t, p, hub, "/feature", "import", path, "--confirm")
+	out := runCmd(t, p, hub, "/orchestration", "import", path, "--confirm")
 	id := extractFeatureID(t, out)
-	list := runCmd(t, p, hub, "/feature", "ls")
+	list := runCmd(t, p, hub, "/orchestration", "ls")
 	if !strings.Contains(list, id) || !strings.Contains(list, "7") {
 		t.Fatalf("list = %q", list)
 	}
-	show := runCmd(t, p, hub, "/feature", "show", id)
+	show := runCmd(t, p, hub, "/orchestration", "show", id)
 	for _, want := range []string{id, "T001", "T007", "等待"} {
 		if !strings.Contains(show, want) {
 			t.Errorf("show missing %q: %s", want, show)
@@ -225,3 +228,354 @@ func extractFeatureID(t *testing.T, output string) string {
 }
 
 func featureTaskID(f task.Feature, key string) string { return f.Tasks[key] }
+
+func TestFeatureFinalizeRejectsIncompleteTaskSet(t *testing.T) {
+	p, hub := newTestPlugin(t)
+	feature := task.Feature{
+		ID: "feat_finalize_incomplete", Title: "Incomplete feature", ImportState: "complete",
+		Keys: []string{"T001", "T002"}, Tasks: map[string]string{"T001": "task_finalize_present", "T002": "task_finalize_missing"},
+	}
+	if err := p.featureStore.Add(&feature); err != nil {
+		t.Fatal(err)
+	}
+	present := &task.Task{ID: feature.Tasks["T001"], FeatureID: feature.ID, Key: "T001", Kind: task.KindGeneral, Status: task.StatusQueued}
+	if err := p.store.Add(present); err != nil {
+		t.Fatal(err)
+	}
+	present.Status = task.StatusDone
+	if err := p.store.Update(present); err != nil {
+		t.Fatal(err)
+	}
+	out := runCmd(t, p, hub, "/orchestration", "finalize", feature.ID, "--confirm")
+	if !strings.Contains(out, "未完整") {
+		t.Fatalf("incomplete task set response = %q", out)
+	}
+	stored, _ := p.featureStore.Get(feature.ID)
+	if stored.Finalize != nil {
+		t.Fatalf("incomplete feature was finalized: %+v", stored.Finalize)
+	}
+	reporter := &featureConsoleReporter{}
+	if _, err := (&acpIngress{plugin: p}).consoleFeatureDiff("session", feature.ID, reporter); err == nil {
+		t.Fatal("incomplete feature diff should fail")
+	}
+}
+
+func TestFeatureFinalizeWaitsForEveryTaskToReachTerminalState(t *testing.T) {
+	p, hub := newTestPlugin(t)
+	feature := task.Feature{
+		ID: "feat_finalize_gate", Title: "Finalize gate", ImportState: "complete",
+		Keys: []string{"T001", "T002"}, Tasks: map[string]string{"T001": "task_finalize_done", "T002": "task_finalize_active"},
+	}
+	if err := p.featureStore.Add(&feature); err != nil {
+		t.Fatal(err)
+	}
+	for key, status := range map[string]task.Status{
+		"T001": task.StatusDone,
+		"T002": task.StatusAwaitingReview,
+	} {
+		child := &task.Task{ID: feature.Tasks[key], FeatureID: feature.ID, Key: key, Kind: task.KindGeneral, Status: task.StatusQueued}
+		if err := p.store.Add(child); err != nil {
+			t.Fatal(err)
+		}
+		child.Status = status
+		if err := p.store.Update(child); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	preview := runCmd(t, p, hub, "/orchestration", "finalize", feature.ID)
+	if !strings.Contains(preview, "pending") && !strings.Contains(preview, "终态") {
+		t.Fatalf("nonterminal finalize should explain the gate: %q", preview)
+	}
+	if got, _ := p.featureStore.Get(feature.ID); got.Finalize != nil {
+		t.Fatalf("nonterminal finalize persisted state: %+v", got.Finalize)
+	}
+
+	reporter := &featureConsoleReporter{}
+	h := &acpIngress{plugin: p}
+	if _, err := h.consoleFeatureDiff("session", feature.ID, reporter); err != nil {
+		t.Fatal(err)
+	}
+	var payload featureDiffUpdate
+	if err := json.Unmarshal(reporter.updates[0].Raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.State != "pending" {
+		t.Fatalf("nonterminal feature diff state = %q", payload.State)
+	}
+	active, _ := p.store.Get(feature.Tasks["T002"])
+	active.Status = task.StatusDone
+	if err := p.store.Update(&active); err != nil {
+		t.Fatal(err)
+	}
+	confirmed := runCmd(t, p, hub, "/orchestration", "finalize", feature.ID, "--confirm")
+	if !strings.Contains(confirmed, "done") {
+		t.Fatalf("all-done finalize output = %q", confirmed)
+	}
+	finalized, _ := p.featureStore.Get(feature.ID)
+	if finalized.Finalize == nil || finalized.Finalize.Status != "done" || !finalized.Finalize.Cleaned {
+		t.Fatalf("all-done finalize record = %+v", finalized.Finalize)
+	}
+}
+
+func TestFeatureFinalizeAggregatesFromEarliestCodeBaseAndMarksPartial(t *testing.T) {
+	p, hub := newTestPlugin(t)
+	repo := initGitRepo(t)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	base := git("rev-parse", "HEAD")
+	writeAndCommit := func(name string) {
+		t.Helper()
+		path := filepath.Join(repo, name)
+		if err := os.WriteFile(path, []byte(name+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", name)
+		git("commit", "-q", "-m", name)
+	}
+	writeAndCommit("first.go")
+	secondBase := git("rev-parse", "HEAD")
+	writeAndCommit("second.go")
+
+	feature := task.Feature{
+		ID: "feat_finalize_partial", Title: "Partial feature", ImportState: "complete",
+		Keys:  []string{"T001", "T002", "T003"},
+		Tasks: map[string]string{"T001": "task_finalize_code_1", "T002": "task_finalize_code_2", "T003": "task_finalize_general"},
+	}
+	if err := p.featureStore.Add(&feature); err != nil {
+		t.Fatal(err)
+	}
+	children := []task.Task{
+		{ID: feature.Tasks["T001"], FeatureID: feature.ID, Key: "T001", Kind: task.KindCode, Status: task.StatusDone, Repo: repo, BaseCommit: secondBase},
+		{ID: feature.Tasks["T002"], FeatureID: feature.ID, Key: "T002", Kind: task.KindCode, Status: task.StatusDone, Repo: repo, BaseCommit: base},
+		{ID: feature.Tasks["T003"], FeatureID: feature.ID, Key: "T003", Kind: task.KindGeneral, Status: task.StatusRejected},
+	}
+	for i := range children {
+		status := children[i].Status
+		children[i].Status = task.StatusQueued
+		if err := p.store.Add(&children[i]); err != nil {
+			t.Fatal(err)
+		}
+		children[i].Status = status
+		if err := p.store.Update(&children[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	preview := runCmd(t, p, hub, "/orchestration", "finalize", feature.ID)
+	if !strings.Contains(preview, "first.go") || !strings.Contains(preview, "second.go") {
+		t.Fatalf("aggregate preview must start at earliest code BaseCommit: %q", preview)
+	}
+	confirmed := runCmd(t, p, hub, "/orchestration", "finalize", feature.ID, "--confirm")
+	if !strings.Contains(confirmed, "closed_partial") {
+		t.Fatalf("partial finalize output = %q", confirmed)
+	}
+	got, ok := p.featureStore.Get(feature.ID)
+	if !ok || got.Finalize == nil || got.Finalize.Status != "closed_partial" || !strings.Contains(got.Finalize.AggregateStat, "first.go") {
+		t.Fatalf("partial finalize record = %+v ok=%v", got.Finalize, ok)
+	}
+	reporter := &featureConsoleReporter{}
+	if _, err := (&acpIngress{plugin: p}).consoleFeatureDiff("session", feature.ID, reporter); err != nil {
+		t.Fatal(err)
+	}
+	var diff map[string]any
+	if err := json.Unmarshal(reporter.updates[0].Raw, &diff); err != nil {
+		t.Fatal(err)
+	}
+	if diff["state"] != "ready" || !strings.Contains(string(reporter.updates[0].Raw), "first.go") {
+		t.Fatalf("feature diff payload = %s", reporter.updates[0].Raw)
+	}
+}
+
+func TestFeatureFinalizeCleanupRetryKeepsAggregateAndAudits(t *testing.T) {
+	p, hub := newTestPlugin(t)
+	repo := initGitRepo(t)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	base := git("rev-parse", "HEAD")
+	writeAndCommit := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(name+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", name)
+		git("commit", "-q", "-m", name)
+	}
+	writeAndCommit("initial.go")
+	branch := "dispatch/finalize-retry"
+	git("branch", branch)
+	worktree := filepath.Join(t.TempDir(), "retry-worktree")
+	if err := os.WriteFile(worktree, []byte("not a worktree"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	feature := task.Feature{
+		ID: "feat_finalize_retry", Title: "Retry cleanup", ImportState: "complete",
+		Keys: []string{"T001"}, Tasks: map[string]string{"T001": "task_finalize_retry"},
+	}
+	if err := p.featureStore.Add(&feature); err != nil {
+		t.Fatal(err)
+	}
+	child := &task.Task{
+		ID: feature.Tasks["T001"], FeatureID: feature.ID, Key: "T001", Kind: task.KindCode,
+		Status: task.StatusQueued, Repo: repo, BaseCommit: base, Worktree: worktree, Branch: branch,
+	}
+	if err := p.store.Add(child); err != nil {
+		t.Fatal(err)
+	}
+	child.Status = task.StatusDone
+	if err := p.store.Update(child); err != nil {
+		t.Fatal(err)
+	}
+
+	first := runCmd(t, p, hub, "/orchestration", "finalize", feature.ID, "--confirm")
+	if !strings.Contains(first, "cleanup") && !strings.Contains(first, "清理") {
+		t.Fatalf("failed cleanup should be reported: %q", first)
+	}
+	stored, _ := p.featureStore.Get(feature.ID)
+	if stored.Finalize == nil || stored.Finalize.Cleaned || len(stored.Finalize.PendingCleanup) == 0 {
+		t.Fatalf("failed cleanup state = %+v", stored.Finalize)
+	}
+	initialAggregate := stored.Finalize.AggregateStat
+	if initialAggregate == "" || !strings.Contains(initialAggregate, "initial.go") {
+		t.Fatalf("initial aggregate = %q", initialAggregate)
+	}
+
+	writeAndCommit("after-finalize.go")
+	if err := os.Remove(worktree); err != nil {
+		t.Fatal(err)
+	}
+	git("worktree", "add", "-q", worktree, branch)
+	second := runCmd(t, p, hub, "/orchestration", "finalize", feature.ID, "--confirm")
+	if !strings.Contains(second, "clean") && !strings.Contains(second, "清理") {
+		t.Fatalf("cleanup retry output = %q", second)
+	}
+	stored, _ = p.featureStore.Get(feature.ID)
+	if stored.Finalize == nil || !stored.Finalize.Cleaned || stored.Finalize.AggregateStat != initialAggregate {
+		t.Fatalf("retry recomputed or failed cleanup: %+v", stored.Finalize)
+	}
+	if strings.Contains(stored.Finalize.AggregateStat, "after-finalize.go") {
+		t.Fatalf("cleanup retry recomputed aggregate: %q", stored.Finalize.AggregateStat)
+	}
+	reporter := &featureConsoleReporter{}
+	if _, err := (&acpIngress{plugin: p}).consoleFeatureDiff("session", feature.ID, reporter); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(reporter.updates[0].Raw), "after-finalize.go") || !strings.Contains(string(reporter.updates[0].Raw), "initial.go") {
+		t.Fatalf("finalized console diff changed after retry: %s", reporter.updates[0].Raw)
+	}
+	data, err := os.ReadFile(filepath.Join(p.paths.AuditDir, "dispatch.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"action":"feature_finalize"`) || !strings.Contains(string(data), feature.ID) {
+		t.Fatalf("finalize audit missing: %s", data)
+	}
+}
+
+func TestCleanupFeatureTaskRemovesWorktreeAndBranch(t *testing.T) {
+	repo := initGitRepo(t)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	branch := "dispatch/cleanup-feature-task"
+	git("branch", branch)
+	worktree := filepath.Join(t.TempDir(), "feature-worktree")
+	git("worktree", "add", "-q", worktree, branch)
+
+	if err := cleanupFeatureTask(context.Background(), task.Task{Repo: repo, Worktree: worktree, Branch: branch}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(worktree); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree still exists: %v", err)
+	}
+	checkBranch := exec.Command("git", "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	err := checkBranch.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("branch %s absence check = %v, want git exit code 1", branch, err)
+	}
+}
+
+func TestCleanupFeatureTaskHandlesMissingBranchAndInvalidRepo(t *testing.T) {
+	repo := initGitRepo(t)
+	if err := cleanupFeatureTask(context.Background(), task.Task{Repo: repo, Branch: "dispatch/not-present"}); err != nil {
+		t.Fatalf("missing branch cleanup: %v", err)
+	}
+	if err := cleanupFeatureTask(context.Background(), task.Task{Repo: filepath.Join(t.TempDir(), "missing-repo"), Branch: "dispatch/missing"}); err == nil {
+		t.Fatal("invalid repository cleanup should fail")
+	}
+}
+
+func TestConsoleFeatureDiffAggregatesCompletedUnfinalizedFeature(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	repo := initGitRepo(t)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	base := git("rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "console-diff.go"), []byte("package console\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "console-diff.go")
+	git("commit", "-q", "-m", "console diff change")
+
+	feature := task.Feature{
+		ID: "feat_console_diff_ready", Title: "Ready diff", ImportState: "complete",
+		Keys: []string{"T001"}, Tasks: map[string]string{"T001": "task_console_diff_ready"},
+	}
+	if err := p.featureStore.Add(&feature); err != nil {
+		t.Fatal(err)
+	}
+	child := &task.Task{
+		ID: feature.Tasks["T001"], FeatureID: feature.ID, Key: "T001", Kind: task.KindCode,
+		Status: task.StatusQueued, Repo: repo, BaseCommit: base,
+	}
+	if err := p.store.Add(child); err != nil {
+		t.Fatal(err)
+	}
+	child.Status = task.StatusDone
+	if err := p.store.Update(child); err != nil {
+		t.Fatal(err)
+	}
+
+	reporter := &featureConsoleReporter{}
+	if _, err := (&acpIngress{plugin: p}).consoleFeatureDiff("session", feature.ID, reporter); err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		State   string              `json:"state"`
+		Modules []featureDiffModule `json:"modules"`
+	}
+	if err := json.Unmarshal(reporter.updates[0].Raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.State != "ready" || len(payload.Modules) != 1 || payload.Modules[0].Name != filepath.Base(repo) || !strings.Contains(payload.Modules[0].DiffStat, "console-diff.go") {
+		t.Fatalf("completed unfinalized feature diff = %+v", payload)
+	}
+}

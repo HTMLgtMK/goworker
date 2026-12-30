@@ -72,6 +72,16 @@ func (c *collectCB) waitResponse(t *testing.T, id float64) map[string]any {
 	return nil
 }
 
+func shortHostConfigDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "gw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestHostDefaultApprovalSetRoundTrip(t *testing.T) {
 	descriptors, err := pluginregistry.Snapshot()
 	if err != nil {
@@ -86,7 +96,7 @@ func TestHostDefaultApprovalSetRoundTrip(t *testing.T) {
 	if !hasAgent {
 		t.Skip("agent plugin not included in this build")
 	}
-	dir := t.TempDir()
+	dir := shortHostConfigDir(t)
 	t.Setenv("GOWORKER_CONFIG_DIR", dir)
 	cb := &collectCB{closed: make(chan string, 1)}
 	h, err := NewHost("", cb)
@@ -142,7 +152,7 @@ func TestHostDefaultApprovalSetRoundTrip(t *testing.T) {
 // TestHostBridgeRoundTrip 经桥做真实协议往返：initialize → session/new。
 // Session 构造是惰性的（provider/LLM 到 prompt 才触网），本测试离线可跑。
 func TestHostBridgeRoundTrip(t *testing.T) {
-	t.Setenv("GOWORKER_CONFIG_DIR", t.TempDir())
+	t.Setenv("GOWORKER_CONFIG_DIR", shortHostConfigDir(t))
 	cb := &collectCB{closed: make(chan string, 1)}
 	h, err := NewHost("", cb)
 	if err != nil {
@@ -225,7 +235,7 @@ func TestHostBridgeRoundTrip(t *testing.T) {
 
 // TestHostLifecycle 校验生命周期守卫：Start 前 Write 报错、重复 Start 报错。
 func TestHostLifecycle(t *testing.T) {
-	t.Setenv("GOWORKER_CONFIG_DIR", t.TempDir())
+	t.Setenv("GOWORKER_CONFIG_DIR", shortHostConfigDir(t))
 	cb := &collectCB{closed: make(chan string, 1)}
 	h, err := NewHost("", cb)
 	if err != nil {
@@ -247,7 +257,7 @@ func TestHostLifecycle(t *testing.T) {
 // TestHostStartRejectsInvalidSandboxMode 校验 GOWORKER_SANDBOX_MODE 门禁已随装配
 // 移交 app.New：NewHost 不再提前校验（它根本不碰配置），Start 拒绝启动。
 func TestHostStartRejectsInvalidSandboxMode(t *testing.T) {
-	t.Setenv("GOWORKER_CONFIG_DIR", t.TempDir())
+	t.Setenv("GOWORKER_CONFIG_DIR", shortHostConfigDir(t))
 	t.Setenv("GOWORKER_SANDBOX_MODE", "yolo")
 	cb := &collectCB{closed: make(chan string, 1)}
 	h, err := NewHost("", cb)
@@ -369,7 +379,7 @@ func TestHostWriteBlockedCloseStillCloses(t *testing.T) {
 // （状态机下无锁外装配可等），且不上报 OnClose —— 历史契约：后端从未跑起来
 // 就没有可关的流。收口后再 Start 必须拒绝。
 func TestHostCloseWithoutStartIsImmediate(t *testing.T) {
-	t.Setenv("GOWORKER_CONFIG_DIR", t.TempDir())
+	t.Setenv("GOWORKER_CONFIG_DIR", shortHostConfigDir(t))
 	cb := &collectCB{closed: make(chan string, 1)}
 	h, err := NewHost("", cb)
 	if err != nil {
@@ -470,7 +480,7 @@ func TestHostStartCloseRace(t *testing.T) {
 // TestHostWriteCloseRace 真实 Start 下的并发压测：多 goroutine 狂发 Write，
 // 主 goroutine 同时 Close —— 全程 -race，Close 必须能及时收口、无死锁。
 func TestHostWriteCloseRace(t *testing.T) {
-	t.Setenv("GOWORKER_CONFIG_DIR", t.TempDir())
+	t.Setenv("GOWORKER_CONFIG_DIR", shortHostConfigDir(t))
 	cb := &collectCB{closed: make(chan string, 1)}
 	h, err := NewHost("", cb)
 	if err != nil {

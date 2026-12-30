@@ -58,13 +58,13 @@ func cloneRuntimeConfig(cfg *runtimeconfig.Config) *runtimeconfig.Config {
 	for i := range clone.MCP.Servers {
 		clone.MCP.Servers[i].Args = append([]string(nil), cfg.MCP.Servers[i].Args...)
 	}
-	clone.Dispatch.Workers = append(cfg.Dispatch.Workers[:0:0], cfg.Dispatch.Workers...)
-	for i := range clone.Dispatch.Workers {
-		clone.Dispatch.Workers[i].Args = append([]string(nil), cfg.Dispatch.Workers[i].Args...)
+	clone.Orchestration.Workers = append(cfg.Orchestration.Workers[:0:0], cfg.Orchestration.Workers...)
+	for i := range clone.Orchestration.Workers {
+		clone.Orchestration.Workers[i].Args = append([]string(nil), cfg.Orchestration.Workers[i].Args...)
 	}
-	clone.Dispatch.Routes = append(cfg.Dispatch.Routes[:0:0], cfg.Dispatch.Routes...)
-	for i := range clone.Dispatch.Routes {
-		clone.Dispatch.Routes[i].Keywords = append([]string(nil), cfg.Dispatch.Routes[i].Keywords...)
+	clone.Orchestration.Routes = append(cfg.Orchestration.Routes[:0:0], cfg.Orchestration.Routes...)
+	for i := range clone.Orchestration.Routes {
+		clone.Orchestration.Routes[i].Keywords = append([]string(nil), cfg.Orchestration.Routes[i].Keywords...)
 	}
 	return &clone
 }

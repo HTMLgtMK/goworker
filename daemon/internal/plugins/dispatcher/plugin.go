@@ -1,6 +1,4 @@
-// Package dispatcher 是 commit dispatcher 的 daemon 插件适配器：
-// 把 ai-dispatch 的编排器（Task 状态机 × ACP worker）装进 model.Plugin，
-// 提供 /dispatch /workers 命令族与审批入口。设计见 docs/dispatcher.md。
+// Package dispatcher adapts Feature orchestration to daemon plugins.
 package dispatcher
 
 import (
@@ -14,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +23,7 @@ import (
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
-// DispatcherPlugin 是 dispatcher 插件入口：持有任务 store、编排器与运行中任务表。
+// DispatcherPlugin owns Feature task storage, scheduling, and worker lifecycles.
 type DispatcherPlugin struct {
 	cfg   *runtimeconfig.Config
 	paths runtimeconfig.Paths
@@ -38,11 +35,9 @@ type DispatcherPlugin struct {
 	orch         *dispatch.Orchestrator
 
 	// running 追踪在跑的任务：taskID → cancel。Stop 时统一取消并等待退出。
-	// 后台任务（launch）与同步派发（dispatchSync）都必须登记 —— 否则 cancel
-	// 会删掉 worker 正在使用的 worktree/分支，且 Stop 在任务存活时关闭 store。
+	// Feature 子任务必须登记在 running，避免 cancel 清理 worker 正在使用的 worktree。
 	mu            sync.Mutex
 	running       map[string]context.CancelFunc
-	deferred      map[string]struct{}
 	wg            sync.WaitGroup
 	featureTicks  chan struct{}
 	featureTickMu sync.Mutex
@@ -56,44 +51,13 @@ type DispatcherPlugin struct {
 	acpServers map[*dispatch.Server]struct{}
 	// stopped 在 Stop 时关闭：acceptLoop 与 Stop 的登记竞态窗口内，
 	// 晚到的连接直接关掉，不会登记进 Stop 快照之外的死角（评审 M5）。
-	stopped   chan struct{}
-	acpRoutes map[string][]acpRoute
-	// liveRoutes 是「观察者路由」：`--attach` 期间的连接。与 acpRoutes 的差别
-	// 在生命周期——acpRoutes 跟着同步派发的调用栈（defer 摘除），liveRoutes
-	// 跟着 attach 循环，任务跑完可能还在（用户仍停在详情页）。
-	//
-	// permission 请求必须两条都发：异步任务（detach / 重启恢复）只有 liveRoutes
-	// 有订阅者，而 attach 恰恰是唯一能在任务运行中看到它的入口。
+	stopped    chan struct{}
 	liveRoutes map[string][]acpRoute
 }
 
 type acpRoute struct {
 	server    *dispatch.Server
 	sessionID string
-}
-
-func (p *DispatcherPlugin) addACPRoute(taskID string, route acpRoute) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.acpRoutes[taskID] = append(p.acpRoutes[taskID], route)
-}
-
-func (p *DispatcherPlugin) removeACPRoute(taskID string, route acpRoute) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	routes := p.acpRoutes[taskID]
-	for index, current := range routes {
-		if current == route {
-			routes = append(routes[:index:index], routes[index+1:]...)
-			break
-		}
-	}
-	if len(routes) == 0 {
-		delete(p.acpRoutes, taskID)
-		return
-	}
-	p.acpRoutes[taskID] = routes
 }
 
 // addLiveRoute 登记观察者路由（--attach 期间）。同一 route 重复登记会被忽略：
@@ -127,12 +91,6 @@ func (p *DispatcherPlugin) removeLiveRoute(taskID string, route acpRoute) {
 	p.liveRoutes[taskID] = routes
 }
 
-func (p *DispatcherPlugin) snapshotACPRoutes(taskID string) []acpRoute {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]acpRoute(nil), p.acpRoutes[taskID]...)
-}
-
 // snapshotLiveRoutes 返回观察者路由的副本。
 func (p *DispatcherPlugin) snapshotLiveRoutes(taskID string) []acpRoute {
 	p.mu.Lock()
@@ -140,42 +98,40 @@ func (p *DispatcherPlugin) snapshotLiveRoutes(taskID string) []acpRoute {
 	return append([]acpRoute(nil), p.liveRoutes[taskID]...)
 }
 
-// NewPlugin 构造 dispatcher 插件。cfg.Dispatch.Enabled=false 时 main 不会注册本插件。
+// NewPlugin constructs the orchestration plugin.
 func NewPlugin(cfg *runtimeconfig.Config, paths runtimeconfig.Paths) *DispatcherPlugin {
 	return &DispatcherPlugin{
 		cfg:          cfg,
 		paths:        paths,
 		running:      make(map[string]context.CancelFunc),
-		deferred:     make(map[string]struct{}),
 		acpServers:   make(map[*dispatch.Server]struct{}),
 		stopped:      make(chan struct{}),
 		featureTicks: make(chan struct{}, 1),
-		acpRoutes:    make(map[string][]acpRoute),
 		liveRoutes:   make(map[string][]acpRoute),
 	}
 }
 
-func (p *DispatcherPlugin) Name() string { return "dispatcher" }
+func (p *DispatcherPlugin) Name() string { return "orchestration" }
 
 func (p *DispatcherPlugin) Init(h *model.Hub) error {
 	p.hub = h
 
 	store, err := task.Open(filepath.Join(p.paths.DispatchDir, "tasks.jsonl"))
 	if err != nil {
-		return fmt.Errorf("dispatcher: open task store: %w", err)
+		return fmt.Errorf("orchestration: open task store: %w", err)
 	}
 	p.store = store
 	featureStore, err := task.OpenFeatures(filepath.Join(p.paths.DispatchDir, "features.jsonl"))
 	if err != nil {
 		_ = store.Close()
-		return fmt.Errorf("dispatcher: open feature store: %w", err)
+		return fmt.Errorf("orchestration: open feature store: %w", err)
 	}
 	p.featureStore = featureStore
 	eventLog, err := task.OpenEventLog(filepath.Join(p.paths.DispatchDir, "task-events.jsonl"))
 	if err != nil {
 		_ = featureStore.Close()
 		_ = store.Close()
-		return fmt.Errorf("dispatcher: open task event log: %w", err)
+		return fmt.Errorf("orchestration: open task event log: %w", err)
 	}
 	p.eventLog = eventLog
 	p.orch = dispatch.NewOrchestrator(store)
@@ -189,18 +145,9 @@ func (p *DispatcherPlugin) Init(h *model.Hub) error {
 			Type:   task.EventUpdate,
 			Update: updatePayload(u),
 		}); err != nil {
-			slog.Error("dispatch: append task update", "task", taskID, "error", err)
+			slog.Error("orchestration: append task update", "task", taskID, "error", err)
 		}
-		// ACP 提交方的任务：进度路由回对应连接；REPL 任务只留 debug 日志
-		routes := p.snapshotACPRoutes(taskID)
-		if len(routes) > 0 {
-			for _, route := range routes {
-				route.server.Update(route.sessionID, u)
-			}
-		} else {
-			slog.Debug("dispatch progress", "task", taskID, "kind", u.SessionUpdate)
-		}
-		// statusbar 进度广播（addon 端 channel drop 兜底）
+		slog.Debug("orchestration progress", "task", taskID, "kind", u.SessionUpdate)
 		if u.Content != nil {
 			p.hub.Notify(model.Event{
 				Type: model.EventType(task.EventTaskProgress),
@@ -213,67 +160,37 @@ func (p *DispatcherPlugin) Init(h *model.Hub) error {
 		}
 	})
 	p.resumeFeatureImports()
-	p.resumeInterrupted()
 
-	if err := h.RegisterCommand(model.Command{
-		Name:        "/dispatch",
-		Description: "commit dispatcher：加任务/查任务/审批，用法见 /dispatch help",
-		Handler:     p.handleDispatch,
-	}); err != nil {
-		return err
-	}
-	if err := h.RegisterCommand(model.Command{
-		Name:        "/workers",
-		Description: "查看已配置的 ACP worker 清单",
-		Handler:     p.handleWorkers,
-	}); err != nil {
+	if err := p.registerFeatureAgentTools(h); err != nil {
 		return err
 	}
 	return h.RegisterCommand(model.Command{
-		Name:        "/feature",
-		Description: "创建、查看和管理 feature 任务族",
+		Name:        "/orchestration",
+		Description: "导入、查看和管理 feature 编排",
 		Handler:     p.handleFeature,
 	})
-}
-
-// resumeInterrupted 重启恢复散任务；feature 子任务由 feature scheduler 自己按依赖图恢复。
-func (p *DispatcherPlugin) resumeInterrupted() {
-	for _, t := range p.store.List() {
-		// Feature 子任务由 feature scheduler 按依赖统一恢复；不能让旧的散任务
-		// 恢复路径绕过 DAG 抢跑 queued child。
-		if t.FeatureID != "" {
-			continue
-		}
-		// 跳过不重派的状态：终态已了结；awaiting_review 等人审批；merging
-		// 崩溃后重派会撞非法迁移（merging→dispatching）落 failed 并清掉
-		// worktree —— 留给人工 --complete 收尾（评审 M4）。
-		if t.Status.Terminal() || t.Status == task.StatusAwaitingReview || t.Status == task.StatusMerging {
-			continue
-		}
-		slog.Info("dispatcher: resuming interrupted task", "task", t.ID, "status", t.Status)
-		p.launch(&t)
-	}
 }
 
 // SetOpener 注入 worker 连接方式（测试用）。
 func (p *DispatcherPlugin) SetOpener(op dispatch.Opener) { p.orch.SetOpener(op) }
 
-// Start 打开 ACP 入口（unix socket），接受外部 ACP Client 提交任务。
-// socket 路径：<DispatchDir>/acp.sock。
+// Start opens the internal ACP console used for Feature snapshots, actions, and child-task trace.
+// The socket path remains <DispatchDir>/acp.sock.
 func (p *DispatcherPlugin) Start() error {
 	sockPath := filepath.Join(p.paths.DispatchDir, "acp.sock")
 	_ = os.Remove(sockPath) // 残留 socket 会 bind 失败
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
-		return fmt.Errorf("dispatcher: listen %s: %w", sockPath, err)
+		return fmt.Errorf("orchestration: listen %s: %w", sockPath, err)
 	}
 	p.listener = ln
 
-	p.wg.Add(2)
+	p.wg.Add(1)
 	go p.acceptLoop()
+	p.wg.Add(1)
 	go p.featureSchedulerLoop()
 	p.requestFeatureTick()
-	slog.Info("dispatcher: acp ingress listening", "socket", sockPath)
+	slog.Info("orchestration: ACP console listening", "socket", sockPath)
 	return nil
 }
 
@@ -327,9 +244,7 @@ func (p *DispatcherPlugin) Stop() error {
 	}
 	p.mu.Unlock()
 	p.wg.Wait()
-	// 同步派发（dispatchSync）不经 wg 跟踪：cancel 已触发，等 p.running 清空
-	// 再关 store/eventLog，否则 Run 末尾的落盘会写进已关闭的文件，最终快照
-	// 丢失后重启会把已结束的任务再跑一遍。有界等待，顽固任务不阻塞关机。
+	// 等待运行中的 Feature 子任务结束后再关闭 store/eventLog，避免最终快照丢失。
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		p.mu.Lock()
@@ -339,7 +254,7 @@ func (p *DispatcherPlugin) Stop() error {
 			break
 		}
 		if time.Now().After(deadline) {
-			slog.Warn("dispatch stop: tasks still running after grace", "count", n)
+			slog.Warn("orchestration stop: tasks still running after grace", "count", n)
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -361,13 +276,13 @@ func (p *DispatcherPlugin) Stop() error {
 	return nil
 }
 
-// acpIngress 是 ACP 入口侧的 TaskHandler：session/prompt 文本即任务，
-// 复用与 REPL 完全相同的 orchestrator 派发链路。
+// acpIngress handles Feature console queries, Feature-scoped actions, and child-task observation.
 type acpIngress struct {
 	plugin *DispatcherPlugin
 
 	mu       sync.Mutex
 	sessions map[string]string // ACP sessionID → 提交方声明的工作目录
+	roles    map[string]string
 }
 
 func (h *acpIngress) SetSession(sessionID, cwd string) {
@@ -379,92 +294,80 @@ func (h *acpIngress) SetSession(sessionID, cwd string) {
 	h.sessions[sessionID] = cwd
 }
 
+func (h *acpIngress) SetSessionMetadata(sessionID string, metadata map[string]json.RawMessage) {
+	role := "viewer"
+	var goworkerMeta struct {
+		Role string `json:"role"`
+	}
+	if raw, ok := metadata["goworker"]; ok && json.Unmarshal(raw, &goworkerMeta) == nil && goworkerMeta.Role == "operator" {
+		role = "operator"
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.roles == nil {
+		h.roles = make(map[string]string)
+	}
+	h.roles[sessionID] = role
+}
+
+func (h *acpIngress) role(sessionID string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.roles[sessionID] == "operator" {
+		return "operator"
+	}
+	return "viewer"
+}
+
 func (h *acpIngress) cwd(sessionID string) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.sessions[sessionID]
 }
 
-// Run 处理一回合提交。除同步派发外支持控制指令（外部编排无需长连接）：
-//
-//	--detach <prompt>       异步入队即返回（提交方断连不影响任务）
-//	--ls [status]           任务列表
-//	--console/tasks         结构化 task catalog
-//	--console/task <task_id> 结构化 task detail
-//	--status <task_id>      任务详情快照
-//	--approve <task_id>     审批通过（code 任务尝试 ff 合并）
-//	--complete <task_id>    人工合并后收尾
-//	--reject <task_id>      拒绝
-//	--cancel <task_id>      取消
+// Run accepts Feature console queries and feature-owned task observation.
 func (h *acpIngress) Run(ctx context.Context, sessionID, prompt string, rep dispatch.Reporter) (string, error) {
-	p := h.plugin
-	cwd := h.cwd(sessionID)
-	if cwd == "" {
+	if h.cwd(sessionID) == "" {
 		return "", statusError("missing session cwd")
 	}
-	write := func(text string) { rep.MessageChunk(sessionID, text) }
 	trim := strings.TrimSpace
 
 	switch {
 	case trim(prompt) == "" || strings.HasPrefix(trim(prompt), "#"):
 		return "", statusError("empty prompt")
-	case strings.HasPrefix(prompt, "--detach "):
-		return h.detach(ctx, sessionID, cwd, trim(strings.TrimPrefix(prompt, "--detach ")), rep)
-	case prompt == "--ls" || strings.HasPrefix(prompt, "--ls "):
-		p.doList(trim(strings.TrimPrefix(prompt, "--ls")), write)
-		return protocol.StopEndTurn, nil
-	case prompt == "--console/tasks" || strings.HasPrefix(prompt, "--console/tasks "):
-		return h.consoleTasks(sessionID, trim(strings.TrimPrefix(prompt, "--console/tasks")), rep)
+	case prompt == "--console/orchestration/tasks" || strings.HasPrefix(prompt, "--console/orchestration/tasks "):
+		return h.consoleOrchestrationTasks(sessionID, trim(strings.TrimPrefix(prompt, "--console/orchestration/tasks")), rep)
 	case prompt == "--console/task" || strings.HasPrefix(prompt, "--console/task "):
 		return h.consoleTask(sessionID, trim(strings.TrimPrefix(prompt, "--console/task")), rep)
-	case strings.HasPrefix(prompt, "--status "):
-		p.doShow(trim(strings.TrimPrefix(prompt, "--status ")), write)
-		return protocol.StopEndTurn, nil
-	case strings.HasPrefix(prompt, "--review "):
-		return h.review(sessionID, trim(strings.TrimPrefix(prompt, "--review ")), rep)
-	case strings.HasPrefix(prompt, "--events "):
-		return h.events(ctx, sessionID, trim(strings.TrimPrefix(prompt, "--events ")), rep)
+	case prompt == "--console/features" || strings.HasPrefix(prompt, "--console/features "):
+		return h.consoleFeatures(sessionID, trim(strings.TrimPrefix(prompt, "--console/features")), rep)
+	case prompt == "--console/feature-diff" || strings.HasPrefix(prompt, "--console/feature-diff "):
+		return h.consoleFeatureDiff(sessionID, trim(strings.TrimPrefix(prompt, "--console/feature-diff")), rep)
+	case prompt == "--console/feature" || strings.HasPrefix(prompt, "--console/feature "):
+		return h.consoleFeature(sessionID, trim(strings.TrimPrefix(prompt, "--console/feature")), rep)
+	case prompt == "--orchestration/action" || strings.HasPrefix(prompt, "--orchestration/action "):
+		return h.orchestrationAction(ctx, sessionID, trim(strings.TrimPrefix(prompt, "--orchestration/action")), rep)
 	case prompt == "--attach" || strings.HasPrefix(prompt, "--attach "):
 		return h.attach(ctx, sessionID, trim(strings.TrimPrefix(prompt, "--attach")), rep)
-	case strings.HasPrefix(prompt, "--approve "):
-		p.doApprove(ctx, trim(strings.TrimPrefix(prompt, "--approve ")), write)
-		return protocol.StopEndTurn, nil
-	case strings.HasPrefix(prompt, "--complete "):
-		p.doComplete(ctx, trim(strings.TrimPrefix(prompt, "--complete ")), write)
-		return protocol.StopEndTurn, nil
-	case strings.HasPrefix(prompt, "--reject "):
-		p.doReject(ctx, trim(strings.TrimPrefix(prompt, "--reject ")), write)
-		return protocol.StopEndTurn, nil
-	case strings.HasPrefix(prompt, "--cancel "):
-		p.doCancel(ctx, trim(strings.TrimPrefix(prompt, "--cancel ")), write)
-		return protocol.StopEndTurn, nil
 	case strings.HasPrefix(trim(prompt), "--"):
-		return "", statusError(fmt.Sprintf("unknown directive %q (detach/ls/console/tasks/console/task/status/review/events/attach/approve/complete/reject/cancel)", trim(prompt)))
+		return "", statusError(fmt.Sprintf("unknown directive %q", trim(prompt)))
+	default:
+		return "", statusError("ordinary free-text task submission is not supported; import a Feature manifest")
 	}
-	return h.dispatchSync(ctx, sessionID, cwd, prompt, rep)
-}
-
-type ingressEnvelope struct {
-	Version    int             `json:"version"`
-	Type       string          `json:"type"`
-	Task       *reviewTaskDTO  `json:"task,omitempty"`
-	Review     *reviewDTO      `json:"review,omitempty"`
-	Event      *task.TaskEvent `json:"event,omitempty"`
-	Cursor     int             `json:"cursor,omitempty"`
-	NextCursor int             `json:"next_cursor,omitempty"`
-	Status     string          `json:"status,omitempty"`
 }
 
 type consoleTaskSummaryDTO struct {
-	ID        string `json:"id"`
-	Source    string `json:"source"`
-	Kind      string `json:"kind"`
-	Status    string `json:"status"`
-	Worker    string `json:"worker"`
-	Prompt    string `json:"prompt"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
-	ExpiresAt string `json:"expires_at,omitempty"`
+	ID             string `json:"id"`
+	Source         string `json:"source"`
+	Kind           string `json:"kind"`
+	Status         string `json:"status"`
+	Worker         string `json:"worker"`
+	Prompt         string `json:"prompt"`
+	FeatureID      string `json:"feature_id,omitempty"`
+	FeatureTaskKey string `json:"feature_task_key,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+	ExpiresAt      string `json:"expires_at,omitempty"`
 }
 
 type consoleTaskDetailDTO struct {
@@ -485,21 +388,42 @@ type consoleCatalogUpdate struct {
 	Task          *consoleTaskDetailDTO   `json:"task,omitempty"`
 }
 
-func (h *acpIngress) consoleTasks(sessionID, args string, rep dispatch.Reporter) (string, error) {
+func (h *acpIngress) consoleOrchestrationTasks(sessionID, args string, rep dispatch.Reporter) (string, error) {
 	if args != "" {
-		return "", statusError("usage: --console/tasks")
+		return "", statusError("usage: --console/orchestration/tasks")
 	}
-	tasks := h.plugin.store.List()
-	sort.SliceStable(tasks, func(i, j int) bool {
-		return tasks[i].UpdatedAt.After(tasks[j].UpdatedAt)
+	features := h.plugin.featureStore.List()
+	children := make([]task.Task, 0)
+	for _, feature := range features {
+		for _, child := range h.plugin.tasksForFeature(feature) {
+			if child.FeatureID != feature.ID || feature.Tasks[child.Key] != child.ID || child.Key == "" {
+				continue
+			}
+			children = append(children, child)
+		}
+	}
+	sort.SliceStable(children, func(i, j int) bool {
+		return children[i].UpdatedAt.After(children[j].UpdatedAt)
 	})
-	summaries := make([]consoleTaskSummaryDTO, 0, len(tasks))
-	for _, item := range tasks {
-		summaries = append(summaries, consoleTaskSummary(item))
+	summaries := make([]consoleTaskSummaryDTO, 0, len(children))
+	for _, child := range children {
+		summaries = append(summaries, consoleTaskSummary(child))
 	}
 	return h.writeConsoleUpdate(sessionID, rep, consoleCatalogUpdate{
-		SessionUpdate: "goworker_task_list", Version: 1, Tasks: summaries,
+		SessionUpdate: "goworker_orchestration_task_list", Version: 1, Tasks: summaries,
 	})
+}
+
+func (h *acpIngress) featureOwnedTask(id string) (task.Task, bool) {
+	item, ok := h.plugin.store.Get(id)
+	if !ok || item.FeatureID == "" || item.Key == "" {
+		return task.Task{}, false
+	}
+	feature, ok := h.plugin.featureStore.Get(item.FeatureID)
+	if !ok || feature.Tasks[item.Key] != item.ID {
+		return task.Task{}, false
+	}
+	return item, true
 }
 
 func (h *acpIngress) consoleTask(sessionID, args string, rep dispatch.Reporter) (string, error) {
@@ -507,9 +431,9 @@ func (h *acpIngress) consoleTask(sessionID, args string, rep dispatch.Reporter) 
 	if err != nil {
 		return "", statusError(err.Error())
 	}
-	item, ok := h.plugin.store.Get(id)
+	item, ok := h.featureOwnedTask(id)
 	if !ok {
-		return "", statusError(fmt.Sprintf("task %q not found", id))
+		return "", statusError(fmt.Sprintf("feature task %q not found", id))
 	}
 	detail := consoleTaskDetail(item)
 	return h.writeConsoleUpdate(sessionID, rep, consoleCatalogUpdate{
@@ -537,7 +461,8 @@ func (h *acpIngress) writeConsoleUpdate(sessionID string, rep dispatch.Reporter,
 func consoleTaskSummary(item task.Task) consoleTaskSummaryDTO {
 	return consoleTaskSummaryDTO{
 		ID: item.ID, Source: item.Source, Kind: string(item.Kind), Status: string(item.Status), Worker: item.Worker,
-		Prompt: item.Prompt, CreatedAt: formatConsoleTime(item.CreatedAt), UpdatedAt: formatConsoleTime(item.UpdatedAt),
+		Prompt: item.Prompt, FeatureID: item.FeatureID, FeatureTaskKey: item.Key,
+		CreatedAt: formatConsoleTime(item.CreatedAt), UpdatedAt: formatConsoleTime(item.UpdatedAt),
 		ExpiresAt: formatConsoleTime(item.ExpiresAt),
 	}
 }
@@ -557,71 +482,13 @@ func formatConsoleTime(value time.Time) string {
 	return value.UTC().Format(time.RFC3339Nano)
 }
 
-func (h *acpIngress) review(sessionID, id string, rep dispatch.Reporter) (string, error) {
-	review, ok := h.plugin.review(id)
-	if !ok {
-		return "", statusError(fmt.Sprintf("task %q not found", id))
-	}
-	if err := writeIngressEnvelope(rep, sessionID, ingressEnvelope{
-		Version: 1, Type: "review", Task: &review.Task, Review: &review,
-	}); err != nil {
-		return "", err
-	}
-	return protocol.StopEndTurn, nil
-}
-
-func (h *acpIngress) events(ctx context.Context, sessionID, args string, rep dispatch.Reporter) (string, error) {
-	id, cursor, err := parseEventsArgs(args)
-	if err != nil {
-		return "", statusError(err.Error())
-	}
-	if _, ok := h.plugin.store.Get(id); !ok {
-		return "", statusError(fmt.Sprintf("task %q not found", id))
-	}
-
-	history, historyCursor, live, unsubscribe := h.plugin.eventLog.Subscribe(id)
-	defer unsubscribe()
-	if cursor > historyCursor {
-		return "", statusError(fmt.Sprintf("cursor %d exceeds task event history", cursor))
-	}
-	if err := h.writeEvents(rep, sessionID, id, cursor, history[cursor:]); err != nil {
-		return "", err
-	}
-	cursor = historyCursor
-	current, ok := h.plugin.store.Get(id)
-	if !ok {
-		return "", statusError(fmt.Sprintf("task %q not found", id))
-	}
-	if tailComplete(current.Status) {
-		return h.completeEvents(rep, sessionID, cursor, current.Status)
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return protocol.StopEndTurn, nil
-		case <-live:
-			events, next := h.plugin.eventLog.EventsAfter(id, cursor)
-			if err := h.writeEvents(rep, sessionID, id, cursor, events); err != nil {
-				return "", err
-			}
-			cursor = next
-			for _, event := range events {
-				if event.Type == task.EventStatus && tailComplete(event.To) {
-					return h.completeEvents(rep, sessionID, cursor, event.To)
-				}
-			}
-		}
-	}
-}
-
 func (h *acpIngress) attach(ctx context.Context, sessionID, args string, rep dispatch.Reporter) (string, error) {
 	id, err := parseAttachArgs(args)
 	if err != nil {
 		return "", statusError(err.Error())
 	}
-	if _, ok := h.plugin.store.Get(id); !ok {
-		return "", statusError(fmt.Sprintf("task %q not found", id))
+	if _, ok := h.featureOwnedTask(id); !ok {
+		return "", statusError(fmt.Sprintf("feature task %q not found", id))
 	}
 
 	// 观察者路由：attach 是唯一能在任务运行中看到它的入口，因此也是异步任务
@@ -683,7 +550,7 @@ func (h *acpIngress) writeAttachedUpdates(taskID string, cursor int, rep dispatc
 			if err == nil {
 				err = fmt.Errorf("missing sessionUpdate")
 			}
-			slog.Warn("dispatch: skip malformed task update", "task", taskID, "cursor", cursor+index, "error", err)
+			slog.Warn("orchestration: skip malformed task update", "task", taskID, "cursor", cursor+index, "error", err)
 			continue
 		}
 		rep.Update(sessionID, update)
@@ -691,320 +558,31 @@ func (h *acpIngress) writeAttachedUpdates(taskID string, cursor int, rep dispatc
 	return complete
 }
 
-func parseEventsArgs(args string) (string, int, error) {
-	parts := strings.Fields(args)
-	if len(parts) == 0 || len(parts) > 2 {
-		return "", 0, fmt.Errorf("usage: --events <task_id> [cursor]")
-	}
-	if len(parts) == 1 {
-		return parts[0], 0, nil
-	}
-	cursor, err := strconv.Atoi(parts[1])
-	if err != nil || cursor < 0 {
-		return "", 0, fmt.Errorf("invalid event cursor %q", parts[1])
-	}
-	return parts[0], cursor, nil
-}
-
-func (h *acpIngress) writeEvents(rep dispatch.Reporter, sessionID, id string, cursor int, events []task.TaskEvent) error {
-	for index, event := range events {
-		event.TaskID = id
-		if err := writeIngressEnvelope(rep, sessionID, ingressEnvelope{
-			Version: 1, Type: "event", Event: &event, Cursor: cursor + index + 1,
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (h *acpIngress) completeEvents(rep dispatch.Reporter, sessionID string, cursor int, status task.Status) (string, error) {
-	if err := writeIngressEnvelope(rep, sessionID, ingressEnvelope{
-		Version: 1, Type: "complete", NextCursor: cursor, Status: string(status),
-	}); err != nil {
-		return "", err
-	}
-	return protocol.StopEndTurn, nil
-}
-
-func writeIngressEnvelope(rep dispatch.Reporter, sessionID string, envelope ingressEnvelope) error {
-	data, err := json.Marshal(envelope)
-	if err != nil {
-		return statusError(fmt.Sprintf("encode ingress envelope: %v", err))
-	}
-	rep.MessageChunk(sessionID, string(data))
-	return nil
-}
-
-// newTaskFromIngress 按 cwd 判型创建任务（不落盘，orchestrator 首次 save 负责）。
-func (p *DispatcherPlugin) newTaskFromIngress(cwd, worker, prompt string) *task.Task {
-	kind := task.KindCode
-	if !dispatch.DetectGit(context.Background(), cwd) {
-		kind = task.KindGeneral
-	}
-	now := time.Now()
-	return &task.Task{
-		ID: task.NewID(), Source: "acp", Kind: kind, Prompt: prompt,
-		Repo: cwd, Worker: worker, Status: task.StatusQueued,
-		CreatedAt: now, UpdatedAt: now,
-	}
-}
-
-// detach 异步入队：注册进度路由的副本无效（无人在连接上看），任务照常广播
-// task_status/task_progress 事件；prompt 立即返回 task ID，提交方可安全断连，
-// 之后用 --status 查询、--approve/--reject 审批（补偿接口）。
-func (h *acpIngress) detach(ctx context.Context, sessionID, cwd, prompt string, rep dispatch.Reporter) (string, error) {
-	p := h.plugin
-	// 入口守卫只查了原始 prompt，`--detach `（指令后为空）会漏到这里（评审 M6）
-	if strings.TrimSpace(prompt) == "" {
-		return "", statusError("empty prompt")
-	}
-	if full, maxParallel := p.atCapacity(); full {
-		return "", statusError(fmt.Sprintf("已有 %d 个任务在运行（max_parallel=%d），稍后再派", maxParallel, maxParallel))
-	}
-	worker, ok := p.resolveWorker("", prompt, func(string) {})
-	if !ok {
-		return "", statusError("no worker configured")
-	}
-	t := p.newTaskFromIngress(cwd, worker, prompt)
-	p.audit("acp-submit", t.ID, cwd+" (detach)")
-	p.launch(t)
-	rep.MessageChunk(sessionID, fmt.Sprintf("任务 %s 已异步入队（%s），可用 --status %s 查询", t.ID, t.Kind, t.ID))
-	return protocol.StopEndTurn, nil
-}
-
-// atCapacity 报告并行额度是否已满（max_parallel<=0 视为 1）。
-func (p *DispatcherPlugin) atCapacity() (bool, int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	maxParallel := p.maxParallel()
-	return len(p.running) >= maxParallel, maxParallel
-}
-
 func (p *DispatcherPlugin) maxParallel() int {
-	if p.cfg.Dispatch.MaxParallel <= 0 {
+	if p.cfg.Orchestration.MaxParallel <= 0 {
 		return 1
 	}
-	return p.cfg.Dispatch.MaxParallel
-}
-
-// dispatchSync 同步派发：连接存续期间跑完任务，进度实时回流。
-func (h *acpIngress) dispatchSync(ctx context.Context, sessionID, cwd, prompt string, rep dispatch.Reporter) (string, error) {
-	p := h.plugin
-	if full, maxParallel := p.atCapacity(); full {
-		return "", statusError(fmt.Sprintf("已有 %d 个任务在运行（max_parallel=%d），稍后再派", maxParallel, maxParallel))
-	}
-	worker, ok := p.resolveWorker("", prompt, func(string) {})
-	if !ok {
-		return "", statusError("no worker configured")
-	}
-	t := p.newTaskFromIngress(cwd, worker, prompt)
-
-	// 与 launch 同一套跟踪：cancel 进 p.running（doCancel 可打断）、Stop 可等待。
-	// 不同步的话 cancel 会在 worker 运行中删掉 worktree/分支（worker 的提交
-	// 随之丢失），orch.Run 收尾还会把已取消的任务覆写回 awaiting_review。
-	runCtx, cancel := context.WithCancel(ctx)
-	p.mu.Lock()
-	select {
-	case <-p.stopped:
-		p.mu.Unlock()
-		cancel()
-		return "", statusError("dispatcher is stopping")
-	default:
-	}
-	if len(p.running) >= p.maxParallel() {
-		p.mu.Unlock()
-		cancel()
-		return "", statusError(fmt.Sprintf("已有 %d 个任务在运行（max_parallel=%d），稍后再派", p.maxParallel(), p.maxParallel()))
-	}
-	p.running[t.ID] = cancel
-	p.mu.Unlock()
-	defer cancel()
-	defer func() {
-		p.mu.Lock()
-		delete(p.running, t.ID)
-		p.mu.Unlock()
-		p.requestFeatureTick()
-	}()
-
-	// 进度路由：orchestrator 的全局 ProgressFunc 按 taskID 转回本连接
-	if server, ok := rep.(*dispatch.Server); ok {
-		route := acpRoute{server: server, sessionID: sessionID}
-		p.addACPRoute(t.ID, route)
-		defer p.removeACPRoute(t.ID, route)
-	}
-
-	p.audit("acp-submit", t.ID, cwd)
-	outcome, err := p.orch.Run(runCtx, t, p.workerSpec(worker), p.runOptions(worker, t.ID, runCtx)...)
-	if err != nil {
-		return "", err
-	}
-	if len(outcome.Task.Commits) > 0 {
-		rep.MessageChunk(sessionID, fmt.Sprintf("任务完成，产出 %d 个 commit，等待审批（--approve %s）",
-			len(outcome.Task.Commits), t.ID))
-	}
-	return outcome.StopReason, nil
-}
-
-// ---- /dispatch ----
-
-func (p *DispatcherPlugin) handleDispatch(ctx *model.Context) error {
-	args := ctx.Args
-	if len(args) == 0 || args[0] == "help" {
-		p.writeUsage(ctx)
-		return nil
-	}
-
-	switch args[0] {
-	case "ls":
-		return p.handleList(ctx, args[1:])
-	case "show":
-		if len(args) < 2 {
-			ctx.Writer("用法: /dispatch show <task_id>\n")
-			return nil
-		}
-		return p.handleShow(ctx, args[1])
-	case "tail":
-		if len(args) < 2 {
-			ctx.Writer("用法: /dispatch tail <task_id>\n")
-			return nil
-		}
-		return p.handleTail(ctx, args[1])
-	case "review":
-		if len(args) < 2 {
-			ctx.Writer("用法: /dispatch review <task_id>\n")
-			return nil
-		}
-		return p.handleReview(ctx, args[1])
-	case "approve":
-		if len(args) < 2 {
-			ctx.Writer("用法: /dispatch approve <task_id>\n")
-			return nil
-		}
-		return p.handleApprove(ctx, args[1])
-	case "complete":
-		if len(args) < 2 {
-			ctx.Writer("用法: /dispatch complete <task_id>   ← 人工合并完成后收尾\n")
-			return nil
-		}
-		return p.handleComplete(ctx, args[1])
-	case "reject":
-		if len(args) < 2 {
-			ctx.Writer("用法: /dispatch reject <task_id>\n")
-			return nil
-		}
-		return p.handleReject(ctx, args[1])
-	case "cancel":
-		if len(args) < 2 {
-			ctx.Writer("用法: /dispatch cancel <task_id>\n")
-			return nil
-		}
-		return p.handleCancel(ctx, args[1])
-	}
-
-	// 加任务：[/worker|--general] 前缀 + prompt；未显式指定 worker 时走关键词路由
-	worker := ""
-	general := false
-	promptArgs := args
-	for len(promptArgs) > 0 {
-		arg := promptArgs[0]
-		if strings.HasPrefix(arg, "@") && len(arg) > 1 {
-			worker = arg[1:]
-			promptArgs = promptArgs[1:]
-			continue
-		}
-		if arg == "--general" {
-			general = true
-			promptArgs = promptArgs[1:]
-			continue
-		}
-		break
-	}
-	if len(promptArgs) == 0 {
-		p.writeUsage(ctx)
-		return nil
-	}
-	return p.addTask(ctx, worker, general, strings.Join(promptArgs, " "))
+	return p.cfg.Orchestration.MaxParallel
 }
 
 // resolveWorker 派发 worker：显式指定 > 关键词路由 > default_worker。
 func (p *DispatcherPlugin) resolveWorker(explicit, prompt string, write func(string)) (string, bool) {
 	if explicit != "" {
-		if _, ok := p.cfg.Dispatch.Worker(explicit); !ok {
-			write(fmt.Sprintf("✘ worker %q 未配置（/workers 查看）\n", explicit))
+		if _, ok := p.cfg.Orchestration.Worker(explicit); !ok {
+			write(fmt.Sprintf("✘ worker %q 未配置（/orchestration workers 查看）\n", explicit))
 			return "", false
 		}
 		return explicit, true
 	}
-	if name, ok := p.cfg.Dispatch.MatchWorker(prompt); ok {
+	if name, ok := p.cfg.Orchestration.MatchWorker(prompt); ok {
 		return name, true
 	}
-	name, err := p.cfg.Dispatch.ResolveDefaultWorker()
+	name, err := p.cfg.Orchestration.ResolveDefaultWorker()
 	if err != nil {
 		write("✘ " + err.Error() + "\n")
 		return "", false
 	}
 	return name, true
-}
-
-func (p *DispatcherPlugin) writeUsage(ctx *model.Context) {
-	ctx.Writer(`用法:
-  /dispatch <prompt>              ← 当前目录是 git 仓库 → code 任务（worktree 隔离）；否则 general 任务
-  /dispatch --general <prompt>    ← 强制 general 任务
-  /dispatch @claude <prompt>      ← 指定 worker
-  /dispatch ls [status]           ← 任务列表
-  /dispatch show <id>             ← 任务详情
-  /dispatch tail <id>             ← 实时查看任务输出
-  /dispatch review <id>           ← 查看可验收的任务产物
-  /dispatch approve <id>          ← 审批通过（code 任务尝试 ff 合并）
-  /dispatch complete <id>         ← 人工合并完成后收尾（清 worktree、标记 done）
-  /dispatch reject <id>           ← 拒绝（弃置任务产物）
-  /dispatch cancel <id>           ← 取消（运行中任务会中断 worker）
-`)
-}
-
-func (p *DispatcherPlugin) addTask(ctx *model.Context, explicitWorker string, general bool, prompt string) error {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	worker, ok := p.resolveWorker(explicitWorker, prompt, ctx.Writer)
-	if !ok {
-		return nil
-	}
-	kind := task.KindCode
-	if general || !dispatch.DetectGit(ctx.Ctx, cwd) {
-		kind = task.KindGeneral
-	}
-
-	p.mu.Lock()
-	maxParallel := p.cfg.Dispatch.MaxParallel
-	if maxParallel <= 0 {
-		maxParallel = 1
-	}
-	if len(p.running) >= maxParallel {
-		p.mu.Unlock()
-		ctx.Writer(fmt.Sprintf("✘ 已有 %d 个任务在运行（max_parallel=%d），稍后再派\n", len(p.running), maxParallel))
-		return nil
-	}
-	p.mu.Unlock()
-
-	now := time.Now()
-	t := &task.Task{
-		ID:        task.NewID(),
-		Source:    "repl",
-		Kind:      kind,
-		Prompt:    prompt,
-		Repo:      cwd,
-		Worker:    worker,
-		Status:    task.StatusQueued,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	p.launch(t)
-	// 入队落盘由 orchestrator 首次 save 完成（并触发 queued 状态事件）
-	ctx.Writer(fmt.Sprintf("⏳ 任务 %s 已入队（%s → %s worker）\n", t.ID, kind, worker))
-	return nil
 }
 
 // notifyStatus 广播状态迁移事件（save diff 与插件侧流转共用）。
@@ -1018,7 +596,7 @@ func (p *DispatcherPlugin) notifyStatus(t *task.Task, from, to task.Status) {
 		From:   from,
 		To:     to,
 	}); err != nil {
-		slog.Error("dispatch: append task status", "task", t.ID, "error", err)
+		slog.Error("orchestration: append task status", "task", t.ID, "error", err)
 	}
 	p.hub.Notify(model.Event{
 		Type: model.EventType(task.EventTaskStatus),
@@ -1045,7 +623,7 @@ func (p *DispatcherPlugin) updateTask(t *task.Task) error {
 // 任务取消（见 protocol.Conn.dispatch），不并上去的话 cancel 期间挂在
 // ACP 观察者上的提问会一直等用户答复（评审 I2）。
 func (p *DispatcherPlugin) runOptions(worker, taskID string, runCtx context.Context) []dispatch.RunOption {
-	w, ok := p.cfg.Dispatch.Worker(worker)
+	w, ok := p.cfg.Orchestration.Worker(worker)
 	if !ok {
 		return nil // 未知 worker：默认拒绝
 	}
@@ -1091,8 +669,8 @@ func (p *DispatcherPlugin) runOptions(worker, taskID string, runCtx context.Cont
 // askPermissionPolicy 把 worker 的权限请求扇出给订阅了该任务的 ACP client，
 // 由用户裁决。
 //
-// 扇出而非定向：一个任务可能同时被多个 client 观察（task detail 页 + 同步提交
-// 方），谁先答谁算数，不做去重与仲裁——重复弹框是可接受的，卡住任务不可接受。
+// 扇出而非定向：一个 Feature 子任务可能同时被多个 client 观察（task detail 页 + Feature console），
+// 谁先答谁算数，不做去重与仲裁——重复弹框是可接受的，卡住任务不可接受。
 //
 // 「对端不会答」与「用户拒绝」必须区分：前者（-32601，客户端没实现这个能力）
 // 只说明该订阅者帮不上忙，要继续问下一个；把两者混为一谈会让一个不支持权限的
@@ -1102,9 +680,8 @@ func (p *DispatcherPlugin) runOptions(worker, taskID string, runCtx context.Cont
 // 任何一条路径都不允许"问不到人就放行"。
 func (p *DispatcherPlugin) askPermissionPolicy(taskID string) func(context.Context, protocol.PermissionRequest) (string, error) {
 	return func(ctx context.Context, req protocol.PermissionRequest) (string, error) {
-		// 同步路由（正在同步派发的提交方）与观察者路由（--attach 的详情页）
-		// 都要问：异步任务只有后者有订阅者。
-		routes := append(p.snapshotACPRoutes(taskID), p.snapshotLiveRoutes(taskID)...)
+		// 只询问当前连接中 attach 了此 Feature 子任务的观察者。
+		routes := p.snapshotLiveRoutes(taskID)
 		if len(routes) == 0 {
 			return "", fmt.Errorf("%s; denying %q", p.noObserverReason(taskID), req.ToolCall.Title)
 		}
@@ -1157,7 +734,7 @@ func (p *DispatcherPlugin) noObserverReason(taskID string) string {
 }
 
 // launch 后台执行任务。orchestrator 负责状态机流转与 worktree 清理。
-// 权限策略在这里随 runCtx 一起装配（与 dispatchSync 同构）。
+// 权限策略随 runCtx 一起装配，以便取消时中断 worker 权限请求。
 func (p *DispatcherPlugin) launch(t *task.Task) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	p.mu.Lock()
@@ -1174,14 +751,10 @@ func (p *DispatcherPlugin) launch(t *task.Task) {
 		return
 	}
 	if len(p.running) >= p.maxParallel() {
-		if t.FeatureID == "" {
-			p.deferred[t.ID] = struct{}{}
-		}
 		p.mu.Unlock()
 		cancel()
 		return
 	}
-	delete(p.deferred, t.ID)
 	p.running[t.ID] = cancel
 	p.wg.Add(1)
 	p.mu.Unlock()
@@ -1198,112 +771,26 @@ func (p *DispatcherPlugin) launch(t *task.Task) {
 		// M1：排队窗口期任务可能已被取消（store 已落 cancelled，手里的 t 还是
 		// 旧快照）—— 以 store 为准，别把已取消的任务再派出去。
 		if fresh, ok := p.store.Get(t.ID); ok && fresh.Status != t.Status {
-			slog.Info("dispatch launch skipped: task changed before start", "task", t.ID, "status", fresh.Status)
+			slog.Info("orchestration launch skipped: task changed before start", "task", t.ID, "status", fresh.Status)
 			return
 		}
 
 		spec := p.workerSpec(t.Worker)
 		outcome, err := p.orch.Run(runCtx, t, spec, p.runOptions(t.Worker, t.ID, runCtx)...)
 		if err != nil {
-			slog.Warn("dispatch task ended", "task", t.ID, "err", err)
+			slog.Warn("orchestration task ended", "task", t.ID, "err", err)
 			return
 		}
-		slog.Info("dispatch task awaiting review", "task", t.ID, "stop", outcome.StopReason,
+		slog.Info("orchestration task awaiting review", "task", t.ID, "stop", outcome.StopReason,
 			"commits", len(outcome.Task.Commits))
 	}()
 }
 
 func (p *DispatcherPlugin) workerSpec(name string) dispatch.WorkerSpec {
-	if w, ok := p.cfg.Dispatch.Worker(name); ok {
+	if w, ok := p.cfg.Orchestration.Worker(name); ok {
 		return dispatch.WorkerSpec{Name: w.Name, Command: w.Command, Args: w.Args}
 	}
 	return dispatch.WorkerSpec{Name: name}
-}
-
-func (p *DispatcherPlugin) handleList(ctx *model.Context, args []string) error {
-	filter := ""
-	if len(args) > 0 {
-		filter = args[0]
-	}
-	p.doList(filter, ctx.Writer)
-	return nil
-}
-
-func (p *DispatcherPlugin) doList(filter string, write func(string)) {
-	tasks := p.store.List()
-	if len(tasks) == 0 {
-		write("（暂无任务）\n")
-		return
-	}
-	for _, t := range tasks {
-		if filter != "" && string(t.Status) != filter {
-			continue
-		}
-		write(fmt.Sprintf("%s  %-15s %-8s %-8s %s\n", t.ID, t.Status, t.Kind, t.Worker, truncate(t.Prompt, 48)))
-	}
-}
-
-func (p *DispatcherPlugin) handleShow(ctx *model.Context, id string) error {
-	p.doShow(id, ctx.Writer)
-	return nil
-}
-
-func (p *DispatcherPlugin) doShow(id string, write func(string)) {
-	t, ok := p.store.Get(id)
-	if !ok {
-		write(fmt.Sprintf("✘ 任务 %s 不存在\n", id))
-		return
-	}
-	data, _ := json.MarshalIndent(t, "", "  ")
-	write(string(data) + "\n")
-}
-
-func (p *DispatcherPlugin) handleTail(ctx *model.Context, id string) error {
-	if _, ok := p.store.Get(id); !ok {
-		ctx.Writer(fmt.Sprintf("✘ 任务 %s 不存在\n", id))
-		return nil
-	}
-
-	history, cursor, live, unsubscribe := p.eventLog.Subscribe(id)
-	defer unsubscribe()
-	for _, event := range history {
-		writeTaskEvent(ctx.Writer, event)
-	}
-	current, ok := p.store.Get(id)
-	if !ok || tailComplete(current.Status) || historyHasCompletion(history) {
-		if ok {
-			writeTaskError(ctx.Writer, current)
-		}
-		return nil
-	}
-
-	for {
-		select {
-		case <-ctx.Ctx.Done():
-			return nil
-		case <-live:
-			events, next := p.eventLog.EventsAfter(id, cursor)
-			cursor = next
-			for _, event := range events {
-				writeTaskEvent(ctx.Writer, event)
-				if event.Type == task.EventStatus && tailComplete(event.To) {
-					if current, ok := p.store.Get(id); ok {
-						writeTaskError(ctx.Writer, current)
-					}
-					return nil
-				}
-			}
-		}
-	}
-}
-
-func historyHasCompletion(history []task.TaskEvent) bool {
-	for _, event := range history {
-		if event.Type == task.EventStatus && tailComplete(event.To) {
-			return true
-		}
-	}
-	return false
 }
 
 func updatePayload(update protocol.SessionUpdateBody) json.RawMessage {
@@ -1312,7 +799,7 @@ func updatePayload(update protocol.SessionUpdateBody) json.RawMessage {
 	}
 	data, err := json.Marshal(update)
 	if err != nil {
-		slog.Error("dispatch: encode task update", "kind", update.SessionUpdate, "error", err)
+		slog.Error("orchestration: encode task update", "kind", update.SessionUpdate, "error", err)
 		return nil
 	}
 	return data
@@ -1322,51 +809,9 @@ func tailComplete(status task.Status) bool {
 	return status == task.StatusAwaitingReview || status.Terminal()
 }
 
-func writeTaskError(write func(string), t task.Task) {
-	if t.Error != "" {
-		write("✘ " + t.Error + "\n")
-	}
-}
-
-func writeTaskEvent(write func(string), event task.TaskEvent) {
-	if event.Type == task.EventStatus {
-		write(fmt.Sprintf("[%s → %s]\n", event.From, event.To))
-		return
-	}
-
-	var update protocol.SessionUpdateBody
-	if err := json.Unmarshal(event.Update, &update); err != nil {
-		write("[invalid update] " + string(event.Update) + "\n")
-		return
-	}
-	switch update.SessionUpdate {
-	case protocol.UpdateAgentMessageChunk:
-		if update.Content != nil {
-			write(update.Content.Text)
-		}
-	case protocol.UpdateAgentThoughtChunk:
-		if update.Content != nil {
-			write("[thought] " + update.Content.Text)
-		}
-	case protocol.UpdateToolCall, protocol.UpdateToolCallUpdate:
-		write(fmt.Sprintf("[tool %s %s %s]\n", update.Title, update.Status, update.ToolCallID))
-	default:
-		write(fmt.Sprintf("[%s] %s\n", update.SessionUpdate, event.Update))
-	}
-}
-
-// handleApprove 审批通过：code 任务尝试 ff 合并（失败则提示走人工 complete），
-// general 任务直接标记完成。
-func (p *DispatcherPlugin) handleApprove(ctx *model.Context, id string) error {
-	p.doApprove(ctx.Ctx, id, ctx.Writer)
-	return nil
-}
-
 func (p *DispatcherPlugin) doApprove(execCtx context.Context, id string, write func(string)) {
-	// 状态迁移串行化：REPL 与 ACP service 可能并发 approve/reject，无锁时
-	// Get→检查→Transition→Update 各自基于过期快照，被拒任务可能被 approve
-	// 的后写覆盖成 done（评审 I1）。锁住整个迁移段，慢操作（ff 合并）也在此
-	// 段内 —— 并发审批是人工节奏，串行可接受。
+	// 状态迁移串行化：多个 Feature action 可能并发审批或拒绝；没有 CAS 时，
+	// 基于旧快照的后写可能覆盖相反决策。
 	p.transitionMu.Lock()
 	defer p.transitionMu.Unlock()
 
@@ -1396,7 +841,7 @@ func (p *DispatcherPlugin) doApprove(execCtx context.Context, id string, write f
 
 	// code 任务：ff 合并进派发时的分支头
 	if out, err := gitMergeFF(t.Repo, t.Branch); err != nil {
-		write(fmt.Sprintf("✘ ff 合并失败（可能有分叉或冲突）：\n%s\n请人工合并后执行 /dispatch complete %s\n", strings.TrimSpace(out), id))
+		write(fmt.Sprintf("✘ ff 合并失败（可能有分叉或冲突）：\n%s\n请重试 Feature 子任务审批，或拒绝该任务。\n", strings.TrimSpace(out)))
 		return
 	}
 	if err := p.finishCodeTask(execCtx, &t, "approved"); err != nil {
@@ -1404,34 +849,6 @@ func (p *DispatcherPlugin) doApprove(execCtx context.Context, id string, write f
 		return
 	}
 	write(fmt.Sprintf("✔ 任务 %s 已合并并完成\n", id))
-}
-
-// handleComplete 人工合并后的收尾：清 worktree + 分支，标记 done。
-func (p *DispatcherPlugin) handleComplete(ctx *model.Context, id string) error {
-	p.doComplete(ctx.Ctx, id, ctx.Writer)
-	return nil
-}
-
-func (p *DispatcherPlugin) doComplete(execCtx context.Context, id string, write func(string)) {
-	p.transitionMu.Lock()
-	defer p.transitionMu.Unlock()
-
-	snapshot, ok := p.store.Get(id)
-	if !ok || snapshot.Kind != task.KindCode {
-		write(fmt.Sprintf("✘ code 任务 %s 不存在\n", id))
-		return
-	}
-	t := snapshot
-	if t.Status != task.StatusAwaitingReview {
-		write(fmt.Sprintf("✘ 任务 %s 状态为 %s，仅 awaiting_review 可收尾\n", id, t.Status))
-		return
-	}
-	p.audit("complete", t.ID, "")
-	if err := p.finishCodeTask(execCtx, &t, "merged-manually"); err != nil {
-		write(fmt.Sprintf("✘ %v\n", err))
-		return
-	}
-	write(fmt.Sprintf("✔ 任务 %s 已收尾完成\n", id))
 }
 
 func (p *DispatcherPlugin) finishCodeTask(execCtx context.Context, t *task.Task, via string) error {
@@ -1447,12 +864,6 @@ func (p *DispatcherPlugin) finishCodeTask(execCtx context.Context, t *task.Task,
 	}
 	p.audit("done", t.ID, via)
 	return p.updateTask(t)
-}
-
-// handleReject 拒绝任务：code 任务弃置 worktree 与分支。
-func (p *DispatcherPlugin) handleReject(ctx *model.Context, id string) error {
-	p.doReject(ctx.Ctx, id, ctx.Writer)
-	return nil
 }
 
 func (p *DispatcherPlugin) doReject(execCtx context.Context, id string, write func(string)) {
@@ -1481,13 +892,6 @@ func (p *DispatcherPlugin) doReject(execCtx context.Context, id string, write fu
 	}
 	p.audit("reject", t.ID, "")
 	write(fmt.Sprintf("✘ 任务 %s 已拒绝，产物已清理\n", id))
-}
-
-// handleCancel 取消任务：运行中的取消 ctx（orchestrator 落 cancelled），
-// 排队/待审的直接流转。
-func (p *DispatcherPlugin) handleCancel(ctx *model.Context, id string) error {
-	p.doCancel(ctx.Ctx, id, ctx.Writer)
-	return nil
 }
 
 func (p *DispatcherPlugin) doCancel(execCtx context.Context, id string, write func(string)) {
@@ -1534,11 +938,11 @@ func (p *DispatcherPlugin) doCancel(execCtx context.Context, id string, write fu
 	write(fmt.Sprintf("✘ 任务 %s 已取消\n", id))
 }
 
-// ---- /workers ----
+// ---- orchestration workers ----
 
 func (p *DispatcherPlugin) handleWorkers(ctx *model.Context) error {
-	cfg := p.cfg.Dispatch
-	ctx.Writer(fmt.Sprintf("dispatcher: enabled=%v max_parallel=%d\n", cfg.Enabled, orOne(cfg.MaxParallel)))
+	cfg := p.cfg.Orchestration
+	ctx.Writer(fmt.Sprintf("orchestration: max_parallel=%d\n", orOne(cfg.MaxParallel)))
 	defaultWorker, _ := cfg.ResolveDefaultWorker()
 	for _, w := range cfg.Workers {
 		marker := "  "
@@ -1552,19 +956,19 @@ func (p *DispatcherPlugin) handleWorkers(ctx *model.Context) error {
 
 // ---- 审计 ----
 
-// audit 追加一条 dispatcher 决策记录到 audit/dispatch.jsonl。
+// audit 追加一条 orchestration 决策记录到 audit/dispatch.jsonl。
 // 审计失败不阻塞任务路径，但必须留日志 —— 静默丢审计等于决策无迹可循。
 func (p *DispatcherPlugin) audit(action, taskID, detail string) {
 	if p.paths.AuditDir == "" {
 		return
 	}
 	if err := os.MkdirAll(p.paths.AuditDir, 0o755); err != nil {
-		slog.Warn("dispatch: audit mkdir", "err", err)
+		slog.Warn("orchestration: audit mkdir", "err", err)
 		return
 	}
 	f, err := os.OpenFile(filepath.Join(p.paths.AuditDir, "dispatch.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		slog.Warn("dispatch: audit open", "err", err)
+		slog.Warn("orchestration: audit open", "err", err)
 		return
 	}
 	defer f.Close()
@@ -1581,14 +985,6 @@ func gitMergeFF(repo, branch string) (string, error) {
 	cmd := exec.Command("git", "-C", repo, "merge", "--ff-only", branch)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
-}
-
-func truncate(s string, n int) string {
-	r := []rune(strings.TrimSpace(s))
-	if len(r) <= n {
-		return string(r)
-	}
-	return string(r[:n]) + "…"
 }
 
 func orOne(n int) int {

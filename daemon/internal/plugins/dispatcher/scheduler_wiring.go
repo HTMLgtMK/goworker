@@ -40,67 +40,43 @@ func (p *DispatcherPlugin) runFeatureTick() {
 
 	maxParallel := p.maxParallel()
 	tasks := p.store.List()
+	ownedTasks := make([]task.Task, 0, len(tasks))
+	for _, tk := range tasks {
+		if p.featureTaskOwned(tk) {
+			ownedTasks = append(ownedTasks, tk)
+		}
+	}
 	p.mu.Lock()
-	active := len(p.running)
-	running := make(map[string]struct{}, active)
-	deferred := make(map[string]struct{}, len(p.deferred))
+	running := make(map[string]struct{}, len(p.running))
 	for id := range p.running {
 		running[id] = struct{}{}
 	}
-	for id := range p.deferred {
-		deferred[id] = struct{}{}
-	}
 	p.mu.Unlock()
-
-	seenDeferred := make(map[string]struct{}, len(deferred))
-	for _, tk := range tasks {
-		if tk.FeatureID != "" {
-			if tk.Status != task.StatusDispatching && tk.Status != task.StatusWorking {
-				continue
-			}
-		} else {
-			if _, exists := deferred[tk.ID]; !exists {
-				continue
-			}
-			seenDeferred[tk.ID] = struct{}{}
-			if tk.Status != task.StatusQueued && tk.Status != task.StatusDispatching && tk.Status != task.StatusWorking {
-				p.mu.Lock()
-				delete(p.deferred, tk.ID)
-				p.mu.Unlock()
-				continue
-			}
-		}
-		if _, exists := running[tk.ID]; exists || active >= maxParallel {
+	for i := range ownedTasks {
+		if ownedTasks[i].Status != task.StatusDispatching && ownedTasks[i].Status != task.StatusWorking {
 			continue
 		}
-		p.launch(&tk)
+		if _, exists := running[ownedTasks[i].ID]; exists {
+			continue
+		}
+		p.launch(&ownedTasks[i])
 		p.mu.Lock()
-		_, launched := p.running[tk.ID]
+		_, launched := p.running[ownedTasks[i].ID]
 		p.mu.Unlock()
 		if launched {
-			active++
-			running[tk.ID] = struct{}{}
+			running[ownedTasks[i].ID] = struct{}{}
 		}
 	}
-	for id := range deferred {
-		if _, exists := seenDeferred[id]; !exists {
-			p.mu.Lock()
-			delete(p.deferred, id)
-			p.mu.Unlock()
-		}
-	}
-
-	tasks = p.store.List()
 	p.mu.Lock()
-	active = len(p.running)
-	for i := range tasks {
-		if _, exists := p.running[tasks[i].ID]; exists && tasks[i].FeatureID != "" && tasks[i].Status == task.StatusQueued {
-			tasks[i].Status = task.StatusDispatching
+	active := len(p.running)
+	for i := range ownedTasks {
+		if _, exists := p.running[ownedTasks[i].ID]; exists && ownedTasks[i].Status == task.StatusQueued {
+			ownedTasks[i].Status = task.StatusDispatching
 		}
 	}
 	p.mu.Unlock()
 
-	result := dispatch.PlanTick(tasks, active, maxParallel)
+	result := dispatch.PlanTick(ownedTasks, active, maxParallel)
 	blocked := make(map[string]string, len(result.Blocked))
 	for _, item := range result.Blocked {
 		blocked[item.TaskID] = item.Reason

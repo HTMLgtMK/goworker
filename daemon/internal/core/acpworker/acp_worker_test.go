@@ -58,8 +58,8 @@ func TestACPWorker_ServesSessionOverACP(t *testing.T) {
 	clientEnd, agentEnd := net.Pipe()
 
 	runtimeCfg := &runtimeconfig.Config{
-		Dispatch: runtimeconfig.DispatchConfig{},
-		LLM:      deadLLMConfig(),
+		Orchestration: runtimeconfig.OrchestrationConfig{},
+		LLM:           deadLLMConfig(),
 	}
 	server := ServeACPWorker(agentEnd, ACPWorkerDeps{Config: runtimeCfg})
 	t.Cleanup(func() { _ = server.Close() })

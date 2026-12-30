@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>GOWORKER · Worker 组织视图</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --canvas: #f3f6f8;
+      --surface: #fff;
+      --surface-soft: #f8fafb;
+      --ink: #17232d;
+      --muted: #526372;
+      --quiet: #71808d;
+      --line: #dce4e9;
+      --line-strong: #cbd6dd;
+      --teal: #087a6b;
+      --teal-soft: #e8f5f2;
+      --amber: #96600a;
+      --amber-soft: #fff4d9;
+      --blue: #315f9e;
+      --blue-soft: #ebf2ff;
+      --green: #1a7652;
+      --green-soft: #eaf6ef;
+      --red: #a33a3a;
+      --red-soft: #fff1f0;
+      --shadow: 0 14px 38px rgba(26, 46, 61, .07), 0 2px 7px rgba(26, 46, 61, .035);
+      font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { min-width: 320px; margin: 0; background: var(--canvas); color: var(--ink); }
+    button { font: inherit; color: inherit; }
+    button:focus-visible { outline: 3px solid #44a99b; outline-offset: 3px; }
+    .topbar { height: 58px; display: flex; align-items: center; gap: 16px; padding: 0 30px; background: #14262c; color: #f4f8f8; }
+    .brand { display: flex; align-items: center; gap: 9px; font-size: 12px; font-weight: 800; letter-spacing: .1em; }
+    .brand-mark { width: 23px; height: 23px; display: grid; place-items: center; border-radius: 7px; background: #62cbb8; color: #0e322c; font-size: 11px; letter-spacing: -.08em; }
+    .top-separator { width: 1px; height: 20px; background: #3c5157; }
+    .top-context { color: #bdc9cc; font-size: 12px; }
+    .top-context strong { color: #fff; font-weight: 600; }
+    .top-spacer { flex: 1; }
+    .draft-pill { padding: 4px 9px; border: 1px solid #4a6268; border-radius: 99px; color: #d3dddf; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+
+    .shell { width: min(920px, 100%); margin: 0 auto; padding: 30px 34px 44px; }
+    .crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--quiet); font-size: 11px; }
+    .crumb-sep { color: #aab6be; }
+    .crumbs strong { color: var(--muted); font-weight: 600; }
+    .hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin: 20px 0 18px; }
+    .eyebrow { color: var(--teal); font-size: 10px; font-weight: 780; letter-spacing: .15em; text-transform: uppercase; }
+    h1 { margin: 4px 0 7px; font-size: clamp(25px, 3vw, 33px); line-height: 1.16; letter-spacing: -.04em; }
+    .hero-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 15px; color: var(--muted); font-size: 11px; }
+    .feature-id { color: #42596a; font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .source { color: #315e77; text-decoration-color: #aac3cf; text-underline-offset: 3px; }
+    .hero-side { display: flex; align-items: center; gap: 9px; flex: none; }
+    .feature-state { display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px; border: 1px solid #c4e2d4; border-radius: 99px; background: var(--green-soft); color: var(--green); font-size: 10px; font-weight: 700; }
+    .feature-state::before { width: 6px; height: 6px; border-radius: 50%; background: currentColor; content: ""; }
+    .button { min-height: 34px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 0 11px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: #2a3b48; font-size: 11px; font-weight: 650; cursor: pointer; }
+    .button:hover { border-color: #9db0bc; background: var(--surface-soft); }
+    .button.primary { border-color: var(--teal); background: var(--teal); color: #fff; }
+    .button.primary:hover { border-color: #06685c; background: #06685c; }
+    .button.danger { border-color: #e7c4c1; color: var(--red); }
+    .button.danger:hover { background: var(--red-soft); }
+    .button.quiet { border-color: transparent; background: transparent; color: #315f79; }
+    .button[disabled] { cursor: not-allowed; opacity: .45; }
+
+    .overview { display: grid; grid-template-columns: minmax(260px, 1.4fr) repeat(3, minmax(100px, .55fr)); align-items: center; gap: 0; padding: 14px 19px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+    .overview-progress { padding-right: 22px; }
+    .overview-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+    .overview-head span { color: var(--muted); font-size: 11px; font-weight: 650; }
+    .overview-head strong { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .progress { height: 7px; overflow: hidden; border-radius: 99px; background: #e8edf0; }
+    .progress > i { display: block; width: 25%; height: 100%; border-radius: inherit; background: var(--green); }
+    .overview-note { margin-top: 7px; color: var(--quiet); font-size: 10px; }
+    .metric { padding-left: 18px; border-left: 1px solid var(--line); }
+    .metric strong { display: block; color: #243441; font-size: 20px; line-height: 1.15; letter-spacing: -.04em; }
+    .metric span { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
+    .metric.pending strong { color: var(--amber); }
+    .metric.workers strong { color: #315f79; }
+    .metric.done strong { color: var(--green); }
+
+    .workspace { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 16px; margin-top: 18px; }
+    .panel { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 15px; background: var(--surface); box-shadow: 0 3px 10px rgba(26, 46, 61, .025); }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 15px 17px 13px; border-bottom: 1px solid var(--line); }
+    .panel-head h2 { margin: 0; font-size: 12px; letter-spacing: -.01em; }
+    .panel-head p { margin: 3px 0 0; color: var(--quiet); font-size: 10px; }
+    .panel-count { color: var(--quiet); font: 700 9px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em; text-transform: uppercase; }
+    .map-wrap { padding: 18px; }
+    .map-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 14px; margin: 0 0 13px; color: var(--muted); font-size: 10px; }
+    .legend-mark { width: 7px; height: 7px; display: inline-block; margin-right: 5px; border-radius: 50%; background: currentColor; vertical-align: 1px; }
+    .worker-flow { display: grid; grid-template-columns: minmax(0, 1fr) 32px minmax(0, 1fr) 32px minmax(0, 1fr); align-items: stretch; gap: 6px; }
+    .worker-select { display: block; width: 100%; min-width: 0; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: #fff; text-align: left; cursor: pointer; transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease; }
+    .worker-select:hover { border-color: #99b4bd; transform: translateY(-1px); }
+    .worker-select[aria-pressed="true"] { border-color: #66b7a8; box-shadow: 0 0 0 3px rgba(8, 122, 107, .1); }
+    .worker-head { display: flex; align-items: center; gap: 8px; min-height: 57px; padding: 10px 10px 9px; border-bottom: 1px solid #e9eef1; }
+    .worker-avatar { width: 29px; height: 29px; display: grid; flex: none; place-items: center; border: 1px solid #cedce1; border-radius: 9px; background: #eff4f6; color: #31576a; font: 700 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .worker-identity { min-width: 0; flex: 1; }
+    .worker-name { display: block; overflow: hidden; color: #1e2c37; font-size: 11px; font-weight: 750; text-overflow: ellipsis; white-space: nowrap; }
+    .worker-role { display: block; overflow: hidden; margin-top: 2px; color: var(--quiet); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+    .worker-badge { flex: none; padding: 3px 6px; border-radius: 99px; background: var(--surface-soft); color: var(--muted); font-size: 8px; font-weight: 700; white-space: nowrap; }
+    .worker-badge.review { background: var(--amber-soft); color: var(--amber); }
+    .worker-badge.done { background: var(--green-soft); color: var(--green); }
+    .worker-tasks { display: grid; gap: 6px; padding: 9px; }
+    .task-mini { display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: start; gap: 5px; padding: 7px 6px; border-radius: 7px; background: #f7f9fa; }
+    .task-mini.current { background: #eef8f5; }
+    .task-mini-id { padding-top: 1px; color: var(--quiet); font: 9px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .task-mini-title { display: -webkit-box; overflow: hidden; color: #344653; font-size: 9px; font-weight: 620; line-height: 1.35; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+    .task-mini-status { display: block; grid-column: 2; margin-top: -1px; color: var(--quiet); font-size: 8px; }
+    .task-mini.current .task-mini-status { color: var(--amber); }
+    .flow-link { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; color: #80909b; }
+    .flow-line { position: relative; width: 100%; height: 1px; background: #aebdc5; }
+    .flow-line::after { position: absolute; top: -4px; right: -1px; width: 8px; height: 8px; border-top: 1.5px solid #7b919b; border-right: 1.5px solid #7b919b; content: ""; transform: rotate(45deg); }
+    .flow-dep { color: #758692; font: 8px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }
+    .map-foot { display: flex; align-items: flex-start; gap: 8px; margin-top: 13px; padding: 10px 11px; border-radius: 9px; background: #f5f8f9; color: var(--muted); font-size: 9px; }
+    .map-foot strong { color: #344651; }
+    .map-foot .info { width: 15px; height: 15px; display: grid; flex: none; place-items: center; border: 1px solid #b9c7ce; border-radius: 50%; color: #536874; font-size: 9px; font-weight: 700; }
+
+    .detail-panel { position: static; }
+    .selected-worker { display: flex; align-items: center; gap: 11px; }
+    .selected-worker .worker-avatar { width: 36px; height: 36px; border-radius: 11px; font-size: 11px; }
+    .selected-worker h2 { margin: 0; font-size: 14px; }
+    .selected-worker p { margin: 2px 0 0; color: var(--muted); font-size: 10px; }
+    .selected-count { margin-left: auto; color: #536775; font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
+    .detail-content { padding: 15px 16px 16px; }
+    .section-label { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 10px; color: #344653; font-size: 10px; font-weight: 750; letter-spacing: .02em; }
+    .section-label small { color: var(--quiet); font-size: 9px; font-weight: 500; }
+    .log-list { display: grid; gap: 0; margin-bottom: 15px; padding: 0; list-style: none; }
+    .log-item { position: relative; display: grid; grid-template-columns: 43px 12px minmax(0, 1fr); gap: 7px; min-height: 32px; color: #465a68; font-size: 10px; }
+    .log-time { padding-top: 1px; color: #7b8a95; font: 9px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .log-mark { position: relative; display: flex; justify-content: center; }
+    .log-mark::before { position: relative; z-index: 1; width: 7px; height: 7px; margin-top: 4px; border: 2px solid #75b9a8; border-radius: 50%; background: #fff; content: ""; }
+    .log-item:not(:last-child) .log-mark::after { position: absolute; top: 11px; bottom: -3px; width: 1px; background: #d6e3e2; content: ""; }
+    .log-copy { min-width: 0; padding-bottom: 8px; line-height: 1.45; overflow-wrap: anywhere; }
+    .log-copy code { color: #315d72; font: 9px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .approval-box { overflow: hidden; border: 1px solid #ead9ae; border-radius: 11px; background: #fffdf8; }
+    .approval-head { display: flex; align-items: center; gap: 8px; padding: 10px 11px 9px; border-bottom: 1px solid #f0e6cd; }
+    .approval-icon { width: 20px; height: 20px; display: grid; flex: none; place-items: center; border-radius: 6px; background: var(--amber-soft); color: var(--amber); font-size: 11px; font-weight: 800; }
+    .approval-head strong { flex: 1; color: #302e27; font-size: 10px; }
+    .approval-count { color: var(--amber); font: 700 9px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .approval-body { padding: 10px 11px 11px; }
+    .approval-task { display: flex; align-items: flex-start; gap: 8px; }
+    .approval-task .task-key { flex: none; padding-top: 1px; color: #75818a; font: 9px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .approval-task strong { color: #263743; font-size: 10px; line-height: 1.4; }
+    .approval-meta { margin: 7px 0 0 31px; color: var(--muted); font-size: 9px; }
+    .commit { margin: 8px 0 0 31px; padding: 7px 8px; border: 1px solid #ebe9e1; border-radius: 7px; background: #fff; color: #50616c; font: 9px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+    .approval-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 10px 0 0 31px; }
+    .approval-actions .button { min-height: 29px; padding: 0 8px; font-size: 9px; }
+    .no-approval { padding: 11px; border: 1px dashed var(--line-strong); border-radius: 10px; background: var(--surface-soft); color: var(--muted); font-size: 10px; }
+    .no-approval strong { display: block; margin-bottom: 3px; color: #344653; font-size: 10px; }
+    .detail-footer { margin-top: 13px; padding-top: 10px; border-top: 1px solid #edf0f2; color: var(--quiet); font-size: 9px; }
+    .detail-footer a { color: #315f79; text-decoration-color: #a9c4d0; text-underline-offset: 2px; }
+    .toast { position: fixed; right: 22px; bottom: 20px; z-index: 10; max-width: calc(100vw - 32px); padding: 10px 14px; border: 1px solid #315e53; border-radius: 10px; background: #183c34; color: white; box-shadow: var(--shadow); font-size: 11px; opacity: 0; pointer-events: none; transform: translateY(8px); transition: opacity .18s ease, transform .18s ease; }
+    .toast.visible { opacity: 1; transform: translateY(0); }
+    .footer-note { margin: 17px 0 0; color: var(--quiet); font-size: 9px; text-align: center; }
+
+    @media (max-width: 1120px) {
+      .shell { padding-right: 23px; padding-left: 23px; }
+      .workspace { grid-template-columns: 1fr; gap: 12px; }
+      .map-wrap { padding: 13px; }
+      .worker-flow { grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1fr) 24px minmax(0, 1fr); gap: 4px; }
+      .worker-head { gap: 6px; padding-right: 7px; padding-left: 7px; }
+      .worker-avatar { width: 25px; height: 25px; }
+      .worker-badge { display: none; }
+      .worker-tasks { padding: 7px; }
+    }
+    @media (max-width: 820px) {
+      .topbar { padding: 0 17px; }
+      .shell { padding: 22px 16px 36px; }
+      .hero { align-items: flex-start; flex-direction: column; gap: 10px; }
+      .hero-side { width: 100%; justify-content: space-between; }
+      .overview { grid-template-columns: minmax(210px, 1.2fr) repeat(3, minmax(75px, .5fr)); padding: 13px; }
+      .metric { padding-left: 11px; }
+      .workspace { grid-template-columns: 1fr; }
+      .detail-panel { position: static; }
+    }
+    @media (max-width: 560px) {
+      .topbar { height: 52px; gap: 10px; padding: 0 13px; }
+      .top-separator, .draft-pill { display: none; }
+      .top-context { margin-left: 5px; font-size: 10px; }
+      .shell { padding: 18px 12px 30px; }
+      .crumbs { font-size: 10px; }
+      h1 { font-size: 25px; }
+      .hero-meta { gap: 5px 10px; font-size: 10px; }
+      .overview { grid-template-columns: repeat(3, 1fr); row-gap: 13px; padding: 13px; }
+      .overview-progress { grid-column: 1 / -1; padding: 0; }
+      .metric { padding-left: 9px; }
+      .metric:first-of-type { padding-left: 0; border-left: 0; }
+      .metric strong { font-size: 18px; }
+      .metric span { font-size: 9px; }
+      .panel-head { padding: 13px 13px 11px; }
+      .map-wrap { padding: 11px; }
+      .worker-flow { grid-template-columns: 1fr; gap: 0; }
+      .worker-head { min-height: 52px; padding: 9px 10px; }
+      .worker-avatar { width: 28px; height: 28px; }
+      .worker-badge { display: inline-block; }
+      .worker-tasks { grid-template-columns: 1fr 1fr; gap: 5px; }
+      .task-mini { min-height: 52px; }
+      .flow-link { min-height: 34px; }
+      .flow-line { width: 1px; height: 15px; }
+      .flow-line::after { top: auto; right: -4px; bottom: -1px; transform: rotate(135deg); }
+      .flow-dep { margin-top: -2px; font-size: 8px; }
+      .selected-count { font-size: 9px; }
+      .detail-content { padding: 13px; }
+      .approval-actions { margin-left: 0; }
+      .approval-meta, .commit { margin-left: 0; }
+      .toast { right: 12px; bottom: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">gw</span><span>GOWORKER</span></div>
+    <span class="top-separator" aria-hidden="true"></span>
+    <div class="top-context">Features <strong>·</strong> Worker organization</div>
+    <span class="top-spacer"></span>
+    <span class="draft-pill">Design study</span>
+  </header>
+
+  <main class="shell">
+    <nav class="crumbs" aria-label="面包屑">
+      <span>工作台</span><span class="crumb-sep">/</span><span>Features</span><span class="crumb-sep">/</span><strong>Feature Orchestrator</strong>
+    </nav>
+
+    <section class="hero" aria-labelledby="feature-title">
+      <div>
+        <div class="eyebrow">Feature · worker workflow</div>
+        <h1 id="feature-title">Feature Orchestrator</h1>
+        <div class="hero-meta">
+          <span class="feature-id">feat_9bb2b04d4adb8c50</span>
+          <span aria-hidden="true">·</span>
+          <a class="source" href="../../../docs/main-flow-use-case.md#tc-027">docs/main-flow-use-case.md#TC-027</a>
+          <span aria-hidden="true">·</span>
+          <span>按 worker 角色查看任务与审批</span>
+        </div>
+      </div>
+      <div class="hero-side"><span class="feature-state">进行中</span><button class="button" type="button" data-toast="Feature 操作仅作原型演示">Feature 操作</button></div>
+    </section>
+
+    <section class="overview" aria-label="Feature 进度概览">
+      <div class="overview-progress">
+        <div class="overview-head"><span>Feature 进度</span><strong>1 / 4 已合入</strong></div>
+        <div class="progress" role="img" aria-label="4 个任务中 1 个已合入"><i></i></div>
+        <div class="overview-note">当前审批集中在 implementer · 下游任务按依赖等待</div>
+      </div>
+      <div class="metric workers"><strong>03</strong><span>Worker 角色</span></div>
+      <div class="metric pending"><strong>01</strong><span>待审批任务</span></div>
+      <div class="metric done"><strong>01</strong><span>已合入任务</span></div>
+    </section>
+
+    <div class="workspace">
+      <section class="panel" aria-labelledby="worker-map-title">
+        <header class="panel-head">
+          <div><h2 id="worker-map-title">Worker 依赖图</h2><p>每个 worker 下默认展示任务标题；点击 worker 查看执行上下文</p></div>
+          <span class="panel-count">3 workers · 4 tasks</span>
+        </header>
+        <div class="map-wrap">
+          <div class="map-legend"><span><i class="legend-mark" style="color:var(--green)"></i>已合入</span><span><i class="legend-mark" style="color:var(--amber)"></i>待审批</span><span><i class="legend-mark" style="color:#738593"></i>等待依赖</span></div>
+          <div class="worker-flow" aria-label="Worker 及其任务依赖">
+            <button class="worker-select" type="button" data-worker="planner" aria-pressed="false">
+              <span class="worker-head"><span class="worker-avatar">PL</span><span class="worker-identity"><span class="worker-name">planner</span><span class="worker-role">方案规划 · 1 task</span></span><span class="worker-badge done">已合入</span></span>
+              <span class="worker-tasks"><span class="task-mini"><span class="task-mini-id">T001</span><span class="task-mini-title">梳理需求并拆分验收任务</span><span class="task-mini-status">已合入</span></span></span>
+            </button>
+            <span class="flow-link" aria-label="T001 依赖完成后进入 T002"><i class="flow-line"></i><span class="flow-dep">T001 → T002</span></span>
+            <button class="worker-select" type="button" data-worker="implementer" aria-pressed="true">
+              <span class="worker-head"><span class="worker-avatar">IM</span><span class="worker-identity"><span class="worker-name">implementer</span><span class="worker-role">实现与集成 · 2 tasks</span></span><span class="worker-badge review">需审批</span></span>
+              <span class="worker-tasks">
+                <span class="task-mini current"><span class="task-mini-id">T002</span><span class="task-mini-title">实现 Feature 分派与依赖调度</span><span class="task-mini-status">待审批 · 当前选中</span></span>
+                <span class="task-mini"><span class="task-mini-id">T003</span><span class="task-mini-title">同步 Web 与 VS Code 状态</span><span class="task-mini-status">等待 T002</span></span>
+              </span>
+            </button>
+            <span class="flow-link" aria-label="T003 完成后进入 T004"><i class="flow-line"></i><span class="flow-dep">T003 → T004</span></span>
+            <button class="worker-select" type="button" data-worker="reviewer" aria-pressed="false">
+              <span class="worker-head"><span class="worker-avatar">QA</span><span class="worker-identity"><span class="worker-name">reviewer</span><span class="worker-role">质量验收 · 1 task</span></span><span class="worker-badge">等待依赖</span></span>
+              <span class="worker-tasks"><span class="task-mini"><span class="task-mini-id">T004</span><span class="task-mini-title">验证审批、依赖解锁与恢复</span><span class="task-mini-status">等待 T003</span></span></span>
+            </button>
+          </div>
+          <div class="map-foot"><span class="info" aria-hidden="true">i</span><span><strong>依赖按任务建立，worker 只是组织分组。</strong> 连线标注真实 task key；同一 worker 内的依赖也保留在节点任务列表中。</span></div>
+        </div>
+      </section>
+
+      <aside class="panel detail-panel" aria-labelledby="worker-detail-title" aria-live="polite">
+        <header class="panel-head">
+          <div class="selected-worker"><span class="worker-avatar" id="detail-avatar">IM</span><span><h2 id="worker-detail-title">implementer</h2><p id="worker-subtitle">实现与集成 · 2 个任务</p></span></div>
+          <span class="selected-count" id="worker-state">1 待审批</span>
+        </header>
+        <div class="detail-content">
+          <h3 class="section-label">Worker 执行日志 <small id="log-context">T002 · 最近事件</small></h3>
+          <ol class="log-list" id="log-list"></ol>
+          <h3 class="section-label">审批队列 <small id="approval-context">implementer 名下任务</small></h3>
+          <div id="approval-list"></div>
+          <div class="detail-footer">需要完整过程时，打开该任务的 <a href="#task-trace" data-toast="打开对应 task 的完整 trace">task trace</a>。</div>
+        </div>
+      </aside>
+    </div>
+    <p class="footer-note">Worker 分组、日志与任务为设计示例；连线展示 task 依赖。审批按钮仅演示交互，不会向 daemon 发送操作。</p>
+  </main>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const workers = {
+      planner: {
+        avatar: 'PL', role: '方案规划 · 1 个任务', state: '1 已合入', logContext: 'T001 · 最近事件',
+        logs: [
+          ['09:14', '收到 Feature manifest，开始整理验收范围。'],
+          ['09:16', '拆出 T001，并将实现工作交给 implementer。'],
+          ['09:21', '任务通过审批并合入；下游 T002 已解锁。']
+        ],
+        approvals: []
+      },
+      implementer: {
+        avatar: 'IM', role: '实现与集成 · 2 个任务', state: '1 待审批', logContext: 'T002 · 最近事件',
+        logs: [
+          ['09:32', '开始执行 T002 · 实现 Feature 分派与依赖调度。'],
+          ['09:36', '更新 dispatcher scheduler 与 worker assignment。'],
+          ['09:44', '<code>go test ./ai-dispatch/...</code> · 通过'],
+          ['09:48', '提交 <code>c4d8a31</code> · 任务进入待审批。']
+        ],
+        approvals: [{ key: 'T002', title: '实现 Feature 分派与依赖调度', worker: 'implementer', commit: 'c4d8a31  feat: schedule feature tasks', stat: '3 files changed · 42 insertions(+), 8 deletions(-)' }]
+      },
+      reviewer: {
+        avatar: 'QA', role: '质量验收 · 1 个任务', state: '等待依赖', logContext: 'T004 · 最近事件',
+        logs: [
+          ['09:10', '已收到 T004 · 验证审批、依赖解锁与恢复。'],
+          ['09:10', '当前等待 T003 完成；未启动 worker session。'],
+          ['—', '依赖就绪后由 dispatcher 自动派发。']
+        ],
+        approvals: []
+      }
+    };
+
+    const logList = document.querySelector('#log-list');
+    const approvalList = document.querySelector('#approval-list');
+    const detailAvatar = document.querySelector('#detail-avatar');
+    const detailTitle = document.querySelector('#worker-detail-title');
+    const workerSubtitle = document.querySelector('#worker-subtitle');
+    const workerState = document.querySelector('#worker-state');
+    const logContext = document.querySelector('#log-context');
+    const approvalContext = document.querySelector('#approval-context');
+
+    function renderWorker(name) {
+      const worker = workers[name];
+      detailAvatar.textContent = worker.avatar;
+      detailTitle.textContent = name;
+      workerSubtitle.textContent = worker.role;
+      workerState.textContent = worker.state;
+      logContext.textContent = worker.logContext;
+      approvalContext.textContent = `${name} 名下任务`;
+      logList.replaceChildren(...worker.logs.map(([time, text]) => {
+        const item = document.createElement('li');
+        item.className = 'log-item';
+        item.innerHTML = `<span class="log-time"></span><span class="log-mark" aria-hidden="true"></span><span class="log-copy"></span>`;
+        item.querySelector('.log-time').textContent = time;
+        item.querySelector('.log-copy').innerHTML = text;
+        return item;
+      }));
+      if (worker.approvals.length === 0) {
+        approvalList.innerHTML = '<div class="no-approval"><strong>当前没有待审批任务</strong>任务日志仍可查看；有上游依赖时，满足条件后会自动派发。</div>';
+      } else {
+        approvalList.replaceChildren(...worker.approvals.map((task) => {
+          const box = document.createElement('section');
+          box.className = 'approval-box';
+          box.innerHTML = `<div class="approval-head"><span class="approval-icon" aria-hidden="true">✓</span><strong>等待人工审批</strong><span class="approval-count">1 ITEM</span></div><div class="approval-body"><div class="approval-task"><span class="task-key"></span><strong></strong></div><div class="approval-meta"></div><div class="commit"></div><div class="approval-actions"><button class="button primary" type="button" data-toast="审批动作仅作原型演示">批准并 ff 合入</button><button class="button danger" type="button" data-toast="审批动作仅作原型演示">拒绝</button><button class="button quiet" type="button" data-toast="打开对应 task 的完整 trace">查看完整 trace</button></div></div>`;
+          box.querySelector('.task-key').textContent = task.key;
+          box.querySelector('.approval-task strong').textContent = task.title;
+          box.querySelector('.approval-meta').textContent = `worker · ${task.worker}　|　code task`;
+          box.querySelector('.commit').textContent = `${task.commit}\n${task.stat}`;
+          return box;
+        }));
+      }
+      for (const button of document.querySelectorAll('.worker-select')) {
+        button.setAttribute('aria-pressed', String(button.dataset.worker === name));
+      }
+    }
+
+    for (const button of document.querySelectorAll('.worker-select')) {
+      button.addEventListener('click', () => renderWorker(button.dataset.worker));
+    }
+    renderWorker('implementer');
+
+    let toastTimer;
+    function showToast(message) {
+      const toast = document.querySelector('#toast');
+      toast.textContent = message;
+      toast.classList.add('visible');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove('visible'), 1800);
+    }
+    document.addEventListener('click', (event) => {
+      const target = event.target.closest('[data-toast]');
+      if (target) showToast(target.dataset.toast);
+    });
+  </script>
+</body>
+</html>

@@ -65,7 +65,7 @@
 **Then**
 - `GET /api/health` 返回 HTTP 200 且 JSON `ok=true`。
 - 页面显示 GOWORKER 工作台；聊天 composer 可用，agent 与 frontend 状态为已连接。
-- 若 `dispatch.enabled=false`，dispatcher 显示未连接且 profile 中无 dispatch socket；这应被判定为符合配置，不得误报成 Agent/Web 主链路失败。
+- 在 no-dispatcher 裁剪构建中，worker orchestration 不可用且 profile 中无 dispatch socket；这应被判定为符合构建配置，不得误报成 Agent/Web 主链路失败。
 - 页面加载失败、agent socket 错误或不同 profile 的 socket 被误用均判失败。
 
 **清理**：关闭 Chrome 测试 tab，停止 gateway；daemon 按用例组统一停止。
@@ -293,64 +293,64 @@
 - 不产生 HITL 请求；reviewer 请求不包含未允许的数据，不拥有工具执行能力。
 - 不适用或 force-human 的请求不会调用 reviewer。
 
-## P1：Dispatcher 可选分支
+## P1：Feature orchestration
 
-### TC-014 Dispatcher 关闭时不影响 Agent 主链路
+### TC-014 Feature orchestration default-on with Agent main chain
 
-**目标**：区分 dispatcher 可选服务未启用与 Web/Agent 故障。
+**Goal**: Verify the public Feature surface is available without enable gates and does not disrupt ordinary Agent use.
 
-**类型**：Chrome 浏览器测试。
-
-**Given**
-- `dispatch.enabled=false`；agent/frontend socket 正常。
-
-**When**
-1. 在 Chrome 打开 Web 工作台。
-2. 检查连接面板并完成 TC-003 的简单对话。
-
-**Then**
-- dispatcher 显示中性 `disabled / 已禁用`，不显示 `dispatcher 未连接`、socket ENOENT 或重连失败提示；`/dispatch` 不可用。
-- agent/frontend 仍连接，New chat 可用且 TC-003 对话成功；dispatcher 的关闭状态不使主流程失败。
-
-### TC-015 Dispatcher general task 到人工审核
-
-**目标**：验证已启用 dispatcher 后，非代码任务从提交到 worker 完成和人工确认的全链路。
-
-**类型**：Chrome 浏览器测试 + FakeWorker。
+**Type**: Chrome browser test.
 
 **Given**
-- `dispatch.enabled=true`，FakeWorker 已配置并能完成 ACP initialize/session/prompt。
-- FakeWorker 产生固定进度和结果 `worker-result-19`，不访问真实 worker 或网络。
+- A new profile with no orchestration enable flag; agent/frontend sockets are healthy.
 
 **When**
-1. Chrome 通过 `/dispatch --general <fixture prompt>` 提交任务。
-2. 观察 queued/working 进度直到 awaiting-review。
-3. 检查结果后由用户 approve。
+1. Open the Web workbench in Chrome.
+2. Confirm the Feature control panel is available and complete the simple conversation from TC-003.
 
 **Then**
-- 任务记录与进度显示完整，worker 收到一次 prompt，结果包含 `worker-result-19`。
-- approve 后任务完成；在人工决策前不得显示为 done。
-- worker failure 的对照场景进入 failed，Agent 普通聊天仍可用。
+- `/orchestration list` is available by default without an enable flag.
+- Agent/frontend remain connected and the TC-003 conversation succeeds.
 
-### TC-016 Dispatcher code task worktree 与 merge gate
+### TC-015 Feature general child reaches review
 
-**目标**：验证代码任务工作区隔离，且 worker 产物不会自动并入主分支。
+**Goal**: Verify a general worker task can only be submitted as a Feature child and reviewed through Feature-scoped actions.
 
-**类型**：自动化集成 + FakeWorker + 临时 git repo。
+**Type**: Chrome browser test + FakeWorker.
 
 **Given**
-- 临时 git repo 有已提交基线；dispatcher 启用并连接 FakeWorker。
-- FakeWorker 在自己的工作区创建一个提交并回报完成。
+- FakeWorker can complete ACP initialize/session/prompt and returns fixed progress and `worker-result-19` without network access.
+- A valid manifest contains one `kind: general` child with key `T001`.
 
 **When**
-1. 提交 code task。
-2. 检查 worker cwd、worktree、分支和基线 commit。
-3. 在 awaiting-review 时检查主工作区 HEAD，先 reject 一次；重新独立运行后再 approve。
+1. Import the manifest using `/orchestration import <manifest.json> --confirm` and record `feature_id`.
+2. Observe the child until awaiting review.
+3. Review it using an action scoped to that Feature and `task_key: T001`.
 
 **Then**
-- worker 工作目录是隔离 worktree；主工作区在审查前不改变。
-- reject 不合并提交；approve 只触发已配置的合入路径，操作有清晰结果。
-- worktree 按完成/拒绝结果收尾，无跨任务污染。
+- `--console/orchestration/tasks` exposes the child with both `feature_id` and `feature_task_key`; the update discriminator is `goworker_orchestration_task_list`.
+- The worker receives one prompt and returns `worker-result-19`; the child is not done before the allowed Feature action.
+- A task not owned by the supplied Feature and an action absent from daemon `allowed_actions` are rejected.
+
+### TC-016 Feature code child worktree and review gate
+
+**Goal**: Verify a Feature-owned code child runs in an isolated worktree and does not merge before review.
+
+**Type**: Automated integration + FakeWorker + temporary Git repository.
+
+**Given**
+- A temporary Git repository has a committed baseline; FakeWorker is configured and can create a commit in its assigned worktree.
+- A valid manifest contains one `kind: code` child with key `T001`.
+
+**When**
+1. Import the manifest through `/orchestration`.
+2. Check worker cwd, worktree, branch, and baseline commit.
+3. Before review, check the main worktree HEAD; then test reject and approve in separate runs using `feature_id + task_key`.
+
+**Then**
+- The child uses an isolated worktree; the main worktree is unchanged before review.
+- Reject does not merge; approve follows the configured merge policy and reports the actual result.
+- Finalize cleans up the Feature child worktree; no standalone task command or recovery path is involved.
 
 ## P1：故障、入口与生命周期
 
@@ -554,14 +554,41 @@
 
 **清理**：关闭测试 tab，停止 FakeProvider、daemon 和 gateway，删除 profile。
 
+### TC-027 Web 和 VS Code Feature Review Console 截图验收
+
+**目标**：验证 Web 与 VS Code 对同一 Feature 快照的呈现一致，且两端 Feature Review Console 可从正式入口打开并归档真实界面证据。
+
+**类型**：Chrome 浏览器测试 + VS Code Extension Development Host + FakeWorker + 临时 Git repo。
+
+**Given**
+- 新建权限为 `0700` 的独立 `PROFILE` 与临时 Git repo；使用 default-on `orchestration:` 配置，不设置 dispatcher 或 Feature enable flag。
+- FakeWorker 使用本地 ACP fixture，不访问网络或真实模型；清单含一个可运行的 code task `T001` 和依赖它的 queued task `T002`。
+- Web gateway、Web SPA 与 VS Code 扩展均构建自当前待验收 checkout，并指向相同 `PROFILE` 的 daemon sockets。
+
+**When**
+1. 在扩展仓库运行 `npm test`、`npm run typecheck`、`npm run build` 和 `bash ../goworker/specs/012-feature-orchestrator/check-fixture-sync.sh`。
+2. 使用独立 profile 启动当前源码 daemon/TUI，通过 `/orchestration import <manifest.json> --confirm` 导入清单；等待 T001 到达 `awaiting_review`，记录 `feature_id` 和 `task_key`。
+3. 在 Chrome 通过 Web 控制面板的 feature 行打开审查台，并直接访问 `/feature-console/<feature_id>` 确认深链路由。
+4. 在同一 workspace 启动 VS Code Extension Development Host，从 feature 行运行 `GOWORKER: Open Feature Review Console`。
+5. 在两端分别确认选中 T001 的待审材料，并截图保存至 `specs/012-feature-orchestrator/feature-console-web.png` 和 `specs/012-feature-orchestrator/feature-console-vscode.png`。
+
+**Then**
+- 四项自动化检查全部通过；Web 控制面板能列出 feature，深链路由返回正常页面并成功载入 Feature 快照。
+- Web 与 VS Code 显示相同的 `feature_id`、标题、rollup 计数、T001/T002 状态和待审材料；T001 显示审查动作，T002 显示依赖 T001 的 queued 状态。
+- 两端没有 `unknown directive` RPC 错误、断线重连循环、空白页或未结束的加载态；截图内容是实际 Feature UI，不是错误页或静态 mock。
+- 两张截图位于指定路径，并能看出各自宿主（浏览器地址栏或 VS Code 工作台边框）。记录 daemon/扩展构建版本、profile 标识、feature ID 和截图路径。
+
+**清理**：关闭 Chrome 测试 tab 与 VS Code Extension Development Host；优雅停止 gateway、TUI/daemon 和 FakeWorker；删除临时 profile、Git repo 与测试 worktree。不得复用日常 profile。
+
 ## 执行顺序与结果记录
 
 1. 先执行 P0：TC-001 至 TC-006；失败时停止该主链路后续项。
 2. 再执行会话/记忆和主要集成项：TC-007 至 TC-013。
-3. Dispatcher 分支独立执行 TC-014 至 TC-016；TC-014 的 disconnected 是关闭配置下的预期结果。
+3. Dispatcher 分支执行 Feature-only TC-014 至 TC-016；TC-014 验证默认配置下 Feature surface 与 Agent 主链路都可用。
 4. 最后执行故障、协议、HTTP、生命周期和平台专项：TC-017 至 TC-023。
 5. 会话命令专项执行 TC-024 至 TC-026。
-6. 每项记录 `PASS / FAIL / BLOCKED / NOT RUN`、运行环境/构建 tag、profile ID、FakeProvider/MCP/worker 调用计数、截图或日志路径。失败必须引用具体 TC-ID 与预期结果，不用“基本正常”代替。
+6. Feature Console 发布验收执行 TC-027；先确认自动化构建门禁通过，再运行 Chrome 与 VS Code 两端并归档截图。
+7. 每项记录 `PASS / FAIL / BLOCKED / NOT RUN`、运行环境/构建 tag、profile ID、FakeProvider/MCP/worker 调用计数、截图或日志路径。失败必须引用具体 TC-ID 与预期结果，不用“基本正常”代替。
 
 ## 格式依据
 

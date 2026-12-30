@@ -285,13 +285,13 @@ func cloneRuntimeConfig(src *runtimeconfig.Config) *runtimeconfig.Config {
 	for i := range clone.MCP.Servers {
 		clone.MCP.Servers[i].Args = append([]string(nil), src.MCP.Servers[i].Args...)
 	}
-	clone.Dispatch.Workers = append(src.Dispatch.Workers[:0:0], src.Dispatch.Workers...)
-	for i := range clone.Dispatch.Workers {
-		clone.Dispatch.Workers[i].Args = append([]string(nil), src.Dispatch.Workers[i].Args...)
+	clone.Orchestration.Workers = append(src.Orchestration.Workers[:0:0], src.Orchestration.Workers...)
+	for i := range clone.Orchestration.Workers {
+		clone.Orchestration.Workers[i].Args = append([]string(nil), src.Orchestration.Workers[i].Args...)
 	}
-	clone.Dispatch.Routes = append(src.Dispatch.Routes[:0:0], src.Dispatch.Routes...)
-	for i := range clone.Dispatch.Routes {
-		clone.Dispatch.Routes[i].Keywords = append([]string(nil), src.Dispatch.Routes[i].Keywords...)
+	clone.Orchestration.Routes = append(src.Orchestration.Routes[:0:0], src.Orchestration.Routes...)
+	for i := range clone.Orchestration.Routes {
+		clone.Orchestration.Routes[i].Keywords = append([]string(nil), src.Orchestration.Routes[i].Keywords...)
 	}
 	return &clone
 }
@@ -328,13 +328,13 @@ func cloneDaemonConfig(src *config.Config) *config.Config {
 	for i := range clone.MCP.Servers {
 		clone.MCP.Servers[i].Args = append([]string(nil), src.MCP.Servers[i].Args...)
 	}
-	clone.Dispatch.Workers = append(src.Dispatch.Workers[:0:0], src.Dispatch.Workers...)
-	for i := range clone.Dispatch.Workers {
-		clone.Dispatch.Workers[i].Args = append([]string(nil), src.Dispatch.Workers[i].Args...)
+	clone.Orchestration.Workers = append(src.Orchestration.Workers[:0:0], src.Orchestration.Workers...)
+	for i := range clone.Orchestration.Workers {
+		clone.Orchestration.Workers[i].Args = append([]string(nil), src.Orchestration.Workers[i].Args...)
 	}
-	clone.Dispatch.Routes = append(src.Dispatch.Routes[:0:0], src.Dispatch.Routes...)
-	for i := range clone.Dispatch.Routes {
-		clone.Dispatch.Routes[i].Keywords = append([]string(nil), src.Dispatch.Routes[i].Keywords...)
+	clone.Orchestration.Routes = append(src.Orchestration.Routes[:0:0], src.Orchestration.Routes...)
+	for i := range clone.Orchestration.Routes {
+		clone.Orchestration.Routes[i].Keywords = append([]string(nil), src.Orchestration.Routes[i].Keywords...)
 	}
 	return &clone
 }

@@ -40,6 +40,24 @@ func (p *AgentPlugin) collectToolsWithResources(cfg *sandbox.Config, resources *
 				Parameters:  parseSchema(tool.Schema),
 				Metadata:    cloneToolMetadata(tool.Metadata),
 				Execute: func(ctx context.Context, args map[string]any) (string, error) {
+					if tool.Handler != nil {
+						params, err := json.Marshal(args)
+						if err != nil {
+							return "", fmt.Errorf("tool %s: encode arguments: %w", tool.Name, err)
+						}
+						result, err := tool.Handler(&model.Context{Ctx: ctx}, params)
+						if err != nil {
+							return "", fmt.Errorf("tool %s: %w", tool.Name, err)
+						}
+						if text, ok := result.(string); ok {
+							return text, nil
+						}
+						encoded, err := json.Marshal(result)
+						if err != nil {
+							return "", fmt.Errorf("tool %s: encode result: %w", tool.Name, err)
+						}
+						return string(encoded), nil
+					}
 					if p.hub == nil || p.hub.Eval == nil {
 						return "", fmt.Errorf("tool %s: plugin evaluation is unavailable", tool.Name)
 					}

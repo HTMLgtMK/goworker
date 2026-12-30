@@ -90,6 +90,23 @@ reviewer:
 	}
 }
 
+func TestOrchestrationConfigRoundTripsThroughRuntime(t *testing.T) {
+	cfg := Default()
+	cfg.Orchestration = runtimeconfig.OrchestrationConfig{
+		DefaultWorker: "worker",
+		Workers:       []runtimeconfig.WorkerConfig{{Name: "worker", Command: "worker"}},
+	}
+
+	runtimeCfg := cfg.ToRuntime()
+	if runtimeCfg.Orchestration.DefaultWorker != "worker" || len(runtimeCfg.Orchestration.Workers) != 1 {
+		t.Fatal("ToRuntime dropped orchestration settings")
+	}
+	cfg.ApplyRuntime(runtimeCfg)
+	if cfg.Orchestration.DefaultWorker != "worker" || len(cfg.Orchestration.Workers) != 1 {
+		t.Fatal("ApplyRuntime dropped orchestration settings")
+	}
+}
+
 func TestLoad_RejectsIncompleteReviewerConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	for _, data := range []string{

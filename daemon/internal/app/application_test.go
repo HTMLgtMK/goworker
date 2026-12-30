@@ -11,6 +11,16 @@ import (
 	acpservice "github.com/tinguo/goworker/daemon/internal/core/service/acp"
 )
 
+func shortConfigDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "gw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // TestNew_InvalidConfig 校验装配失败路径：返回 error（不 panic、不 os.Exit），
 // 且失败分支不产出半成品 Application。
 func TestNew_InvalidConfig(t *testing.T) {
@@ -78,7 +88,7 @@ func TestNew_DefaultConfig(t *testing.T) {
 }
 
 func TestNew_UpdateDaemonConfigPreservesSandboxEnvOverride(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortConfigDir(t)
 	t.Setenv("GOWORKER_CONFIG_DIR", dir)
 	t.Setenv("GOWORKER_SANDBOX_MODE", "strict")
 	configPath := filepath.Join(dir, "config.yaml")
@@ -115,7 +125,7 @@ func TestNew_UpdateDaemonConfigPreservesSandboxEnvOverride(t *testing.T) {
 }
 
 func TestNew_DisabledACPStillInitializesServiceRegistry(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortConfigDir(t)
 	t.Setenv("GOWORKER_CONFIG_DIR", dir)
 	configPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(configPath, []byte("frontend:\n  acp:\n    enabled: false\n"), 0o644); err != nil {
@@ -139,7 +149,7 @@ func TestNew_DisabledACPStillInitializesServiceRegistry(t *testing.T) {
 }
 
 func TestNew_WithACPConnectionUsesConnectionTransport(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortConfigDir(t)
 	t.Setenv("GOWORKER_CONFIG_DIR", dir)
 
 	serverConn, clientConn := net.Pipe()

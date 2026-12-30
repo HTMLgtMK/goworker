@@ -1,7 +1,6 @@
-# Dispatcher 设计：goworker 作为 commit 调度中心
+# Dispatcher 内部 substrate 与 Feature orchestration
 
-> 分支：`research/multi-agent-delegation`（基于 feature/llm-provider）
-> 定位：dispatcher **完全以 plugin 方式接入**，不影响现有 REPL / agent 功能。
+> 本文前 §§1–11 是历史设计记录，不再定义公共任务 API。当前公共模型仅为默认启用的 Feature orchestration：配置使用 `orchestration:`，命令使用 `/orchestration`，无 dispatcher/Feature 开关。`ai-dispatch`、worker ACP substrate、内部存储目录和 `<config-dir>/dispatch/acp.sock` 路径保留。此 socket 不接受独立任务提交。
 
 ## 1. 目标与非目标
 
@@ -311,3 +310,37 @@ Render 输出形态：
 - TUI/Web 前端复用：桥接逻辑在 stdin 前端内，TUI 实现时按同样模式自行桥接
 - 「有任务时 statusbar 是否常驻启动」：目前 Bar.Start 在 /agent 时触发，
   dispatcher 事件到达时 Bar 可能未启动——桥接 listener 需惰性 Start 或丢弃早到事件
+
+## 12. Feature 编排与审查台（当前公共接口）
+
+Feature orchestration is the only public worker orchestration model. It is default-on and has no enable gates. Worker configuration is under `orchestration:`; the old public `dispatch:` configuration is removed. Internal Go module/import paths remain `ai-dispatch`, and the worker ACP socket stays at `<config-dir>/dispatch/acp.sock` without standalone task submission or recovery.
+
+```yaml
+orchestration:
+  workers:
+    - name: local
+      command: claude-agent-acp
+      on_permission: deny
+  default_worker: local
+  max_parallel: 2
+```
+
+The public command is `/orchestration`:
+
+- `/orchestration import <manifest.json|tasks.md> --dry-run` previews; use `--confirm` to import.
+- `/orchestration list` and `/orchestration show <feature_id>` inspect Features and their children.
+- `/orchestration cascade <feature_id> <task_key> --confirm`, `/orchestration detach <feature_id> <task_key> <upstream_key> --confirm`, and `/orchestration finalize <feature_id> --confirm` manage Feature lifecycle.
+- `/orchestration workers` lists configured workers.
+
+There is no `/dispatch` or free-text/`--detach` task submission and no generic task approve/reject/cancel/complete command. Feature actions are scoped by `feature_id + task_key`; the daemon validates every action against `allowed_actions`. Feature children use the existing worker lifecycle and trace. Standalone persisted task/event rows are test data only: they are not migrated, rewritten, deleted, or recovered as standalone work, and no worktree or branch is touched by that policy.
+
+### ACP console contract
+
+- `--console/features` lists Features.
+- `--console/feature <id>` returns the Feature snapshot and its children.
+- `--console/feature-diff <id>` returns the Feature aggregate diff.
+- `--console/orchestration/tasks` returns the task catalog update `goworker_orchestration_task_list`, containing Feature children only and including `feature_id` and `feature_task_key` on each child. It is not a standalone task catalog.
+- `--orchestration/action {JSON}` accepts `{feature_id, action, task_key?, upstream_key?}`. Actions are `approve`, `reject`, `cancel`, `cascade`, `detach`, and `finalize`; authorization remains daemon-owned and Feature-scoped.
+- Read-only task detail and trace remain task-scoped, but accept only tasks owned by a Feature.
+
+The frozen, unimplemented direct-task MCP proposal in [spec 011](../specs/011-dispatcher-mcp/spec.md) is superseded. Do not add a second task submission surface. See the [Feature orchestration specification](../specs/012-feature-orchestrator/spec.md) and [acceptance gates](../specs/012-feature-orchestrator/quickstart.md).

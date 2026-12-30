@@ -4,7 +4,7 @@ A modular REPL agent terminal in Go — plugin-based, middleware-driven, LLM-rea
 
 ## Architecture
 
-Six Go modules in one workspace (`go.work`), layered as an SDK. `ai-core` / `ai-sandbox` / `ai-memory` / `ai-dispatch` are standalone, independently-releasable; `ai-runtime` aggregates core+memory+sandbox into an out-of-the-box agent for external projects; `daemon/` is the agent backend consuming `ai-runtime` — one shared assembly (`internal/app`) behind per-frontend shells (CLI `cmd/goworker`, Android `mobile/` via gobind) and the multi-agent dispatcher host (`internal/plugins/dispatcher`).
+Six Go modules in one workspace (`go.work`), layered as an SDK. `ai-core` / `ai-sandbox` / `ai-memory` / `ai-dispatch` are standalone, independently-releasable; `ai-runtime` aggregates core+memory+sandbox into an out-of-the-box agent for external projects; `daemon/` is the agent backend consuming `ai-runtime` — one shared assembly (`internal/app`) behind per-frontend shells (CLI `cmd/goworker`, Android `mobile/` via gobind) and the Feature orchestration host (`internal/plugins/dispatcher`).
 
 ```
 ai-memory/                     ← standalone: MTM task archive + LTM facts; service storage uses embedded SQLite
@@ -15,28 +15,28 @@ ai-core/                       ← pure engine kernel: spec protocol + ReAct eng
 │  ├── config/                 ← LLMConfig/MemoryConfig + validators (engine needs)
 │  ├── agent/                  ← ReAct loop (zero sandbox/memory deps; emits thinking tokens)
 │  └── middlewares/            ← usage/iteration/compression/memory (MemoryClient as local interface)
-ai-dispatch/                   ← standalone: ACP (Agent Client Protocol) dual-role + commit-dispatcher core, stdlib only
+ai-dispatch/                   ← standalone internal worker execution substrate, stdlib only
 │  ├── protocol/               ← JSON-RPC 2.0 conn + ACP REV_1 types/methods (initialize/session.*/permissions)
-│  ├── task/                   ← Task state machine (code/general) + JSONL snapshot store + event contract
-│  └── dispatch                ← Client (drive worker subprocess) / Server (accept task submissions)
+│  ├── task/                   ← Task state machine + JSONL child-task snapshots + event contract
+│  └── dispatch                ← Client drives worker subprocesses; internal Server supports ACP control
 ai-runtime/                    ← aggregation: out-of-the-box agent for external projects
-│  ├── config/                 ← aggregated Config{LLM,Memory,Sandbox,Session,MCP,Dispatch} + Paths + event contract
+│  ├── config/                 ← aggregated Config{LLM,Memory,Sandbox,Session,MCP,Orchestration} + Paths + event contract
 │  ├── provider/               ← LLM protocol adapters: BaseProvider + openai/ + anthropic/
 │  ├── agent/                  ← agent SDK: Session + SessionDeps + RunRequest/RunCallbacks + DefaultTools
 │  ├── middlewares/            ← HITL middleware (sandbox decision gating)
 │  ├── session/                ← conversation store (checkpoint/rewind)
 │  ├── mcp/ skills/ logger/    ← moved from daemon, reusable
-daemon/                        ← agent backend: engine + plugins + shell per frontend + dispatcher host
+daemon/                        ← agent backend: engine + plugins + shell per frontend + orchestration host
 │  ├── cmd/goworker/           ← CLI 壳：daemon/tui 运行模式 + acp/status/web/service 子命令 + 信号处理
 │  ├── mobile/                 ← Android Agent-only 壳（gobind 入口，ACP Host）
 │  ├── internal/app/           ← 装配层：Application（配置→日志→Engine→RegisterPlugins→StartAll）+ config/
 │  ├── internal/core/          ← engine + model（通用 Plugin/Capability 协议）
 │  ├── internal/plugins/agent/ ← Agent 内置插件（可由 Build Tag 裁剪）
-│  ├── internal/plugins/dispatcher/ ← Dispatcher 内置插件（可由 Build Tag 裁剪）
+│  ├── internal/plugins/dispatcher/ ← Feature orchestration plugin (internal package path; build-time optional)
 │  └── internal/cli/           ← stdin REPL + statusbar (subscribes ai-runtime events); external editors connect via the app ACP service (frontend/acp.sock)
 docs/architecture.md           ← detailed architecture doc
 docs/main-flow-use-case.md    ← end-to-end user journey across Goworker capabilities
-docs/dispatcher.md             ← dispatcher design (ACP dual-role, worktree isolation, HITL merge)
+docs/dispatcher.md             ← Feature orchestration and internal worker ACP substrate
 docs/vscode-acp-integration.md ← VS Code 扩展接入对接（frontend/acp.sock、能力协商）
 daemon/mobile/PROTOCOL.md      ← ACP 客户端协议契约（能力协商、session 面、x-device 设备能力扩展）
 ```
@@ -56,8 +56,26 @@ daemon ──→ ai-runtime ──→ ai-core ──→ (zero goworker deps)
 - **Middleware** — onion model middleware chain wrapping every command execution.
 - **Command** — slash commands like `/help`, `/agent`, `/model`.
 - **ReAct Agent** — Think→Act→Observe loop with multi-provider LLM (OpenAI-compatible / Anthropic Messages) + tool calling; thinking tokens stream end-to-end.
-- **Dispatcher** — commit-dispatching center as a plugin: accepts tasks (REPL `/dispatch` or external ACP clients), drives worker agents (Claude Code / Codex / ZCode) over ACP in isolated git worktrees, gates every merge behind human review.
-- **ACP dual role** — goworker speaks the Agent Client Protocol on both sides: as Client it spawns worker agents; as Agent it serves the main conversation to external editors over `<config-dir>/frontend/acp.sock` (same service Android connects to in-process), accepts task submissions (`<config-dir>/dispatch/acp.sock`), and exposes itself as a worker via `goworker acp`. Client-facing protocol contract: [`daemon/mobile/PROTOCOL.md`](daemon/mobile/PROTOCOL.md).
+- **Worker substrate** — the internal `ai-dispatch` module provides ACP worker execution and task persistence for Feature orchestration. Public task submission and lifecycle management are Feature-scoped through `/orchestration`; generic task commands are not exposed.
+- **ACP dual role** — goworker speaks the Agent Client Protocol on both sides: as Client it spawns worker agents; as Agent it serves the main conversation to external editors over `<config-dir>/frontend/acp.sock` and exposes itself as a worker via `goworker acp`. Feature orchestration's internal ACP endpoint remains `<config-dir>/dispatch/acp.sock`; it is not a public standalone task submission API. Client-facing protocol contract: [`daemon/mobile/PROTOCOL.md`](daemon/mobile/PROTOCOL.md).
+
+### Feature orchestration
+
+Feature orchestration is the public worker workflow. It groups dependent worker tasks into a reviewable Feature; there is no standalone task submission surface or enable gate. Configure workers under `orchestration`:
+
+```yaml
+orchestration:
+  workers:
+    - name: local
+      command: claude-agent-acp
+      on_permission: deny
+  default_worker: local
+  max_parallel: 2
+```
+
+Use `/orchestration import <manifest.json> --dry-run`, inspect the preview, then confirm with `--confirm`. The manifest has a `title` and `tasks`; each task has a unique `key`, `title`, optional `worker`, `kind` (`code` or `general`), and optional `depends_on` keys. `/orchestration list`, `/orchestration show <feature_id>`, `/orchestration cascade`, `/orchestration detach`, and `/orchestration finalize` manage Features; `/orchestration workers` lists workers. Code children use isolated Git worktrees; general children do not.
+
+Actions are scoped by `feature_id` and `task_key`, and the daemon's `allowed_actions` is authoritative. The Web and VS Code Feature Review Console share the same Feature snapshot. See the [orchestration guide](docs/dispatcher.md#12-feature-编排与审查台) and [acceptance gates](specs/012-feature-orchestrator/quickstart.md).
 
 ### Agent Plugin
 
@@ -259,13 +277,7 @@ command text or external tool arguments, so treat remote review as data outbound
 `max_output_bytes` is checked after the provider returns and does not cap response
 transfer size.
 
-Dispatcher (`docs/dispatcher.md`, `dispatch.enabled: true` in config.yaml):
-- `/dispatch <prompt>` — queue a task: git repo → code task (mandatory worktree isolation, commits collected via `BaseCommit..HEAD`); otherwise general task (no git needed)
-- `/dispatch @claude <prompt>` — target a specific worker; `ls/show/approve/complete/reject/cancel` manage the lifecycle
-- Workers are ACP subprocesses (`dispatch.workers`): Claude Code via `claude-agent-acp`, Codex via `codex-acp`, ZCode via `goworker acp`
-- Every merge waits for human review (`approve` = ff-only merge attempt; conflicts → manual merge + `complete`); decisions land in `audit/dispatch.jsonl`
-- External ACP clients submit tasks to `<config-dir>/dispatch/acp.sock`; progress streams back as `session/update`
-- Status bar shows live task state (`dispatch 2 run !1 review · summary`)
+Feature orchestration uses the internal `dispatch` storage directory, but public task creation and management are Feature-only. The internal endpoint at `<config-dir>/dispatch/acp.sock` remains part of the worker ACP substrate and does not accept standalone task submissions.
 
 Config: YAML at `~/.config/goworker/config.yaml` (`GOWORKER_CONFIG_DIR` relocates the whole runtime dir — one dir per instance when running multiple goworkers).
 
@@ -368,8 +380,7 @@ frontend:
     workspace: ""      # 空 = 从 entry 派生（apps/web-host 布局命中时）
 ```
 
-多运行时：`GOWORKER_CONFIG_DIR=<dir>` 隔离每个实例的 config/sessions/memory/dispatch 与 acp.sock，
-dispatcher 在 `<dir>/dispatch/acp.sock` 接受外部 ACP 任务提交（见 docs/dispatcher.md）。
+Multiple profiles keep their internal worker ACP state under each config directory's `dispatch/` path. The endpoint `<dir>/dispatch/acp.sock` is internal worker substrate only, not a general task-ingress API.
 
 Build with the version stamped in:
 

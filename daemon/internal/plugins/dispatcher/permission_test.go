@@ -76,7 +76,7 @@ func TestAskPermissionPolicy_PreservesWorkerInput(t *testing.T) {
 		received <- req
 		return protocol.SelectedPermissionOutcome("allow_once"), nil
 	})
-	p.addACPRoute("task_precision", acpRoute{server: observer, sessionID: "observer-session"})
+	p.addLiveRoute("task_precision", acpRoute{server: observer, sessionID: "observer-session"})
 
 	workerEnd, clientEnd := net.Pipe()
 	client, err := aiacp.NewClient("worker", clientEnd, nil)
@@ -116,7 +116,7 @@ func TestAskPermissionPolicy_ForwardsUserChoice(t *testing.T) {
 	server := newACPPeer(t, func(protocol.PermissionRequest) (any, error) {
 		return protocol.SelectedPermissionOutcome("allow_once"), nil
 	})
-	p.addACPRoute("task_ask", acpRoute{server: server, sessionID: "sess-1"})
+	p.addLiveRoute("task_ask", acpRoute{server: server, sessionID: "sess-1"})
 
 	optionID, err := p.askPermissionPolicy("task_ask")(context.Background(), testPermissionRequest())
 
@@ -139,7 +139,7 @@ func TestAskPermissionPolicy_ForwardsAllowAlwaysChoice(t *testing.T) {
 		}
 		return protocol.SelectedPermissionOutcome("unknown"), nil
 	})
-	p.addACPRoute("task_always", acpRoute{server: server, sessionID: "sess-1"})
+	p.addLiveRoute("task_always", acpRoute{server: server, sessionID: "sess-1"})
 
 	req := testPermissionRequest()
 	req.Options = append(req.Options, protocol.PermissionOption{
@@ -161,7 +161,7 @@ func TestAskPermissionPolicy_EmptyAnswerDenies(t *testing.T) {
 	server := newACPPeer(t, func(protocol.PermissionRequest) (any, error) {
 		return protocol.SelectedPermissionOutcome(""), nil
 	})
-	p.addACPRoute("task_empty", acpRoute{server: server, sessionID: "sess-1"})
+	p.addLiveRoute("task_empty", acpRoute{server: server, sessionID: "sess-1"})
 
 	if _, err := p.askPermissionPolicy("task_empty")(context.Background(), testPermissionRequest()); err == nil {
 		t.Fatal("空应答应报错拒绝")
@@ -260,8 +260,8 @@ func TestAskPermissionPolicy_FirstAnswerWins(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		return protocol.SelectedPermissionOutcome("reject_once"), nil
 	})
-	p.addACPRoute("task_race", acpRoute{server: first, sessionID: "sess-1"})
-	p.addACPRoute("task_race", acpRoute{server: second, sessionID: "sess-2"})
+	p.addLiveRoute("task_race", acpRoute{server: first, sessionID: "sess-1"})
+	p.addLiveRoute("task_race", acpRoute{server: second, sessionID: "sess-2"})
 
 	optionID, err := p.askPermissionPolicy("task_race")(context.Background(), testPermissionRequest())
 
@@ -276,7 +276,7 @@ func TestAskPermissionPolicy_FirstAnswerWins(t *testing.T) {
 // ask 需要任务身份定位订阅者；无 taskID 时退化为默认拒绝（runOptions 不装策略）。
 func TestRunOptions_AskWithoutTaskIDFallsBackToDeny(t *testing.T) {
 	p, _ := newTestPlugin(t)
-	p.cfg.Dispatch.Workers = []runtimeconfig.WorkerConfig{{Name: "fake", Command: "fake", OnPermission: "ask"}}
+	p.cfg.Orchestration.Workers = []runtimeconfig.WorkerConfig{{Name: "fake", Command: "fake", OnPermission: "ask"}}
 
 	if opts := p.runOptions("fake", "", context.Background()); len(opts) != 0 {
 		t.Errorf("opts = %d, want 0（无 taskID 时不装策略 = 拒绝）", len(opts))

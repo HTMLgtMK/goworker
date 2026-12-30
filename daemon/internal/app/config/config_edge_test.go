@@ -82,14 +82,14 @@ func TestSandboxRuntimeConversions(t *testing.T) {
 	runtimeCfg.Memory.Dir = "/runtime/memory"
 	runtimeCfg.Session.Dir = "/runtime/sessions"
 	runtimeCfg.MCP.Servers = []runtimeconfig.MCPServer{{Name: "fs", Command: "fs-server"}}
-	runtimeCfg.Dispatch = runtimeconfig.DispatchConfig{Enabled: true, DefaultWorker: "worker"}
+	runtimeCfg.Orchestration = runtimeconfig.OrchestrationConfig{DefaultWorker: "worker"}
 	cfg.ApplyRuntime(runtimeCfg)
 
 	if !reflect.DeepEqual(cfg.Sandbox, parsed) {
 		t.Errorf("ApplyRuntime sandbox = %+v, want %+v", cfg.Sandbox, parsed)
 	}
 	if cfg.LLM.Providers["openai"].Endpoint != "https://api.example.test/v1" || cfg.Memory.Dir != "/runtime/memory" ||
-		cfg.Session.Dir != "/runtime/sessions" || len(cfg.MCP.Servers) != 1 || !cfg.Dispatch.Enabled {
+		cfg.Session.Dir != "/runtime/sessions" || len(cfg.MCP.Servers) != 1 || cfg.Orchestration.DefaultWorker != "worker" {
 		t.Errorf("ApplyRuntime did not copy runtime fields: %+v", cfg)
 	}
 }
@@ -224,7 +224,7 @@ func TestLoadFallbackAndErrorPaths(t *testing.T) {
 	}{
 		{name: "invalid yaml", data: "llm: [unterminated"},
 		{name: "invalid llm", data: "llm:\n  current: {provider: absent, model: none}\n"},
-		{name: "invalid dispatch", data: "dispatch:\n  enabled: true\n"},
+		{name: "invalid orchestration", data: "orchestration:\n  max_parallel: -1\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")

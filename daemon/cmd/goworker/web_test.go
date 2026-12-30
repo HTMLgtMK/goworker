@@ -33,7 +33,7 @@ func TestResolveWebSettingsPrecedence(t *testing.T) {
 	if err := os.MkdirAll(configDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfgYAML := "frontend:\n  web:\n    entry: " + configEntry + "\n    port: 6001\n    host: 127.0.0.1\n    workspace: /from/config\ndispatch:\n  enabled: true\n  workers:\n    - name: fixture\n      command: worker\n  default_worker: fixture\n"
+	cfgYAML := "frontend:\n  web:\n    entry: " + configEntry + "\n    port: 6001\n    host: 127.0.0.1\n    workspace: /from/config\norchestration:\n  workers:\n    - name: fixture\n      command: worker\n  default_worker: fixture\n"
 	if err := os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestResolveWebSettingsPrecedence(t *testing.T) {
 	if s.EntrySource != "config" {
 		t.Errorf("EntrySource = %q, want config", s.EntrySource)
 	}
-	if !s.DispatchEnabled {
+	if s.OrchestrationSocket == "" {
 		t.Error("DispatchEnabled = false, want true from config.yaml")
 	}
 }
@@ -104,7 +104,7 @@ func TestResolveWebSettingsAutoDetect(t *testing.T) {
 	if s.Port != "5177" || s.Host != "127.0.0.1" {
 		t.Errorf("默认端口/主机失效: %+v", s)
 	}
-	if s.DispatchEnabled {
+	if s.OrchestrationSocket == "" {
 		t.Error("DispatchEnabled = true without config, want default false")
 	}
 }
@@ -143,22 +143,17 @@ func TestWebChildEnvOverridesHostEnv(t *testing.T) {
 	}
 }
 
-func TestWebChildEnvPassesDispatchEnabled(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		env := webChildEnv(webSettings{DispatchEnabled: enabled})
-		values := map[string][]string{}
-		for _, kv := range env {
-			if i := strings.IndexByte(kv, '='); i > 0 {
-				values[kv[:i]] = append(values[kv[:i]], kv[i+1:])
-			}
+func TestWebChildEnvPassesOrchestrationSocket(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "dispatch", "acp.sock")
+	env := webChildEnv(webSettings{OrchestrationSocket: socket})
+	values := map[string][]string{}
+	for _, kv := range env {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			values[kv[:i]] = append(values[kv[:i]], kv[i+1:])
 		}
-		want := "false"
-		if enabled {
-			want = "true"
-		}
-		if got := values["GOWORKER_DISPATCH_ENABLED"]; len(got) != 1 || got[0] != want {
-			t.Errorf("dispatch enabled=%t: env value = %v, want exactly [%q]", enabled, got, want)
-		}
+	}
+	if got := values["GOWORKER_ORCHESTRATION_SOCKET"]; len(got) != 1 || got[0] != socket {
+		t.Errorf("orchestration socket env = %v, want exactly [%q]", got, socket)
 	}
 }
 

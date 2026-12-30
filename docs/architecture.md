@@ -15,12 +15,12 @@ ai-dispatch/                    [module github.com/tinguo/goworker/ai-dispatch] 
   protocol/         # ACP wire 层：JSON-RPC 2.0 双端 Conn + REV_1 类型与方法
   task/             # Task 状态机（code/general）+ JSONL 快照 store + 事件契约（task_status/task_progress）
   client.go         # ACP Client 角色：spawn worker 子进程、驱动任务回合、权限反向应答
-  server.go         # ACP Agent 角色：接受任务提交、Reporter 进度流、session/cancel、SessionAware(cwd)
+  server.go         # ACP 协议与 session/cancel、Reporter 进度流
   orchestrator.go   # 派发编排：prepare（worktree/BaseCommit）→ spawn → prompt → 收集 commits → awaiting_review
   workspace.go      # git 操作：DetectGit / HeadCommit / AddWorktree / RemoveWorktree / CollectCommits
 
 ai-runtime/                     [module github.com/tinguo/goworker/ai-runtime] 聚合层
-  config/           # LLM/Memory/Sandbox/Session/MCP/Dispatch 配置 + Paths + 事件契约
+  config/           # LLM/Memory/Sandbox/Session/MCP/Orchestration 配置 + Paths + 事件契约
   provider/         # LLM 协议适配层：BaseProvider + openai/ + anthropic/（thinking 归一化与 Custom 回放）
   hitl/             # HITL 协议与 DecisionProvider
   agent/            # agent SDK：Session + SessionDeps + RunRequest/RunCallbacks + DefaultTools
@@ -29,7 +29,7 @@ ai-runtime/                     [module github.com/tinguo/goworker/ai-runtime] �
   session/          # 会话持久化 store（checkpoint/rewind/compact）
   mcp/ skills/ logger/ fakeserver/
 
-daemon/                         [module github.com/tinguo/goworker/daemon] agent 后端 + 前端壳 + dispatcher 宿主
+daemon/                         [module github.com/tinguo/goworker/daemon] agent 后端 + 前端壳 + orchestration 宿主
   cmd/goworker/main.go          # CLI 壳：app.New 装配 + `acp` worker 模式 + stdin 前端 + OS 信号
   mobile/                       # Android Agent-only 壳（gobind Host + ACP 管道桥）
   internal/app/                 # 装配层：Application（配置→日志→Engine→RegisterPlugins→StartAll→Stop）
@@ -38,7 +38,7 @@ daemon/                         [module github.com/tinguo/goworker/daemon] agent
   internal/core/model/          # 通用插件/能力/命令/前端上下文协议
   internal/core/acpworker/      # 轻量 ACP worker 与设备 Tool relay（不实例化内置插件）
   internal/plugins/agent/       # /agent 插件：Session 装配、命令注册、生命周期
-  internal/plugins/dispatcher/  # dispatcher 插件：/dispatch /workers、ACP ingress、HITL 审批
+  internal/plugins/dispatcher/  # orchestration 插件：Feature 命令、ACP console、worker 生命周期
   internal/cli/                 # stdin REPL + statusbar（addon 订阅 ai-runtime 事件）；外部编辑器经 internal/core/service/acp 的 frontend/acp.sock 接入
 ```
 
@@ -62,11 +62,11 @@ daemon ──→ ai-runtime ──→ ai-core ──→ (zero goworker deps)
 ```
 
 - ai-core/agent 与 ai-memory、ai-sandbox、ai-runtime 零耦合：DefaultTools 在 ai-runtime/agent，MemoryClient 为 runtime 本地接口 + ai-runtime adapter。
-- 配置不跨层上溯：LLM/Memory/Sandbox/Session/MCP/Dispatch 在 ai-runtime/config；daemon 负责 YAML 兼容（risky_patterns 双格式）与本机路径派生。
+- 配置不跨层上溯：LLM/Memory/Sandbox/Session/MCP/Orchestration 在 ai-runtime/config；daemon 负责 YAML 兼容（risky_patterns 双格式）与本机路径派生。
 - 事件契约倒置：ai-runtime/config 定义 EventUsage/EventIteration + UsageEvent；ai-dispatch/task 定义 EventTaskStatus/EventTaskProgress（契约跟 Task 类型走）。前端 addon 订阅渲染，statusbar 不进 SDK。
-- 事件桥接分两路：/agent 走命令 Context 注入的 ctx.Publish（随命令生命周期）；dispatcher 任务跑后台 goroutine，经 hub.Notify → Engine.AddEventListener → 前端桥接（常驻，零协议改动）。
+- 事件桥接分两路：/agent 走命令 Context 注入的 ctx.Publish（随命令生命周期）；Feature 子任务经 ACP worker 执行，状态与进度通过 hub.Notify → Engine.AddEventListener → 前端桥接（常驻，零协议改动）。
 - SDK/插件边界：ai-runtime/agent 是纯 Session SDK（零宿主协议依赖），model.Plugin 适配器在 daemon/internal/plugins/agent；宿主换协议（HTTP/MCP/mobile 等）只需重写 adapter，SDK 不动。ACP worker 模式（`goworker acp`）由 daemon/internal/core/acpworker 独立装配 runtime Session，不实例化 Engine 或内置插件。
-- dispatcher 隔离：ai-dispatch 是独立模块（stdlib only），双角色（Client 驱动 worker / Server 接受提交）由 daemon/internal/plugins/dispatcher 插件装配；构建期可用 GOWORKER_NO_PLUGINS 裁剪，运行期 dispatch.enabled 把门；code 任务强制 worktree 隔离，合并必须 HITL（设计见 docs/dispatcher.md）。
+- orchestration 执行底座：ai-dispatch 是独立模块（stdlib only），ACP Client 驱动 worker；daemon/internal/plugins/dispatcher 负责 Feature 生命周期、worker 调度与 Feature console。Orchestration 默认注册，没有 runtime enable gate；Feature 子任务依赖 worktree 隔离和人工审批（设计见 docs/dispatcher.md）。
 
 ---
 

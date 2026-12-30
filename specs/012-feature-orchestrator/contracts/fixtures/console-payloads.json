@@ -1,0 +1,148 @@
+{
+  "feature_list": {
+    "sessionUpdate": "goworker_feature_list",
+    "version": 1,
+    "features": [
+      {
+        "id": "feat_9f31",
+        "title": "Dispatcher MCP 接入",
+        "status": "running",
+        "counts": {
+          "done": 2,
+          "review": 1,
+          "running": 1,
+          "pending": 3,
+          "failed": 0,
+          "rejected": 0,
+          "cancelled": 0,
+          "total": 7
+        },
+        "updated_at": "2026-12-22T12:00:00Z"
+      }
+    ]
+  },
+  "feature_console": {
+    "sessionUpdate": "goworker_feature_console",
+    "version": 1,
+    "feature": {
+      "id": "feat_9f31",
+      "title": "Dispatcher MCP 接入",
+      "source": "specs/011-dispatcher-mcp/tasks.md",
+      "status": "running",
+      "counts": {
+        "done": 2,
+        "review": 1,
+        "running": 1,
+        "pending": 3,
+        "failed": 0,
+        "rejected": 0,
+        "cancelled": 0,
+        "total": 7
+      },
+      "tasks": [
+        {
+          "key": "T001",
+          "task_id": "task_1001",
+          "title": "协议夹具与互操作 spike",
+          "status": "done",
+          "worker": "claude",
+          "kind": "code",
+          "depends_on": [],
+          "commits": ["71ab9c0 feat: protocol fixtures"],
+          "diff_stat": "4 files changed, 210 insertions(+), 4 deletions(-)",
+          "blocked_reason": ""
+        },
+        {
+          "key": "T002",
+          "task_id": "task_1002",
+          "title": "会话创建与统一身份",
+          "status": "done",
+          "worker": "claude",
+          "kind": "code",
+          "depends_on": ["T001"],
+          "commits": ["1af201d feat: shared session identity"],
+          "diff_stat": "3 files changed, 98 insertions(+), 2 deletions(-)",
+          "blocked_reason": ""
+        },
+        {
+          "key": "T003",
+          "task_id": "task_1003",
+          "title": "角色授权与配置开关",
+          "status": "awaiting_review",
+          "worker": "codex",
+          "kind": "code",
+          "depends_on": ["T002"],
+          "commits": ["c8f21a4 service: roles", "3fe190b config: dispatch flags"],
+          "diff_stat": "7 files changed, 176 insertions(+), 8 deletions(-)",
+          "blocked_reason": ""
+        },
+        {
+          "key": "T004",
+          "task_id": "task_1004",
+          "title": "MCP server 端点与工具注册",
+          "status": "working",
+          "worker": "claude",
+          "kind": "code",
+          "depends_on": ["T001"],
+          "commits": [],
+          "diff_stat": "",
+          "blocked_reason": ""
+        },
+        {
+          "key": "T005",
+          "task_id": "task_1005",
+          "title": "目录与筛选查询",
+          "status": "queued",
+          "worker": "codex",
+          "kind": "code",
+          "depends_on": ["T002", "T003"],
+          "commits": [],
+          "diff_stat": "",
+          "blocked_reason": "等待 T003"
+        },
+        {
+          "key": "T006",
+          "task_id": "task_1006",
+          "title": "trace 续接与分页",
+          "status": "queued",
+          "worker": "codex",
+          "kind": "code",
+          "depends_on": ["T004"],
+          "commits": [],
+          "diff_stat": "",
+          "blocked_reason": "等待 T004"
+        },
+        {
+          "key": "T007",
+          "task_id": "task_1007",
+          "title": "权限仲裁与过期",
+          "status": "queued",
+          "worker": "codex",
+          "kind": "general",
+          "depends_on": ["T003", "T006"],
+          "commits": [],
+          "diff_stat": "",
+          "blocked_reason": "等待 T003、T006"
+        }
+      ],
+      "dag": [
+        ["T001", "T004"],
+        ["T002", "T003"],
+        ["T002", "T005"],
+        ["T003", "T005"],
+        ["T003", "T007"],
+        ["T004", "T006"],
+        ["T006", "T007"]
+      ],
+      "allowed_actions": ["approve", "reject", "cancel", "cascade", "detach"],
+      "finalize": {"ready": false, "status": "pending"}
+    }
+  },
+  "feature_diff": {
+    "sessionUpdate": "goworker_feature_diff",
+    "version": 1,
+    "state": "pending",
+    "modules": [],
+    "reason": "feature has active tasks"
+  }
+}

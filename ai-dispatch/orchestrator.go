@@ -76,7 +76,7 @@ func (o *Orchestrator) Run(ctx context.Context, t *task.Task, spec WorkerSpec, o
 			return Outcome{}, err
 		}
 		if err := o.prepare(ctx, t); err != nil {
-			return Outcome{}, o.fail(ctx, t, err)
+			return Outcome{}, o.failOrCancel(ctx, t, err)
 		}
 		if err := o.save(t); err != nil {
 			return Outcome{}, o.fail(ctx, t, err)
@@ -93,7 +93,7 @@ func (o *Orchestrator) Run(ctx context.Context, t *task.Task, spec WorkerSpec, o
 
 	client, err := o.startWorker(ctx, spec)
 	if err != nil {
-		return Outcome{}, o.fail(ctx, t, err)
+		return Outcome{}, o.failOrCancel(ctx, t, err)
 	}
 	defer func() {
 		// processConn.Close 在 worker 卡死时会 5s 强杀并返回诊断错误 ——
@@ -105,7 +105,7 @@ func (o *Orchestrator) Run(ctx context.Context, t *task.Task, spec WorkerSpec, o
 
 	init, err := client.Initialize(ctx)
 	if err != nil {
-		return Outcome{}, o.fail(ctx, t, fmt.Errorf("initialize worker %q: %w", spec.Name, err))
+		return Outcome{}, o.failOrCancel(ctx, t, fmt.Errorf("initialize worker %q: %w", spec.Name, err))
 	}
 	cwd := t.Worktree
 	if cwd == "" {
@@ -113,7 +113,7 @@ func (o *Orchestrator) Run(ctx context.Context, t *task.Task, spec WorkerSpec, o
 	}
 	sessionID, err := o.establishSession(ctx, client, init, t, cwd, resuming)
 	if err != nil {
-		return Outcome{}, o.fail(ctx, t, err)
+		return Outcome{}, o.failOrCancel(ctx, t, err)
 	}
 
 	if t.Status != task.StatusWorking {
@@ -271,6 +271,15 @@ func (o *Orchestrator) cancelInto(ctx context.Context, t *task.Task, cause error
 	}
 	_ = o.save(t)
 	o.cleanupCodeWorkspace(ctx, t)
+}
+
+func (o *Orchestrator) failOrCancel(ctx context.Context, t *task.Task, cause error) error {
+	if ctx.Err() != nil {
+		err := ctx.Err()
+		o.cancelInto(ctx, t, err)
+		return err
+	}
+	return o.fail(ctx, t, cause)
 }
 
 // fail 把任务落 failed 并清理 code 任务的 worktree；已在终态则只保快照。

@@ -1,12 +1,14 @@
 package dispatcher
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,22 +24,30 @@ const maxFeatureManifestBytes = 1 << 20
 func (p *DispatcherPlugin) handleFeature(ctx *model.Context) error {
 	args := ctx.Args
 	if len(args) == 0 || args[0] == "help" {
-		ctx.Writer("用法:\n  /feature import <manifest.json|tasks.md> [--dry-run] [--confirm] [--request-key <key>]\n  /feature ls\n  /feature show <feature_id>\n  /feature cascade <feature_id> <task_key> [--confirm]\n  /feature detach <feature_id> <task_key> <upstream_key> [--confirm]\n")
+		ctx.Writer("用法:\n  /orchestration import <manifest.json|tasks.md> [--dry-run] [--confirm] [--request-key <key>]\n  /orchestration ls\n  /orchestration show <feature_id>\n  /orchestration workers\n  /orchestration finalize <feature_id> [--confirm]\n  /orchestration cascade <feature_id> <task_key> [--confirm]\n  /orchestration detach <feature_id> <task_key> <upstream_key> [--confirm]\n")
 		return nil
 	}
 	switch args[0] {
+	case "workers":
+		if len(args) != 1 {
+			ctx.Writer("用法: /orchestration workers\\n")
+			return nil
+		}
+		return p.handleWorkers(ctx)
 	case "import":
 		return p.handleFeatureImport(ctx, args[1:])
 	case "ls":
 		return p.handleFeatureList(ctx, args[1:])
 	case "show":
 		return p.handleFeatureShow(ctx, args[1:])
+	case "finalize":
+		return p.handleFeatureFinalize(ctx, args[1:])
 	case "cascade":
 		return p.handleFeatureCascade(ctx, args[1:])
 	case "detach":
 		return p.handleFeatureDetach(ctx, args[1:])
 	default:
-		ctx.Writer("未知子命令；使用 /feature help 查看用法。\n")
+		ctx.Writer("未知子命令；使用 /orchestration help 查看用法。\n")
 		return nil
 	}
 }
@@ -58,7 +68,7 @@ func (p *DispatcherPlugin) handleFeatureImport(ctx *model.Context, args []string
 	}
 	manifest, err = dispatch.ValidateManifest(manifest, dispatch.ManifestOptions{
 		WorkerAllowed: func(name string) bool {
-			_, ok := p.cfg.Dispatch.Worker(name)
+			_, ok := p.cfg.Orchestration.Worker(name)
 			return ok
 		},
 	})
@@ -97,7 +107,7 @@ func (p *DispatcherPlugin) handleFeatureImport(ctx *model.Context, args []string
 
 func parseFeatureImportArgs(args []string) (path string, confirm bool, requestKey string, err error) {
 	if len(args) == 0 {
-		return "", false, "", fmt.Errorf("用法: /feature import <manifest.json|tasks.md> [--dry-run] [--confirm] [--request-key <key>]")
+		return "", false, "", fmt.Errorf("用法: /orchestration import <manifest.json|tasks.md> [--dry-run] [--confirm] [--request-key <key>]")
 	}
 	path = args[0]
 	for i := 1; i < len(args); i++ {
@@ -299,9 +309,28 @@ func (p *DispatcherPlugin) tasksForFeature(feature task.Feature) []task.Task {
 	return out
 }
 
+func (p *DispatcherPlugin) featureTaskOwned(child task.Task) bool {
+	if child.FeatureID == "" || child.Key == "" {
+		return false
+	}
+	feature, ok := p.featureStore.Get(child.FeatureID)
+	return ok && feature.Tasks[child.Key] == child.ID
+}
+
+func truncate(value string, maxRunes int) string {
+	runes := []rune(value)
+	if len(runes) <= maxRunes {
+		return value
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
 func (p *DispatcherPlugin) handleFeatureList(ctx *model.Context, args []string) error {
 	if len(args) != 0 {
-		ctx.Writer("用法: /feature ls\n")
+		ctx.Writer("用法: /orchestration ls\n")
 		return nil
 	}
 	features := p.featureStore.List()
@@ -321,7 +350,7 @@ func (p *DispatcherPlugin) handleFeatureList(ctx *model.Context, args []string) 
 
 func (p *DispatcherPlugin) handleFeatureShow(ctx *model.Context, args []string) error {
 	if len(args) != 1 {
-		ctx.Writer("用法: /feature show <feature_id>\n")
+		ctx.Writer("用法: /orchestration show <feature_id>\n")
 		return nil
 	}
 	feature, ok := p.featureStore.Get(args[0])
@@ -349,9 +378,226 @@ func (p *DispatcherPlugin) handleFeatureShow(ctx *model.Context, args []string) 
 	return nil
 }
 
+func (p *DispatcherPlugin) handleFeatureFinalize(ctx *model.Context, args []string) error {
+	if len(args) < 1 || len(args) > 2 || (len(args) == 2 && args[1] != "--confirm") {
+		ctx.Writer("用法: /orchestration finalize <feature_id> [--confirm]\n")
+		return nil
+	}
+	feature, ok := p.featureStore.Get(args[0])
+	if !ok {
+		ctx.Writer(fmt.Sprintf("✘ Feature %s 不存在\n", args[0]))
+		return nil
+	}
+	confirm := len(args) == 2
+	tasks := p.tasksForFeature(feature)
+	wasFinalized := feature.Finalize != nil
+	if !featureTaskSetComplete(feature, tasks) {
+		ctx.Writer("✘ feature task set 未完整恢复，不能收尾\n")
+		return nil
+	}
+	if feature.Finalize == nil {
+		if len(tasks) == 0 {
+			ctx.Writer("✘ feature 没有任务，不能收尾\n")
+			return nil
+		}
+		for _, child := range tasks {
+			if !child.Status.Terminal() {
+				ctx.Writer(fmt.Sprintf("收尾门未开启：任务 %s 仍处于 %s（需要全部到达终态）\n", child.Key, child.Status))
+				return nil
+			}
+		}
+		modules, aggregate, err := aggregateFeatureDiff(ctx.Ctx, tasks)
+		if err != nil {
+			ctx.Writer(fmt.Sprintf("✘ 聚合 diff 失败：%v\n", err))
+			return nil
+		}
+		status := featureFinalizeStatus(tasks)
+		ctx.Writer(fmt.Sprintf("收尾预览：%s · %s\n%s", feature.ID, status, formatFeatureDiff(modules, aggregate)))
+		if !confirm {
+			ctx.Writer("确认收尾请附加 --confirm。\n")
+			return nil
+		}
+		feature.Finalize = &task.FeatureFinalize{
+			Actor: ctx.Session.Username, Status: status, AggregateStat: aggregate, At: time.Now().UTC(),
+		}
+		if err := p.featureStore.Update(&feature); err != nil {
+			ctx.Writer(fmt.Sprintf("✘ 保存收尾结果失败：%v\n", err))
+			return nil
+		}
+	}
+	if !confirm {
+		ctx.Writer(fmt.Sprintf("Feature %s 已判定为 %s；待清理 %d 项。重试请附加 --confirm。\n",
+			feature.ID, feature.Finalize.Status, len(feature.Finalize.PendingCleanup)))
+		return nil
+	}
+	cleanupErr := p.retryFeatureCleanup(ctx.Ctx, &feature)
+	cleanupStatus := "cleaned"
+	if cleanupErr != nil {
+		cleanupStatus = "pending"
+	}
+	attempt := "initial"
+	if wasFinalized {
+		attempt = "retry"
+	}
+	p.audit("feature_finalize", feature.ID, fmt.Sprintf("%s attempt=%s cleanup=%s pending=%d",
+		feature.Finalize.Status, attempt, cleanupStatus, len(feature.Finalize.PendingCleanup)))
+	if cleanupErr != nil {
+		ctx.Writer(fmt.Sprintf("✘ 收尾已记录，cleanup 仍待重试：%v\n", cleanupErr))
+		return nil
+	}
+	ctx.Writer(fmt.Sprintf("✔ Feature %s 收尾为 %s；cleanup=%t\n", feature.ID, feature.Finalize.Status, feature.Finalize.Cleaned))
+	return nil
+}
+
+type featureDiffModule struct {
+	Name     string `json:"name"`
+	DiffStat string `json:"diff_stat"`
+}
+
+func featureTaskSetComplete(feature task.Feature, tasks []task.Task) bool {
+	if feature.ImportState != "complete" || len(tasks) != len(feature.Keys) {
+		return false
+	}
+	byID := make(map[string]task.Task, len(tasks))
+	for _, child := range tasks {
+		byID[child.ID] = child
+	}
+	for _, key := range feature.Keys {
+		child, ok := byID[feature.Tasks[key]]
+		if !ok || child.FeatureID != feature.ID || child.Key != key {
+			return false
+		}
+	}
+	return true
+}
+
+func featureFinalizeStatus(tasks []task.Task) string {
+	for _, child := range tasks {
+		if child.Status != task.StatusDone {
+			return "closed_partial"
+		}
+	}
+	return "done"
+}
+
+func aggregateFeatureDiff(ctx context.Context, tasks []task.Task) ([]featureDiffModule, string, error) {
+	bases := make(map[string][]string)
+	for _, child := range tasks {
+		if child.Kind != task.KindCode || child.Repo == "" || child.BaseCommit == "" {
+			continue
+		}
+		bases[child.Repo] = append(bases[child.Repo], child.BaseCommit)
+	}
+	repos := make([]string, 0, len(bases))
+	for repo := range bases {
+		repos = append(repos, repo)
+	}
+	sort.Strings(repos)
+	modules := make([]featureDiffModule, 0, len(repos))
+	stats := make([]string, 0, len(repos))
+	for _, repo := range repos {
+		base, err := earliestFeatureBase(ctx, repo, bases[repo])
+		if err != nil {
+			return nil, "", err
+		}
+		stat, err := dispatch.CollectDiffStat(ctx, repo, base)
+		if err != nil {
+			return nil, "", fmt.Errorf("diff %s from %s: %w", repo, base, err)
+		}
+		modules = append(modules, featureDiffModule{Name: filepath.Base(repo), DiffStat: stat})
+		if stat != "" {
+			stats = append(stats, stat)
+		}
+	}
+	return modules, strings.Join(stats, "\n"), nil
+}
+
+func earliestFeatureBase(ctx context.Context, repo string, candidates []string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", repo, "rev-list", "--reverse", "HEAD")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("list commits in %s: %w", repo, err)
+	}
+	positions := make(map[string]int)
+	for i, commit := range strings.Fields(string(out)) {
+		positions[commit] = i
+	}
+	base := ""
+	position := int(^uint(0) >> 1)
+	for _, candidate := range candidates {
+		if candidatePosition, ok := positions[candidate]; ok && candidatePosition < position {
+			base, position = candidate, candidatePosition
+		}
+	}
+	if base == "" {
+		return "", fmt.Errorf("none of the feature base commits is reachable from HEAD in %s", repo)
+	}
+	return base, nil
+}
+
+func formatFeatureDiff(modules []featureDiffModule, aggregate string) string {
+	if len(modules) == 0 {
+		return "无代码任务，聚合 diff 为空。\n"
+	}
+	if aggregate == "" {
+		return "聚合 diff：0 files changed\n"
+	}
+	return "聚合 diff：\n" + aggregate + "\n"
+}
+
+func (p *DispatcherPlugin) retryFeatureCleanup(ctx context.Context, feature *task.Feature) error {
+	pending := make([]string, 0)
+	var firstErr error
+	for _, child := range p.tasksForFeature(*feature) {
+		if child.Kind != task.KindCode || (child.Worktree == "" && child.Branch == "") {
+			continue
+		}
+		if err := cleanupFeatureTask(ctx, child); err != nil {
+			pending = append(pending, child.ID)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", child.Key, err)
+			}
+		}
+	}
+	feature.Finalize.Cleaned = len(pending) == 0
+	feature.Finalize.PendingCleanup = pending
+	feature.Finalize.At = time.Now().UTC()
+	if err := p.featureStore.Update(feature); err != nil {
+		return fmt.Errorf("persist cleanup result: %w", err)
+	}
+	return firstErr
+}
+
+func cleanupFeatureTask(ctx context.Context, child task.Task) error {
+	if child.Worktree != "" {
+		if _, err := os.Stat(child.Worktree); err == nil {
+			return dispatch.RemoveWorktree(ctx, child.Repo, child.Worktree, child.Branch, child.Branch != "")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if child.Branch == "" {
+		return nil
+	}
+	ref := "refs/heads/" + child.Branch
+	check := exec.CommandContext(ctx, "git", "-C", child.Repo, "show-ref", "--verify", "--quiet", ref)
+	if err := check.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return nil
+		}
+		return fmt.Errorf("check branch %s: %w", child.Branch, err)
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", child.Repo, "branch", "-D", child.Branch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("delete branch %s: %w: %s", child.Branch, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (p *DispatcherPlugin) handleFeatureCascade(ctx *model.Context, args []string) error {
 	if len(args) < 2 || len(args) > 3 || (len(args) == 3 && args[2] != "--confirm") {
-		ctx.Writer("用法: /feature cascade <feature_id> <task_key> [--confirm]\n")
+		ctx.Writer("用法: /orchestration cascade <feature_id> <task_key> [--confirm]\n")
 		return nil
 	}
 	p.featureCascade(args[0], args[1], len(args) == 3, ctx.Writer)
@@ -360,7 +606,7 @@ func (p *DispatcherPlugin) handleFeatureCascade(ctx *model.Context, args []strin
 
 func (p *DispatcherPlugin) handleFeatureDetach(ctx *model.Context, args []string) error {
 	if len(args) < 3 || len(args) > 4 || (len(args) == 4 && args[3] != "--confirm") {
-		ctx.Writer("用法: /feature detach <feature_id> <task_key> <upstream_key> [--confirm]\n")
+		ctx.Writer("用法: /orchestration detach <feature_id> <task_key> <upstream_key> [--confirm]\n")
 		return nil
 	}
 	p.featureDetach(args[0], args[1], args[2], len(args) == 4, ctx.Writer)

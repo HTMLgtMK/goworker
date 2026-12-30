@@ -1,6 +1,7 @@
 package dispatcher
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -12,18 +13,16 @@ import (
 // worker 进度应广播 progress 事件。
 func TestPlugin_EmitsStatusAndProgressEvents(t *testing.T) {
 	p, hub := newTestPlugin(t)
-	repo := initGitRepo(t)
-	changeCwd(t, repo)
-
-	addOut := runCmd(t, p, hub, "/dispatch", "event flow test")
-	id := extractTaskID(t, addOut)
+	seedFeature(t, p, "feat_event_flow", newFeatureTask("task_event_flow", "T001", "event flow"))
+	startFeatureScheduler(t, p)
+	id := "task_event_flow"
 	waitForStatus(t, p, id, task.StatusAwaitingReview)
 
 	// 允许事件 channel 异步排空
 	deadline := time.After(2 * time.Second)
 	for {
 		statuses := hub.eventsOfType(task.EventTaskStatus)
-		if len(statuses) >= 4 { // queued, dispatching, working, awaiting_review 至少 4 条
+		if len(statuses) >= 3 { // dispatching, working, awaiting_review 至少 3 条
 			break
 		}
 		select {
@@ -45,7 +44,7 @@ func TestPlugin_EmitsStatusAndProgressEvents(t *testing.T) {
 		}
 		froms, tos = append(froms, e.From), append(tos, e.To)
 	}
-	want := []task.Status{"", task.StatusQueued, task.StatusDispatching, task.StatusWorking, task.StatusAwaitingReview}
+	want := []task.Status{task.StatusQueued, task.StatusDispatching, task.StatusWorking, task.StatusAwaitingReview}
 	if len(tos) != len(want)-1 {
 		t.Fatalf("tos = %v, want %d transitions", tos, len(want)-1)
 	}
@@ -66,7 +65,7 @@ func TestPlugin_EmitsStatusAndProgressEvents(t *testing.T) {
 	}
 
 	// approve 后应再有 merging、done 两条
-	runCmd(t, p, hub, "/dispatch", "approve", id)
+	p.doApprove(context.Background(), id, func(string) {})
 	waitForStatus(t, p, id, task.StatusDone)
 	tos = tos[:0]
 	for _, payload := range hub.eventsOfType(task.EventTaskStatus) {
