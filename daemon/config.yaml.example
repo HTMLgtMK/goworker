@@ -97,6 +97,12 @@ memory:
     # 生命周期：STM 管会话内，固化检查点（/compact、退出、/new、/task checkpoint）
     # 才把任务写入 MTM，新会话开场（/new 后首个 run）注入提醒。
     enabled: true
+    # Owner-bound SQLite MemoryService; manual operations only by default.
+    backend: service
+    service:
+        automatic: false
+        http:
+            enabled: false
     # 存储目录（默认 ~/.config/goworker/memory，含 ltm/ 与 mtm/ 两个子目录）
     # dir: ""
 

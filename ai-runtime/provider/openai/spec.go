@@ -10,6 +10,7 @@ type OpenAIChatRequest struct {
 	Model           string           `json:"model"`
 	Messages        []map[string]any `json:"messages"`
 	Stream          bool             `json:"stream"`
+	MaxTokens       int              `json:"max_tokens,omitempty"`
 	StreamOptions   *StreamOptions   `json:"stream_options,omitempty"`
 	Tools           []map[string]any `json:"tools,omitempty"`
 	ToolChoice      any              `json:"tool_choice,omitempty"`

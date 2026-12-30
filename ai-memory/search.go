@@ -11,6 +11,36 @@ import (
 // 强 token，字面命中率够用，故不引倒排索引/向量库。将来换 embedding/RAG 时
 // 只需换 Retriever 的实现（retriever.go），检索面不用动。
 
+func RankItem(item Item, query string, now time.Time) float64 {
+	trimmedQuery := strings.TrimSpace(query)
+	if trimmedQuery == "" {
+		return 0
+	}
+	canonicalQuery := canonicalMemoryKey(trimmedQuery)
+	if item.Key != "" && canonicalMemoryKey(item.Key) == canonicalQuery {
+		return 1000
+	}
+	tokens := tokenize(trimmedQuery)
+	if len(tokens) == 0 {
+		return 0
+	}
+	haystack := strings.ToLower(item.Key + " " + item.Content + " " + strings.Join(item.Tags, " ") + " " + string(item.Value))
+	matched := 0
+	for _, token := range tokens {
+		if strings.Contains(haystack, token) {
+			matched++
+		}
+	}
+	if matched == 0 {
+		return 0
+	}
+	hours := now.Sub(item.UpdatedAt).Hours()
+	if hours < 0 {
+		hours = 0
+	}
+	return float64(matched) / (1.0 + hours/24.0)
+}
+
 // tokenize 小写后切词：拉丁字母/数字连续段照旧成 token；CJK（汉字）连续段
 // 按相邻双字切 bigram —— 中文无空格，"长沙"成 ["长沙"]、"数据库迁移"成
 // ["数据","据库","库迁","迁移"]，靠子串匹配命中含这些词的记忆。

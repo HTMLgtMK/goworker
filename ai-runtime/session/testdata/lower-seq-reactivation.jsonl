@@ -1,0 +1,8 @@
+{"kind":"metadata","session_id":"session_00000000000000000000000000000003","created_at":"2026-01-02T03:04:05Z"}
+{"kind":"msg","id":"m_user_1","role":"user","content":"reactivated original","created_at":"2026-01-02T03:04:06Z"}
+{"kind":"head","tail":"m_user_1","created_at":"2026-01-02T03:04:07Z"}
+{"kind":"msg","id":"m_user_2","parent":"m_user_1","role":"user","content":"later disconnected original","created_at":"2026-01-02T03:04:08Z"}
+{"kind":"head","tail":"m_user_2","created_at":"2026-01-02T03:04:09Z"}
+{"kind":"head","tail":"m_user_1","created_at":"2026-01-02T03:04:10Z"}
+{"kind":"msg","id":"m_user_3","parent":"m_user_1","role":"user","content":"new active original","created_at":"2026-01-02T03:04:11Z"}
+{"kind":"head","tail":"m_user_3","created_at":"2026-01-02T03:04:12Z"}
