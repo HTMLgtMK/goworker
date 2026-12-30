@@ -74,7 +74,7 @@ func TestConsolidateRequiresHostVerifiedCandidates(t *testing.T) {
 	t.Run("raw authority without verifier cannot reach search or provider", func(t *testing.T) {
 		provider := &captureProvider{response: []byte(`{"operations":[]}`)}
 		searcher := &captureSearcher{}
-		service := New("owner-1", provider, searcher)
+		service := New("owner-1", provider, searcher, nil)
 		result, err := service.Consolidate(context.Background(), memory.ConsolidationBatch{
 			Scope: memory.Scope{Kind: memory.ScopeGlobal}, MaxOutputTokens: 32,
 			Candidates: []memory.ConsolidationCandidate{candidate, taskCandidate("task-event", "task-id", "closed")},
@@ -134,7 +134,7 @@ func TestConsolidateRejectsCandidateCountOverLimitBeforeEgress(t *testing.T) {
 	}
 	provider := &captureProvider{response: []byte(`{"operations":[]}`)}
 	searcher := &captureSearcher{}
-	service := New("owner-1", provider, searcher)
+	service := New("owner-1", provider, searcher, nil)
 
 	_, err := service.Consolidate(context.Background(), memory.ConsolidationBatch{
 		Scope: memory.Scope{Kind: memory.ScopeGlobal}, MaxOutputTokens: 32, Candidates: candidates,
@@ -257,7 +257,7 @@ func TestConsolidateOmitsUnverifiedAndUnsupportedCandidates(t *testing.T) {
 func TestConsolidateDoesNotCallProviderWhenNothingProjects(t *testing.T) {
 	provider := &captureProvider{response: []byte(`{"operations":[]}`)}
 	searcher := &captureSearcher{}
-	service := New("owner-1", provider, searcher)
+	service := New("owner-1", provider, searcher, nil)
 
 	result, err := service.Consolidate(context.Background(), memory.ConsolidationBatch{
 		Scope: memory.Scope{Kind: memory.ScopeGlobal}, MaxOutputTokens: 32,
@@ -380,7 +380,7 @@ func TestConsolidateInvalidatesTaskEventWithoutStableTarget(t *testing.T) {
 func TestConsolidateDoesNotTrustRawCorrectionAuthority(t *testing.T) {
 	provider := &captureProvider{response: []byte(`{"operations":[{"candidate_alias":"c1","operation":"UPDATE","target_alias":"t1"}]}`)}
 	searcher := &captureSearcher{results: []memory.Item{typedPreference("target", "en", 3)}}
-	service := New("owner-1", provider, searcher)
+	service := New("owner-1", provider, searcher, nil)
 
 	result, err := service.Consolidate(context.Background(), memory.ConsolidationBatch{
 		Scope: memory.Scope{Kind: memory.ScopeGlobal}, MaxOutputTokens: 32,
@@ -561,7 +561,7 @@ func TestConsolidateCapsRetrievedTargetContext(t *testing.T) {
 
 func TestConsolidateRejectsMissingOutputTokenAllowanceWithoutProviderCall(t *testing.T) {
 	provider := &captureProvider{response: []byte(`{"operations":[]}`)}
-	service := New("owner-1", provider, &captureSearcher{})
+	service := New("owner-1", provider, &captureSearcher{}, nil)
 
 	_, err := service.Consolidate(context.Background(), memory.ConsolidationBatch{
 		Scope: memory.Scope{Kind: memory.ScopeGlobal},

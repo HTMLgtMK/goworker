@@ -64,12 +64,8 @@ type Service struct {
 	verifier CandidateVerifier
 }
 
-func New(owner memory.OwnerID, provider Provider, searcher Searcher, verifiers ...CandidateVerifier) *Service {
-	service := &Service{owner: owner, provider: provider, searcher: searcher}
-	if len(verifiers) > 0 {
-		service.verifier = verifiers[0]
-	}
-	return service
+func New(owner memory.OwnerID, provider Provider, searcher Searcher, verifier CandidateVerifier) *Service {
+	return &Service{owner: owner, provider: provider, searcher: searcher, verifier: verifier}
 }
 
 func (s *Service) Consolidate(ctx context.Context, batch memory.ConsolidationBatch) (memory.ConsolidationResult, error) {

@@ -16,6 +16,7 @@ import (
 	memoryserver "github.com/tinguo/goworker/ai-memory/server"
 	"github.com/tinguo/goworker/ai-memory/store/sqlite"
 	appconfig "github.com/tinguo/goworker/daemon/internal/app/config"
+	"github.com/tinguo/goworker/daemon/internal/core/engine"
 	coreservice "github.com/tinguo/goworker/daemon/internal/core/service"
 )
 
@@ -184,7 +185,7 @@ func TestMemoryHTTPServiceIsDisabledByDefault(t *testing.T) {
 	if cfg.Memory.Service.HTTP.Enabled {
 		t.Fatal("memory HTTP listener is enabled by default")
 	}
-	application := &Application{Config: cfg, Services: coreservice.NewRegistry()}
+	application := &Application{Config: cfg, Engine: engine.NewEngine(cfg, cfg.ToRuntime(), nil), Services: coreservice.NewRegistry()}
 	if err := registerServices(application, applicationOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +198,7 @@ func TestMemoryHTTPServiceIsOmittedFromEmbeddedComposition(t *testing.T) {
 	cfg := appconfig.Default()
 	cfg.Frontend.ACP.Enabled = false
 	cfg.Memory.Service.HTTP.Enabled = true
-	application := &Application{Config: cfg, Services: coreservice.NewRegistry()}
+	application := &Application{Config: cfg, Engine: engine.NewEngine(cfg, cfg.ToRuntime(), nil), Services: coreservice.NewRegistry()}
 	if err := registerServices(application, applicationOptions{}); err != nil {
 		t.Fatal(err)
 	}

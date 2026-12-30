@@ -395,7 +395,7 @@ func TestSessionRunOverwritesCallerMemoryAccess(t *testing.T) {
 	})
 
 	result, err := session.Run(withRunIdentity(context.Background(), sessionID, runID), RunRequest{
-		Input:       "recall memory",
+		Input:       core.TextInput("recall memory"),
 		Config:      cfg,
 		MemoryGrant: grant,
 		ToolOptions: ToolCollectionOptions{DisableDefaultTools: true, MemoryAccess: callerAccess},

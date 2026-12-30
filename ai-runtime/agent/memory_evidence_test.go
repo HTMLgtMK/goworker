@@ -45,7 +45,7 @@ func TestSessionRunPassesExactInputAndGrantWithoutBlockingOnDroppedHint(t *testi
 	done := make(chan error, 1)
 	go func() {
 		_, runErr := s.Run(withRunIdentity(context.Background(), "session-run-test", "run-1"), RunRequest{
-			Input: "remember this statement", MemoryGrant: grant,
+			Input: core.TextInput("remember this statement"), MemoryGrant: grant,
 		}, RunCallbacks{})
 		done <- runErr
 	}()
