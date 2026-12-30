@@ -277,6 +277,9 @@ func (u *PostgresUnitOfWork) CreateWorkflow(ctx context.Context, feature Feature
 	if workflow.CurrentPlanRevision != 1 {
 		return errors.New("workflow: initial plan revision must be 1")
 	}
+	if len(initialPlan.CompletionPolicy.RequiredTaskIDs) == 0 && len(initialPlan.CompletionPolicy.OptionalTaskIDs) == 0 && !initialPlan.CompletionPolicy.AllowFailedTasks {
+		initialPlan.CompletionPolicy = feature.CompletionPolicy
+	}
 	if err := ValidatePlan(initialPlan); err != nil {
 		return err
 	}
@@ -328,7 +331,7 @@ func (u *PostgresUnitOfWork) CreateWorkflow(ctx context.Context, feature Feature
 		return fmt.Errorf("workflow: begin creation: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.ExecContext(ctx, `INSERT INTO workflow_features (id, requester_json, status, version, payload_json, created_at, updated_at) VALUES ($1, $2::jsonb, $3, $4, $5::jsonb, $6, $7)`, feature.ID, string(requesterJSON), string(feature.Status), feature.Version, string(featureJSON), feature.CreatedAt, feature.UpdatedAt)
+	_, err = tx.ExecContext(ctx, `INSERT INTO workflow_features (id, requester_json, status, version, payload_json, created_at, updated_at, idempotency_key, idempotency_hash) VALUES ($1, $2::jsonb, $3, $4, $5::jsonb, $6, $7, $8, $9)`, feature.ID, string(requesterJSON), string(feature.Status), feature.Version, string(featureJSON), feature.CreatedAt, feature.UpdatedAt, nullIfEmpty(feature.IdempotencyKey), nullIfEmpty(feature.IdempotencyHash))
 	if err != nil {
 		return fmt.Errorf("workflow: create feature: %w", err)
 	}
@@ -421,6 +424,34 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 		}
 		return Execution{}, Task{}, err
 	}
+	// The deterministic Execution ID makes Action retries idempotent. If a
+	// previous attempt committed creation but crashed before acknowledging the
+	// Action, return the existing Execution instead of creating another one.
+	var existingPayload []byte
+	existingErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_executions WHERE workflow_id=$1 AND id=$2 FOR UPDATE`, workflowID, execution.ID).Scan(&existingPayload)
+	if existingErr == nil {
+		var existing Execution
+		if err := json.Unmarshal(existingPayload, &existing); err != nil {
+			return Execution{}, Task{}, err
+		}
+		if existing.TaskID != taskID || existing.IdempotencyKey != execution.IdempotencyKey {
+			return Execution{}, Task{}, ErrExecutionIdempotencyConflict
+		}
+		var taskPayload []byte
+		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_tasks WHERE workflow_id=$1 AND id=$2`, workflowID, taskID).Scan(&taskPayload); err != nil {
+			return Execution{}, Task{}, err
+		}
+		var task Task
+		if err := json.Unmarshal(taskPayload, &task); err != nil {
+			return Execution{}, Task{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return Execution{}, Task{}, err
+		}
+		return existing, task, nil
+	} else if !errors.Is(existingErr, sql.ErrNoRows) {
+		return Execution{}, Task{}, existingErr
+	}
 	if WorkflowStatus(workflowStatus) != WorkflowActive {
 		return Execution{}, Task{}, fmt.Errorf("%w: cannot dispatch while workflow is %s", ErrInvalidStateTransition, workflowStatus)
 	}
@@ -430,6 +461,19 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	}
 	if !taskInPlan {
 		return Execution{}, Task{}, ErrTaskNotInCurrentPlan
+	}
+	var dependenciesPending bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM workflow_plan_revisions r
+			CROSS JOIN LATERAL jsonb_array_elements(COALESCE(r.plan_json->'dependencies','[]'::jsonb)) edge
+			JOIN workflow_tasks prerequisite ON prerequisite.workflow_id=r.workflow_id AND prerequisite.id=edge->>'depends_on_task_id'
+			WHERE r.workflow_id=$1 AND r.revision=$2 AND edge->>'task_id'=$3 AND prerequisite.status <> 'completed'
+		)`, workflowID, planRevision, taskID).Scan(&dependenciesPending); err != nil {
+		return Execution{}, Task{}, err
+	}
+	if dependenciesPending {
+		return Execution{}, Task{}, ErrTaskDependenciesPending
 	}
 	var taskStatus string
 	var taskVersion int64
@@ -464,6 +508,7 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	}
 	now := time.Now().UTC()
 	execution.TaskID = taskID
+	execution.WorkflowID = workflowID
 	execution.Sequence = sequence
 	execution.Status = ExecutionCreated
 	execution.Version = 1

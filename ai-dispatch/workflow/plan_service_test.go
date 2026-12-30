@@ -50,6 +50,13 @@ type memoryWorkflowTx struct {
 	events []WorkflowEvent
 }
 
+func (tx *memoryWorkflowTx) FindPlanRevisionByCreator(_ context.Context, creatorKey string) (PlanRevision, bool, error) {
+	if tx.state.Current.CreatedByTurnID == creatorKey {
+		return tx.state.Current, true, nil
+	}
+	return PlanRevision{}, false, nil
+}
+
 func (tx *memoryWorkflowTx) LoadPlanState(context.Context) (PlanState, error) {
 	return clonePlanState(tx.state), nil
 }
@@ -205,5 +212,31 @@ func TestWorkflowUnitOfWorkSnapshotCloneIsIndependent(t *testing.T) {
 	cloned.Current.Plan.Tasks[0].ID = "changed"
 	if reflect.DeepEqual(original.Current.Plan, cloned.Current.Plan) {
 		t.Fatal("clone unexpectedly aliases plan tasks")
+	}
+}
+
+func TestPlanServiceApplyChangeIsIdempotentByCreatorKey(t *testing.T) {
+	repo := &memoryWorkflowUnitOfWork{state: PlanState{
+		Current:    PlanRevision{WorkflowID: "wf-1", Revision: 1, Plan: WorkflowPlan{Tasks: []TaskSpec{{ID: "a"}}}},
+		TaskStates: map[string]TaskStateSnapshot{"a": {Status: TaskPending, Version: 1}},
+	}}
+	service, err := NewPlanService(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := PlanChangeSet{AddTasks: []TaskSpec{{ID: "b", Title: "B"}}}
+	first, err := service.ApplyChange(context.Background(), "wf-1", 1, change, "action-key-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.ApplyChange(context.Background(), "wf-1", 1, change, "action-key-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Revision != second.Revision || first.Revision != 2 {
+		t.Fatalf("expected same committed revision, got %d and %d", first.Revision, second.Revision)
+	}
+	if len(repo.events) != 1 {
+		t.Fatalf("expected one plan event, got %d", len(repo.events))
 	}
 }

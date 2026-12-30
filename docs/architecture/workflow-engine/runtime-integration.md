@@ -2,66 +2,79 @@
 
 ## 1. Agent 与 Runtime 分离
 
-- **Agent Definition**：Agent 的身份、能力、模型、标签、偏好与可用性。
-- **Runtime Definition**：连接方式、协议、端点、启动配置、认证引用与运行能力。
-- **Runtime Adapter**：把具体协议转换成 Goworker 统一 Runtime 接口与 RuntimeEvent。
+- **Agent**：身份、能力、偏好和可用性。
+- **Runtime**：协议、连接、端点、启动方式和运行能力。
+- **Runtime Adapter**：把 ACP / HTTP / Local 协议转换为统一 AgentRuntime 和 RuntimeEvent。
 
-Agent 可以由 ACP、HTTP、Local 或未来其他 Runtime 承载；同一 Runtime 也可以承载多个 Agent。不能把 Agent 名称硬编码成 Runtime 类型。
+TaskSpec 声明 RequiredCapabilities、PreferredAgents、PreferredRuntimes 和 WorkingDirectory。最终 Agent / Runtime 在 Dispatch 时解析，选择结果快照写入 Execution。
 
-## 2. Runtime 接口草案
+## 2. 当前 AgentRuntime 契约
+
+核心类型位于 `ai-dispatch/workflow/runtime.go`：
 
 ```go
 type AgentRuntime interface {
-    Start(ctx context.Context, req ExecutionRequest) (RuntimeHandle, error)
-    Resume(ctx context.Context, handle RuntimeHandle, req ResumeRequest) error
-    Cancel(ctx context.Context, handle RuntimeHandle) error
-    GetStatus(ctx context.Context, handle RuntimeHandle) (RuntimeStatus, error)
+    ID() string
+    Capabilities() []string
+    Start(context.Context, RuntimeStartRequest) (RuntimeStartResult, error)
+    Resume(context.Context, Execution, RuntimeHandle) (RuntimeStartResult, error)
+    Cancel(context.Context, Execution, RuntimeHandle) error
+    Inspect(context.Context, Execution, RuntimeHandle) (RuntimeInspection, error)
 }
 ```
 
-Runtime 能力通过 Capability 声明，例如 `Resume`, `Cancel`, `StreamEvents`, `WebhookEvents`, `QueryStatus`。调用前必须检查能力；不支持 Resume 时由 Retry Policy 决定新建 Execution。
+支持 `RuntimeStartAcknowledger` 的 Adapter 可以将实际 Prompt 延迟到 ExecutionRunning 与 RuntimeHandle 已经提交之后，避免极快 Runtime 回调先于启动确认写入。
 
-## 3. RuntimeHandle
+`RuntimeRegistry` 负责 Runtime 注册和能力选择；`AgentCatalog` 负责 Agent 选择。`DispatchConstraints` 支持偏好上次 Agent / Runtime，以及 Retry 时排除上次 Agent / Runtime。
+
+## 3. RuntimeHandle 与 Execution Snapshot
 
 ```go
 type RuntimeHandle struct {
-    ExecutionID       string // Goworker 内部 ID
+    ExecutionID       string
     RuntimeID         string
-    ExternalID        string // Runtime 侧执行标识
-    ExternalSessionID string // 可选协议会话标识
+    ExternalID        string
+    ExternalSessionID string
 }
 ```
 
-RuntimeHandle 与 Agent / Runtime 配置快照一并保存在 Execution，保证历史执行可追踪、可恢复。
+Execution 同时保存 AgentSnapshot、RuntimeSnapshot、RuntimeHandle。当前 ACP Adapter 使用 RuntimeSnapshot 保存 Prompt 与 WorkingDirectory，以便 session/load 后恢复原执行上下文。
 
-## 4. RuntimeEvent
+## 4. ACP Adapter
 
-所有 Runtime 输出转换为统一事件：
+实现位于 `ai-dispatch/workflow/adapters/acp`：
 
-```go
-type RuntimeEvent struct {
-    ID          string
-    ExecutionID string
-    ExternalID  string
-    Sequence    int64
-    Type        RuntimeEventType
-    Timestamp   time.Time
-    Payload     json.RawMessage
-}
-```
+- 使用现有 `ai-acp.Client` 和 `dispatch.StartWorker` 启动外部 ACP Worker。
+- Initialize 后创建 Session；持久化 RuntimeHandle 后再启动 Prompt。
+- Resume 使用 session/load，并在 ExecutionRunning 提交后恢复 Prompt。
+- SessionUpdate 转换为 RuntimeEvent Progress。
+- Prompt 成功转换为 Completed；传输中断时记录 outcome_unknown，不直接判定为 Failed，避免重复执行。
+- Permission 使用注入策略；未提供策略时沿用 ACP Client 的 deny-by-default 行为。
+- Cancel / Inspect / Close 管理子进程与 Session。
 
-事件类型包括 Started、Progress、Output、InteractionRequested、Completed、Failed、Cancelled。事件处理必须校验来源与 Execution 关联，支持去重、序列处理和乱序容忍。
+当前 Adapter 的 Inspect 对远端 Session 存在但执行状态无法确定的情况返回 OutcomeUnknown。对于 Running Execution，不会因此盲目重新 Prompt；对于明确 Suspended 的 Execution，允许按 Resume 策略恢复。
 
-Runtime Adapter 只负责协议转换和事件提交，不直接修改 Task / Workflow。
+## 5. RuntimeEvent
 
-## 5. 启动不确定性与幂等
+RuntimeEvent 带有 RuntimeEventID、WorkflowID、TaskID、ExecutionID、类型、时间、结果/失败与协议载荷。`RuntimeEventProcessor` 调用 Repository，在一个数据库事务中完成：
 
-外部 Runtime Start 超时并不代表远端没有接收请求。Start 请求必须携带稳定的 IdempotencyKey；若 Runtime 支持按 key 查询，应进行对账。否则 Execution 进入可恢复的不确定启动状态，由策略决定等待、查询或人工介入，不能盲目重复启动。
+1. 插入 Runtime Event Receipt（重复事件忽略）；
+2. 更新 Execution 状态、Version、Result / Failure / RuntimeHandle；
+3. 追加 WorkflowEvent 与 Outbox。
 
-## 6. 初始 Adapter
+Runtime Adapter 不直接修改 Task / Workflow。Execution 成功或失败后由 Orchestrator 决定 Task 是否完成、重试或失败。
 
-- ACP Runtime：通过 ACP Client 驱动外部 Agent，处理 session/update、permission、stop reason 与 session/load。
-- HTTP Runtime：以 HTTP 请求启动 / 恢复 / 取消，并通过 Webhook 或轮询接收事件。
-- Local Runtime：管理本地进程或本地 Agent 实现。
+## 6. 启动不确定性与恢复
 
-Goworker 内部 Agent 也是 Runtime 接入的一种实现，不享有特殊领域地位。
+- Runtime Start 前先持久化 ExecutionCreated / ExecutionStarting。
+- RuntimeHandle 与 ExecutionRunning 原子提交后，才启动支持 `RuntimeStartAcknowledger` 的 Adapter 的实际 Prompt。
+- Start 超时或连接中断不等于远端未执行；不确定时保留 Execution，不自动创建新 Execution。
+- daemon 启动后扫描 RecoverableExecutions，并调用 Runtime Inspect。
+- 支持 Resume 的 Runtime 恢复原 Execution；不支持 Resume 时交由 FailurePolicy 决定是否新建 Execution。
+
+## 7. 尚未实现
+
+- HTTP Runtime Adapter。
+- Local Runtime Adapter。
+- AgentCatalog 的持久化配置 / 动态健康与负载信息。
+- ACP Worker 与真实数据库之间的多进程崩溃集成测试。

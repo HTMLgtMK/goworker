@@ -41,6 +41,7 @@ type applicationOptions struct {
 	acpConnection           io.ReadWriteCloser
 	providerWriteAuthorizer acpservice.ProviderWriteAuthorizer
 	mode                    string
+	workflow                *WorkflowServiceOptions
 }
 
 // Option customizes Application assembly without exposing ACP transport

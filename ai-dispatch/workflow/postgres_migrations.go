@@ -14,29 +14,37 @@ func (u *PostgresUnitOfWork) Migrate(ctx context.Context) error {
 		return fmt.Errorf("workflow: begin schema migration: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(719204817331)`); err != nil {
+	var lockResult any
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(719204817331)`).Scan(&lockResult); err != nil {
 		return fmt.Errorf("workflow: acquire migration lock: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS workflow_schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`); err != nil {
 		return fmt.Errorf("workflow: create migration table: %w", err)
 	}
-	var applied bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_schema_migrations WHERE version = 1)`).Scan(&applied)
-	if err != nil {
-		return fmt.Errorf("workflow: check schema version: %w", err)
-	}
-	if !applied {
-		for _, statement := range strings.Split(workflowSchemaV1, ";") {
+	migrations := []struct {
+		version int
+		schema  string
+	}{{1, workflowSchemaV1}, {2, workflowSchemaV2}, {3, workflowSchemaV3}, {4, workflowSchemaV4}, {5, workflowSchemaV5}, {6, workflowSchemaV6}, {7, workflowSchemaV7}}
+	for _, migration := range migrations {
+		version, schema := migration.version, migration.schema
+		var applied bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_schema_migrations WHERE version = $1)`, version).Scan(&applied); err != nil {
+			return fmt.Errorf("workflow: check schema version %d: %w", version, err)
+		}
+		if applied {
+			continue
+		}
+		for _, statement := range strings.Split(schema, ";") {
 			statement = stripSQLLineComments(statement)
 			if statement == "" {
 				continue
 			}
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
-				return fmt.Errorf("workflow: apply schema v1: %w", err)
+				return fmt.Errorf("workflow: apply schema v%d: %w", version, err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_schema_migrations(version) VALUES (1)`); err != nil {
-			return fmt.Errorf("workflow: record schema v1: %w", err)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_schema_migrations(version) VALUES ($1)`, version); err != nil {
+			return fmt.Errorf("workflow: record schema v%d: %w", version, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

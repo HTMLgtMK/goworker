@@ -1,0 +1,265 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/tinguo/goworker/ai-dispatch/workflow"
+	workflowhttp "github.com/tinguo/goworker/ai-dispatch/workflow/httpapi"
+	coreservice "github.com/tinguo/goworker/daemon/internal/core/service"
+)
+
+// WorkflowServiceOptions are supplied by the daemon host/composition root.
+// The database driver is registered by the executable and the resulting *sql.DB
+// is injected here; ai-dispatch remains independent of a concrete driver.
+type WorkflowServiceOptions struct {
+	DB               *sql.DB
+	WorkerID         string
+	Runtimes         *workflow.RuntimeRegistry
+	Agents           workflow.AgentCatalog
+	DecisionEngine   workflow.DecisionEngine
+	ActionHandler    workflow.WorkflowActionHandler
+	ArtifactDelivery workflow.ArtifactDelivery
+	NewID            workflow.WorkflowIDGenerator
+	HTTPListener     net.Listener
+	Authenticator    workflowhttp.Authenticator
+	Authorizer       workflowhttp.Authorizer
+	RecoveryInterval time.Duration
+	OnError          func(error)
+	OnRecovery       func([]workflow.RecoveryCandidate)
+}
+
+// WithWorkflowService injects the durable Workflow runtime into the daemon.
+// If omitted, the legacy daemon startup remains unchanged.
+func WithWorkflowService(options WorkflowServiceOptions) Option {
+	return func(app *applicationOptions) { copy := options; app.workflow = &copy }
+}
+
+type daemonWorkflowService struct {
+	options       WorkflowServiceOptions
+	store         *workflow.PostgresUnitOfWork
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	mu            sync.Mutex
+	started       bool
+	httpServer    *http.Server
+	runtimeEvents workflow.RuntimeEventProcessor
+}
+
+func newDaemonWorkflowService(options WorkflowServiceOptions) (*daemonWorkflowService, error) {
+	if options.DB == nil {
+		return nil, errors.New("workflow service: PostgreSQL database is required")
+	}
+	if options.NewID == nil {
+		options.NewID = workflowID
+	}
+	if options.WorkerID == "" {
+		id, err := options.NewID()
+		if err != nil {
+			return nil, err
+		}
+		host, _ := os.Hostname()
+		options.WorkerID = fmt.Sprintf("%s-%d-%s", host, os.Getpid(), id)
+	}
+	if options.Runtimes == nil {
+		options.Runtimes = workflow.NewRuntimeRegistry()
+	}
+	if options.OnError == nil {
+		options.OnError = func(err error) { log.Printf("[workflow] %v", err) }
+	}
+	if options.OnRecovery == nil {
+		options.OnRecovery = func(candidates []workflow.RecoveryCandidate) {
+			for _, candidate := range candidates {
+				if candidate.Recommendation != "reattach_and_wait" && candidate.Recommendation != "wait_for_runtime" {
+					log.Printf("[workflow] recovery candidate workflow=%s task=%s execution=%s recommendation=%s", candidate.Execution.WorkflowID, candidate.Execution.TaskID, candidate.Execution.ID, candidate.Recommendation)
+				}
+			}
+		}
+	}
+	if options.RecoveryInterval <= 0 {
+		options.RecoveryInterval = 30 * time.Second
+	}
+	return &daemonWorkflowService{options: options, runtimeEvents: workflow.RuntimeEventProcessor{}}, nil
+}
+func (s *daemonWorkflowService) Name() string { return "workflow" }
+func (s *daemonWorkflowService) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	store, err := workflow.NewPostgresUnitOfWork(s.options.DB)
+	if err != nil {
+		cancel()
+		return err
+	}
+	pingCtx, pingCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer pingCancel()
+	if err := s.options.DB.PingContext(pingCtx); err != nil {
+		cancel()
+		return fmt.Errorf("workflow service: ping postgres: %w", err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		cancel()
+		return fmt.Errorf("workflow service: migrate: %w", err)
+	}
+	plans, err := workflow.NewPlanService(store)
+	if err != nil {
+		cancel()
+		return err
+	}
+	executions := &workflow.ExecutionCoordinator{Commands: store, StartStore: store, Outcomes: store, Runtimes: s.options.Runtimes, Agents: s.options.Agents, NewID: s.options.NewID}
+	actionHandler := s.options.ActionHandler
+	if actionHandler == nil {
+		if s.options.Runtimes.Count() == 0 {
+			cancel()
+			return errors.New("workflow service: at least one Runtime must be registered")
+		}
+		actionHandler = &workflow.DefaultWorkflowActionHandler{Store: store, Plans: plans, Executions: executions, Delivery: s.options.ArtifactDelivery, NewID: s.options.NewID}
+	}
+	decisionEngine := s.options.DecisionEngine
+	if decisionEngine == nil {
+		decisionEngine = workflow.BasicRuleDecisionEngine{}
+	}
+	actionExecutor := &workflow.WorkflowActionExecutor{Idempotency: store, Handler: actionHandler, WorkerID: s.options.WorkerID, Lease: 45 * time.Second}
+	worker := &workflow.OrchestrationWorker{Repository: store, Turns: store, ActionQueue: store, Engine: decisionEngine, Actions: actionExecutor, WorkerID: s.options.WorkerID, Lease: 45 * time.Second, OnError: s.options.OnError}
+	router := &workflow.OrchestrationEventRouter{Repository: store, Turns: store, NewID: s.options.NewID}
+	pump := &workflow.OutboxPump{Store: store, Sink: router, WorkerID: s.options.WorkerID, Lease: 30 * time.Second, OnError: s.options.OnError}
+	if s.options.HTTPListener != nil {
+		if s.options.Authenticator == nil || s.options.Authorizer == nil {
+			cancel()
+			return errors.New("workflow service: HTTP listener requires authenticator and authorizer")
+		}
+		handler, err := workflowhttp.New(store, plans, s.options.Authenticator, s.options.Authorizer, s.options.NewID)
+		if err != nil {
+			cancel()
+			return err
+		}
+		s.httpServer = &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	}
+	s.store = store
+	s.cancel = cancel
+	s.runtimeEvents.Repository = store
+	s.options.Runtimes.SetRuntimeEventHandler(func(eventCtx context.Context, event workflow.RuntimeEvent) {
+		if _, eventErr := s.runtimeEvents.HandleEvent(eventCtx, event); eventErr != nil {
+			s.report(eventErr)
+		}
+	})
+	s.started = true
+	s.reconcileRecoveries(ctx, executions)
+	s.wg.Add(2)
+	go func() {
+		defer s.wg.Done()
+		if err := pump.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			s.report(err)
+		}
+	}()
+	go func() {
+		defer s.wg.Done()
+		if err := worker.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			s.report(err)
+		}
+	}()
+	if s.httpServer != nil {
+		listener := s.options.HTTPListener
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			if err := s.httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.report(err)
+			}
+		}()
+	}
+	if s.options.RecoveryInterval > 0 {
+		s.wg.Add(1)
+		go s.recoveryLoop(ctx, executions)
+	}
+	return nil
+}
+func (s *daemonWorkflowService) recoveryLoop(ctx context.Context, coordinator *workflow.ExecutionCoordinator) {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.options.RecoveryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.reconcileRecoveries(ctx, coordinator)
+		}
+	}
+}
+func (s *daemonWorkflowService) reconcileRecoveries(ctx context.Context, coordinator *workflow.ExecutionCoordinator) {
+	candidates, err := coordinator.InspectRecoverable(ctx, 500)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	for _, candidate := range candidates {
+		if candidate.Recommendation == "resume_if_supported" {
+			if _, err := coordinator.ResumeInspected(ctx, candidate.Execution.WorkflowID, candidate.Execution, candidate.Runtime); err != nil {
+				s.report(fmt.Errorf("workflow: resume execution %s: %w", candidate.Execution.ID, err))
+			}
+		}
+	}
+	if len(candidates) > 0 && s.options.OnRecovery != nil {
+		s.options.OnRecovery(candidates)
+	}
+}
+
+func (s *daemonWorkflowService) Stop() error {
+	s.mu.Lock()
+	if !s.started {
+		s.mu.Unlock()
+		return nil
+	}
+	cancel := s.cancel
+	server := s.httpServer
+	s.started = false
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	var shutdownErr error
+	if server != nil {
+		ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownErr = server.Shutdown(ctx)
+		done()
+	}
+	s.wg.Wait()
+	if err := s.options.Runtimes.Close(); err != nil {
+		shutdownErr = errors.Join(shutdownErr, err)
+	}
+	return shutdownErr
+}
+func (s *daemonWorkflowService) RuntimeEventProcessor() workflow.RuntimeEventProcessor {
+	return s.runtimeEvents
+}
+func (s *daemonWorkflowService) report(err error) {
+	if err != nil && s.options.OnError != nil {
+		s.options.OnError(err)
+	}
+}
+func workflowID() (string, error) {
+	var bytes [16]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return "", err
+	}
+	bytes[6] = (bytes[6] & 0x0f) | 0x40
+	bytes[8] = (bytes[8] & 0x3f) | 0x80
+	raw := hex.EncodeToString(bytes[:])
+	return raw[:8] + "-" + raw[8:12] + "-" + raw[12:16] + "-" + raw[16:20] + "-" + raw[20:], nil
+}
+
+var _ coreservice.Service = (*daemonWorkflowService)(nil)

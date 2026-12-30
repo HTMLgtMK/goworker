@@ -18,6 +18,7 @@ type WorkflowUnitOfWork interface {
 // transaction. Domain repositories must not commit independently.
 type WorkflowTx interface {
 	LoadPlanState(ctx context.Context) (PlanState, error)
+	FindPlanRevisionByCreator(ctx context.Context, creatorKey string) (PlanRevision, bool, error)
 
 	// CommitPlanRevision compares the current revision and all guarded task
 	// versions, appends the immutable revision, and advances Workflow's current

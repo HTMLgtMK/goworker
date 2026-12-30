@@ -98,3 +98,24 @@ Plan 更新流程：
 ## 7. 完成判定
 
 Orchestrator 负责依据 CompletionPolicy 判断是否结束 Workflow。CompletionPolicy 可表达 required / optional Task、允许失败、条件分支和动态新增 Task；不能简单假设所有 Task 都必须成功。
+
+## 8. 当前代码实现
+
+当前代码位于 `ai-dispatch/workflow`：
+
+- `DecisionEngine`：可替换决策接口。
+- `BasicRuleDecisionEngine`：确定性基线策略，支持 Workflow 启动、依赖就绪分派、最大并发、Execution Retry（同 Agent / 其他 Agent / 其他 Runtime）、成功后的 Review、Task / Workflow 完成与失败。
+- `OrchestrationEventRouter`：将 WorkflowCreated、WorkflowStarted、ExecutionCompleted / Failed / Cancelled、TaskCompleted / Failed / Cancelled、InteractionResolved、PlanRevised 等关键事件转换为 Turn。
+- `OrchestrationWorker`：多进程领取 Turn、Lease 续租、调用 DecisionEngine、校验 Decision、持久化 Decision。
+- `WorkflowActionExecutor`：Action IdempotencyKey + RequestHash；执行委托给 `WorkflowActionHandler`。
+- `workflow_action_queue`：Turn 完成时与 Decision 同事务写入 Action；多个 Worker 通过 Lease + `SKIP LOCKED` 领取；Turn 和 Action 长操作支持 Lease 续租；失败重试并在达到上限后进入死信。
+- BasicRule 的 Dispatch / Retry / Review / Complete 使用跨 Turn 稳定的 Action IdempotencyKey；Dispatch IdempotencyKey 派生稳定 Execution ID，避免 Action 重放创建第二个 Execution。Plan Revision 和 Interaction 也使用事务内幂等检查。
+- `DefaultWorkflowActionHandler`：调用 PlanService、ExecutionCoordinator、Task Outcome Repository、Interaction Repository 和 Artifact Delivery 接口。
+
+Action Queue 的存在是必要的：不能仅仅在 `CompleteOrchestrationTurn` 返回后由当前进程直接执行 Action，否则进程在提交 Turn 后、执行 Action 前崩溃会丢失决策动作。
+
+## 9. 当前基线策略的限制
+
+`BasicRuleDecisionEngine` 是可运行的确定性基础策略，不是最终产品级 Planner。它尚未实现 LLM / Hybrid 规划、预算与最大轮次、动态任务拆解、复杂分支、Action 死信管理 API，以及失败后自动重新观察的高级策略。DecisionEngine 可替换，但不能绕过 Action Handler 和 Domain Service 的校验。
+
+OrchestrationTurn 的决策失败目前记录为 Failed；自动重试决策、死信处理与人工恢复入口仍需补齐。Action Queue 与 Outbox 的失败重试机制不应被误认为所有 Turn 决策错误都能自动恢复。

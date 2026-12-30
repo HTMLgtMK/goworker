@@ -4,65 +4,53 @@
 
 ### RuntimeEvent（Runtime -> Goworker）
 
-技术事件，包含 ExecutionID、ExternalID、Sequence、Runtime 来源和协议载荷。用于更新 Execution 与记录运行过程，不直接对外暴露为业务契约。
-
-### Domain Event（领域内部）
-
-由合法领域状态变更产生，例如 `execution.succeeded`, `task.completed`, `interaction.resolved`, `workflow.plan.updated`。用于唤醒 Orchestrator、更新投影和触发后续应用流程。
+Runtime 技术事件，携带 Runtime 来源、WorkflowID、TaskID、ExecutionID、RuntimeEventID 和载荷。Runtime Event Receipt 按 Workflow / Execution / RuntimeEventID 去重。Runtime Event 不直接作为外部 API 契约。
 
 ### WorkflowEvent（Goworker -> 外部）
 
-稳定业务事件，表达 Feature / Workflow / Task / Interaction 的业务变化。示例：
+稳定业务事件，例如 `feature.created`、`workflow.created`、`workflow.started`、`workflow.plan_revised`、`execution.completed`、`task.completed`、`interaction.required`、`interaction.resolved`。事件带 Workflow 内单调 Sequence、Event ID、Correlation / Causation ID。
 
-- `feature.created`, `feature.completed`, `feature.failed`
-- `workflow.started`, `workflow.waiting`, `workflow.completed`
-- `workflow.plan.updated`
-- `task.started`, `task.progress`, `task.completed`, `task.failed`
-- `interaction.required`, `interaction.resolved`
+### Outbox
 
-外部默认订阅业务层事件；Execution 详细事件作为调试 / Observer 能力单独授权。
+WorkflowEvent 与业务状态在同一事务中提交；Publisher 使用 Lease + `FOR UPDATE SKIP LOCKED`，语义为 at-least-once。OrchestrationEventRouter 将关键业务事件转换为持久化 OrchestrationTurn。
 
 ## 2. 结果层级
 
-- `ExecutionResult`：单次 Runtime 尝试的摘要、结构化输出、Artifacts、Usage、起止时间。
-- `TaskResult`：交付物、验收状态、产物清单和任务总结。
-- `WorkflowResult`：Workflow 终态、Task 结果汇总、Artifacts、失败原因与摘要。
-- `FeatureResult`：Feature 的总体结果与关联 Workflow Run 汇总。
+- `ExecutionResult`：单次 Runtime 尝试的摘要、结构化输出、Artifacts、Usage 和起止时间。
+- `TaskResult`：任务交付结果与验收状态。
+- `WorkflowResult`：当前 Workflow 的 TaskResult 汇总。
+- `FeatureResult`：Feature 关联 Workflow Run 汇总。
 
-Runtime 的 `Completed` 仅能使 Execution 成功；Task / Workflow / Feature 是否完成由 Orchestrator 和对应策略判定。
+`BuildWorkflowResult` / `BuildFeatureResult` 是只读投影；Runtime Completed 仅能使 Execution 成功，不自动完成 Task。
 
-## 3. 可靠事件发布
+## 3. REST API
 
-状态写入与 WorkflowEvent 发布不能依赖两个独立、非原子的操作。采用 Transactional Outbox 或同等可靠机制：领域状态变更和待发布事件在同一持久化事务 / 原子提交边界内写入；Publisher 异步分发并记录投递状态。
+当前实现位于 `ai-dispatch/workflow/httpapi`，所有路由以 `/v1` 开头：
 
-SSE 不是消息队列。必须持久化事件 ID、支持 `Last-Event-ID` 回放，并提供查询快照作为断线恢复兜底。
+- Feature：创建（支持 `Idempotency-Key`，同 Key 不同请求体返回冲突）、读取、读取结果。
+- Workflow：读取、读取结果、Plan Revision 历史、修改 Plan、Board。
+- Task：列表与详情。
+- Execution：列表与详情。
+- Interaction：列表、详情、创建、解决。
+- Events：SSE 流。
 
-## 4. Requester 与结果接收
+HTTP API 构造时必须注入 Authenticator 和 Authorizer。未提供身份认证或授权实现时拒绝创建 API Server，不存在默认放行模式。
 
-创建者不一定是 Agent，也不一定是实际执行者。统一保存 `WorkflowRequester` / `Principal` 上下文：主体 ID / 类型、CorrelationID、默认事件偏好和可选回调引用。
+## 4. SSE 回放
 
-默认异步：创建请求返回 Feature / Workflow ID，调用方可查询和订阅最终结果。若创建者需要依赖子任务结果继续自身编排，应等待或订阅；若只是委派并行工作，可立即返回并继续其他工作。
+`GET /v1/workflows/{workflowID}/events` 接受 `Last-Event-ID`（Workflow Sequence）或 `?after=` 游标；服务端从 PostgreSQL EventsAfter 回放后继续轮询，并发送 Keep-Alive。断线后可从最后收到的 Sequence 继续。状态快照通过 Workflow / Board / Result 查询接口获取。
 
-可选交付方式：
+SSE 不是消息队列。客户端不能仅靠内存连接接收事件；持久化 Event Log 是唯一回放来源。
 
-- Async + SSE / Query（默认）
-- Wait：仅是 HTTP 请求层等待持久化终态；请求断开不取消 Workflow，超时返回 Accepted + ID。
-- Callback：可选 Webhook，必须有签名、认证、幂等 Delivery ID、重试退避、失败重放和 SSRF 防护；不接受未经校验的任意 URL。
+## 5. Requester 与结果接收
 
-## 5. REST + SSE API 草案
+默认异步：创建请求返回 Feature / Workflow ID；调用方通过 Query / SSE 观察结果。Wait 只是请求层等待持久化状态，断开连接不取消 Workflow。
 
-- `POST /features`：创建目标并启动 Workflow。
-- `GET /features/{feature_id}`：查询 Feature 与当前 Workflow 摘要。
-- `GET /features/{feature_id}/result`：查询 FeatureResult。
-- `GET /workflows/{workflow_id}`：查询 Workflow / Plan Revision。
-- `GET /workflows/{workflow_id}/events`：SSE 事件流，支持 Last-Event-ID。
-- `GET /tasks/{task_id}`：查询 Task / TaskResult。
-- `GET /executions/{execution_id}`：查询 Execution / ExecutionResult。
-- `POST /workflows/{workflow_id}/cancel`：取消 Workflow。
-- `POST /interactions/{interaction_id}/resolve`：提交 Interaction 响应。
+Webhook 尚未实现。未来 Webhook 必须有签名、Delivery ID、幂等、重试、死信、重放和 SSRF 防护。
 
-具体路径与版本策略在 API 阶段定稿；以上是领域能力边界，不代表所有端点必须一次实现。
+## 6. 尚未实现
 
-## 6. 安全与权限
-
-所有查询、订阅、取消、Interaction 响应和回调配置都必须按 Principal / Resource 做授权。SSE 订阅不得因为拿到 ID 就自动获得访问权。Webhook 需要目标注册或严格 allowlist / SSRF guard。
+- Webhook Publisher。
+- 完整 OpenAPI 文档、分页与过滤。
+- Workflow / Feature Cancel API 和活动 Runtime 批量取消语义。
+- 完整的 API 权限集成测试和 HTTP Listener 默认配置。

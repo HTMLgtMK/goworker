@@ -14,11 +14,13 @@ const (
 	OrchestrationTurnRunning   OrchestrationTurnStatus = "running"
 	OrchestrationTurnCompleted OrchestrationTurnStatus = "completed"
 	OrchestrationTurnFailed    OrchestrationTurnStatus = "failed"
+	OrchestrationTurnStale     OrchestrationTurnStatus = "stale"
 )
 
 type WorkflowActionType string
 
 const (
+	ActionStartWorkflow      WorkflowActionType = "start_workflow"
 	ActionChangePlan         WorkflowActionType = "change_plan"
 	ActionDispatchTask       WorkflowActionType = "dispatch_task"
 	ActionRetryExecution     WorkflowActionType = "retry_execution"
@@ -38,6 +40,7 @@ type OrchestrationTurn struct {
 	TriggerEventID       string                  `json:"trigger_event_id"`
 	ObservedVersion      int64                   `json:"observed_version"`
 	ObservedPlanRevision int64                   `json:"observed_plan_revision"`
+	ObservedTaskVersions map[string]int64        `json:"observed_task_versions,omitempty"`
 	Status               OrchestrationTurnStatus `json:"status"`
 	Decision             *OrchestrationDecision  `json:"decision,omitempty"`
 	Failure              *Failure                `json:"failure,omitempty"`
@@ -56,18 +59,20 @@ type OrchestrationDecision struct {
 // Type should be populated; the application-layer validator enforces that
 // contract before dispatching an action to its owning domain service.
 type WorkflowAction struct {
-	ID             string              `json:"id"`
-	Type           WorkflowActionType  `json:"type"`
-	IdempotencyKey string              `json:"idempotency_key"`
-	TaskID         string              `json:"task_id,omitempty"`
-	ExecutionID    string              `json:"execution_id,omitempty"`
-	PlanChange     *PlanChangeSet      `json:"plan_change,omitempty"`
-	TaskSpec       *TaskSpec           `json:"task_spec,omitempty"`
-	TaskResult     *TaskResult         `json:"task_result,omitempty"`
-	Failure        *Failure            `json:"failure,omitempty"`
-	Interaction    *InteractionRequest `json:"interaction,omitempty"`
-	Artifact       *Artifact           `json:"artifact,omitempty"`
-	Reason         string              `json:"reason,omitempty"`
+	ID                   string              `json:"id"`
+	Type                 WorkflowActionType  `json:"type"`
+	IdempotencyKey       string              `json:"idempotency_key"`
+	TaskID               string              `json:"task_id,omitempty"`
+	ExecutionID          string              `json:"execution_id,omitempty"`
+	PlanChange           *PlanChangeSet      `json:"plan_change,omitempty"`
+	TaskSpec             *TaskSpec           `json:"task_spec,omitempty"`
+	TaskResult           *TaskResult         `json:"task_result,omitempty"`
+	Failure              *Failure            `json:"failure,omitempty"`
+	Interaction          *InteractionRequest `json:"interaction,omitempty"`
+	Artifact             *Artifact           `json:"artifact,omitempty"`
+	Reason               string              `json:"reason,omitempty"`
+	DispatchConstraints  DispatchConstraints `json:"dispatch_constraints,omitempty"`
+	ExpectedPlanRevision int64               `json:"expected_plan_revision,omitempty"`
 }
 
 type InteractionRequest struct {
@@ -85,6 +90,7 @@ const (
 	EventTaskStarted            WorkflowEventType = "task.started"
 	EventTaskStatusChanged      WorkflowEventType = "task.status_changed"
 	EventTaskProgress           WorkflowEventType = "task.progress"
+	EventTaskArtifactAdded      WorkflowEventType = "task.artifact_added"
 	EventTaskCompleted          WorkflowEventType = "task.completed"
 	EventTaskFailed             WorkflowEventType = "task.failed"
 	EventTaskCancelled          WorkflowEventType = "task.cancelled"
@@ -154,6 +160,8 @@ func ValidateDecision(decision OrchestrationDecision) error {
 
 		valid := false
 		switch action.Type {
+		case ActionStartWorkflow:
+			valid = true
 		case ActionChangePlan:
 			valid = action.PlanChange != nil
 		case ActionDispatchTask, ActionRetryExecution:

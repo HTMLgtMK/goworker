@@ -24,6 +24,7 @@ type serviceRegistration struct {
 }
 
 var serviceRegistrations = []serviceRegistration{
+	{name: "workflow", register: registerWorkflowService},
 	{name: "scheduler", register: registerSchedulerService},
 	{name: "acp", register: registerACPService},
 	{name: "status", register: registerStatusService},
@@ -37,6 +38,20 @@ func registerServices(a *Application, options applicationOptions) error {
 		if err := registration.register(a, options); err != nil {
 			return fmt.Errorf("register service %q: %w", registration.name, err)
 		}
+	}
+	return nil
+}
+
+func registerWorkflowService(a *Application, options applicationOptions) error {
+	if options.workflow == nil {
+		return nil
+	}
+	service, err := newDaemonWorkflowService(*options.workflow)
+	if err != nil {
+		return err
+	}
+	if err := a.Services.Register(service); err != nil {
+		return fmt.Errorf("register workflow service: %w", err)
 	}
 	return nil
 }

@@ -31,6 +31,16 @@ func (s *PlanService) ApplyChange(
 
 	var committed PlanRevision
 	err := s.unitOfWork.WithinWorkflowTransaction(ctx, workflowID, func(tx WorkflowTx) error {
+		if turnID != "" {
+			existing, found, err := tx.FindPlanRevisionByCreator(ctx, turnID)
+			if err != nil {
+				return err
+			}
+			if found {
+				committed = existing
+				return nil
+			}
+		}
 		state, err := tx.LoadPlanState(ctx)
 		if err != nil {
 			return err

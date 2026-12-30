@@ -58,14 +58,22 @@ Application Command
 - `PlanRevision` / `PlanRevisionHistory`：读取不可变历史。
 - `CreateExecution`：在同一事务中预留 Execution、推进 Task 到 InProgress、设置 CurrentExecutionID，并追加 ExecutionCreated / TaskStarted 事件；Runtime Start 必须在 commit 后执行。
 - `TransitionWorkflowStatus` / `TransitionTaskStatus` / `TransitionExecutionStatus`：以 Version CAS 更新状态，并与对应 WorkflowEvent / Outbox 原子提交。
+- `FinishExecution` / `ApplyRuntimeEvent`：写入 ExecutionResult / Failure；Runtime Event Receipt、Execution 状态、WorkflowEvent 和 Outbox 在同一事务中提交，重复 Runtime Event 按 Receipt 去重。
+- `CompleteTask` / `FailTask` / `AppendTaskArtifact`：Task 结果与 Artifact 更新独立于 Execution 状态，并拒绝仍有活动 Execution 的 Task 完成。
+- `CreateInteraction` / `ResolveInteraction`：Interaction 与 WorkflowEvent 原子提交；首个待处理 Interaction 使 Workflow Waiting，最后一个 Interaction 解决后恢复 Active；Action 创建 Interaction 使用持久化 IdempotencyKey 去重。
 - `EventsAfter`：按 Workflow Sequence 查询持久化事件，供 SSE Last-Event-ID 回放。
 - `ClaimOutbox` / `MarkOutboxPublished` / `ReleaseOutbox`：使用 `FOR UPDATE SKIP LOCKED` 和 lease，允许多个 Publisher 进程并发消费；`OutboxPump` 提供 at-least-once 发布循环。
 - `LoadOrchestrationInput`：在 Repeatable Read 快照中装配 Feature / Workflow / Plan / Task / Execution / Interaction。
 - `CreateOrchestrationTurn` / `ClaimOrchestrationTurns` / `CompleteOrchestrationTurn`：持久化决策轮次，使用 lease + `SKIP LOCKED` 让多个 Orchestrator Worker 竞争领取；进程崩溃后可在 lease 到期后重新领取同一 Turn。每个 Workflow 同时最多一个 pending / running Turn。
 - `BeginAction` / `CompleteAction` / `ReleaseAction`：以 Workflow + IdempotencyKey 持久化 Action 执行状态、RequestHash、lease 和 Response；重复 Action 可复用完成结果，冲突 payload 会被拒绝，过期 lease 可重新领取。
+- Dispatch Action 使用稳定 IdempotencyKey 派生 Execution ID；重复 Action 读取已有 Execution，不会再调用 Runtime.Start。Plan Revision 与 Interaction 同样按 Action / Interaction IdempotencyKey 去重。
+- `ClaimWorkflowActions` 与 `CompleteOrchestrationTurn`：Turn 完成和 Action 入队同事务，避免“决策已完成但进程在执行 Action 前崩溃”的丢失窗口；Action Queue 另有 Lease 续租和失败死信。
+- `daemon/internal/app/workflow_service.go`：通过 `app.WithWorkflowService` 注入 daemon 生命周期，启动时执行 Ping / Migration，运行 Outbox Pump、Orchestration Worker、Runtime Event Processor，并可注入 HTTP Listener / Authenticator / Authorizer。PostgreSQL `database/sql` Driver 仍由最终 daemon executable 注册并注入。
+
+`WorkflowServiceOptions` 需要注入已注册 Driver 创建的 `*sql.DB`、唯一 WorkerID（不提供时由进程生成）、RuntimeRegistry、可选 AgentCatalog、Authenticator / Authorizer 与 HTTP Listener。RuntimeRegistry 中的 Adapter 会自动接收 RuntimeEventHandler。默认 DecisionEngine 为 BasicRuleDecisionEngine；默认 ActionHandler 为 DefaultWorkflowActionHandler。
 - `RecoverableExecutions`：daemon 重启后扫描非终态 Execution，交由 Runtime Adapter 对账。
 
-SQL schema 位于 `ai-dispatch/workflow/migrations/001_workflow.sql`。核心表包括 Feature、Workflow、Task、Execution、Interaction、PlanRevision、OrchestrationTurn、WorkflowEvent、Outbox 和 Idempotency。
+SQL schema 位于 `ai-dispatch/workflow/migrations/`：`001_workflow.sql`（领域与事件表）、`002_action_queue.sql`（持久化 Action Queue）、`003_runtime_event_receipts.sql`（Runtime Event 去重）、`004_interaction_idempotency.sql`（Interaction IdempotencyKey）、`005_turn_trigger_idempotency.sql`（Outbox Event -> Turn 去重）、`006_feature_idempotency.sql`（Feature 创建幂等）、`007_feature_idempotency_hash.sql`（同一 Key 不同请求体冲突检测）。核心表包括 Feature、Workflow、Task、Execution、Interaction、PlanRevision、OrchestrationTurn、WorkflowEvent、Outbox、Idempotency、Action Queue 和 Runtime Event Receipt。
 
 `PostgresUnitOfWork` 接收 `*sql.DB`，但当前仓库尚未在 daemon composition root 注册具体 PostgreSQL Driver，也未完成真实 PostgreSQL 集成测试。调用方必须提供兼容 PostgreSQL 的 `database/sql` driver，并在启动时调用 `Migrate`。这属于本实现阶段明确保留的集成工作，不能把纯包单测等同于数据库集成验证。
 
@@ -107,7 +115,8 @@ daemon 启动后至少执行：
 4. 对 `starting` / `start_unknown` 状态执行启动结果对账，避免超时后重复启动；
 5. 通过 lease 重新领取 pending / 已过期 running OrchestrationTurn；
 6. 启动 Outbox Publisher；
-7. REST / SSE 查询始终以数据库快照和持久化事件为准。
+7. REST / SSE 查询始终以数据库快照和持久化事件为准；Action Queue 通过 Lease 重新领取未完成动作。
+8. Runtime Event Receipt 去重后再推进 Execution，不能因 Runtime 重发回调重复追加业务事件。
 
 恢复策略：支持 Resume 的 Runtime 恢复原 Execution；不支持 Resume 的 Runtime 由 Retry Policy 决定是否创建新 Execution。不得覆盖旧 Execution 历史。
 
@@ -125,11 +134,12 @@ daemon 启动后至少执行：
 
 ## 9. 尚未完成的集成项
 
-- 在 daemon 中选择并注册 PostgreSQL `database/sql` Driver；
-- 配置 DSN、连接池、TLS、健康检查和关闭顺序；
+- 在最终 daemon executable 中选择并注册 PostgreSQL `database/sql` Driver；`WithWorkflowService` 已提供 `*sql.DB` 注入点，但仓库当前未绑定具体 Driver；
+- 配置 DSN、连接池、TLS、健康检查和部署环境的关闭顺序；
 - 真实 PostgreSQL 集成测试（多连接并发 CAS、崩溃回滚、Outbox lease、migration 并发）；
-- 完整 Feature / Task / Execution / Interaction Repository 与结果更新接口；
-- Outbox Publisher 的 daemon 生命周期管理和 SSE REST handler；
+- Webhook Outbox Publisher 与 SSRF 防护；
+- HTTP / Local Runtime Adapter；
+- 旧 JSONL Task / EventLog 的显式迁移工具；
 - 旧 JSONL Task / EventLog 的显式迁移工具。
 
 这些工作不应通过在领域包中偷偷引入全局 DB 连接来完成；应由 daemon composition root 组装。

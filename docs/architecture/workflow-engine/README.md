@@ -1,6 +1,6 @@
 # Goworker Workflow Engine
 
-> 状态：Architecture baseline / 重构实施依据  
+> 状态：Architecture baseline + incremental implementation / 重构实施依据
 > 范围：Goworker Dispatcher 与多 Agent Workflow 能力重构
 
 ## 1. 定位
@@ -30,7 +30,13 @@ Goworker 是 **Agent-agnostic Workflow Engine**。它负责持久化工作目标
 11. 一个 Application Command 通过 Workflow Unit of Work 原子提交状态、PlanRevision 与 WorkflowEvent；Domain Repository 不得自行 commit。
 12. Workflow 存储面向 daemon 多进程并发；生产实现采用 PostgreSQL 行锁、CAS、事务性 Outbox 和持久化事件回放。
 
-## 3. 文档导航
+## 3. 当前实现状态
+
+领域模型、PostgreSQL UoW / Outbox、Runtime 契约、ACP Adapter、Basic Rule Orchestrator、Action Queue、Interaction、REST + SSE 与 Board 投影已有代码基础。daemon 通过 `app.WithWorkflowService` 提供可注入的生命周期组合入口。
+
+仍未达到生产完成：最终 daemon executable 尚未注册具体 PostgreSQL Driver / DSN；没有真实 PostgreSQL 集成测试；HTTP / Local Runtime、Webhook、旧 JSONL Importer 和旧 Dispatcher 灰度迁移尚未完成。详见 [实施计划](./implementation-plan.md)。
+
+## 4. 文档导航
 
 - [领域模型](./domain-model.md)：实体、关系、状态边界与结果模型。
 - [Orchestration](./orchestration.md)：Orchestrator Loop、决策契约、Plan Revision、Turn 与 Action 执行。
@@ -39,7 +45,7 @@ Goworker 是 **Agent-agnostic Workflow Engine**。它负责持久化工作目标
 - [持久化与事务](./persistence-and-transactions.md)：Unit of Work、原子提交、旧 JSONL Store 边界与恢复要求。
 - [实施计划](./implementation-plan.md)：阶段、依赖、验收标准与迁移策略。
 
-## 4. 目标架构
+## 5. 目标架构
 
 ```text
 REST + SSE API
@@ -60,7 +66,7 @@ External Agents / Agent Runtimes
 
 Runtime 事件进入 Execution Service；Execution 状态与结果提交后产生内部领域事件，唤醒 Orchestrator。Orchestrator 输出 WorkflowAction，经 Application / Domain Service 执行。状态变更产生 WorkflowEvent，供 REST 查询、SSE 和可选 Webhook 使用。
 
-## 5. 非目标与边界
+## 6. 非目标与边界
 
 - 不要求 Orchestrator 必须由 LLM 实现。Rule-based、LLM-based、Hybrid 都是可替换策略。
 - 不把 ACP Session 等同于 Workflow、Task 或 Execution。

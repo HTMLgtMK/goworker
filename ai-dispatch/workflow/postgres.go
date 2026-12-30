@@ -21,6 +21,24 @@ import (
 //go:embed migrations/001_workflow.sql
 var workflowSchemaV1 string
 
+//go:embed migrations/002_action_queue.sql
+var workflowSchemaV2 string
+
+//go:embed migrations/003_runtime_event_receipts.sql
+var workflowSchemaV3 string
+
+//go:embed migrations/004_interaction_idempotency.sql
+var workflowSchemaV4 string
+
+//go:embed migrations/005_turn_trigger_idempotency.sql
+var workflowSchemaV5 string
+
+//go:embed migrations/006_feature_idempotency.sql
+var workflowSchemaV6 string
+
+//go:embed migrations/007_feature_idempotency_hash.sql
+var workflowSchemaV7 string
+
 type PostgresUnitOfWork struct {
 	db *sql.DB
 }
@@ -165,6 +183,22 @@ func (t *postgresWorkflowTx) LoadPlanState(ctx context.Context) (PlanState, erro
 		return PlanState{}, fmt.Errorf("workflow: iterate task states: %w", err)
 	}
 	return state, nil
+}
+
+func (t *postgresWorkflowTx) FindPlanRevisionByCreator(ctx context.Context, creatorKey string) (PlanRevision, bool, error) {
+	var payload []byte
+	err := t.tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_plan_revisions WHERE workflow_id=$1 AND created_by_turn_id=$2`, t.workflowID, creatorKey).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PlanRevision{}, false, nil
+	}
+	if err != nil {
+		return PlanRevision{}, false, err
+	}
+	var revision PlanRevision
+	if err := json.Unmarshal(payload, &revision); err != nil {
+		return PlanRevision{}, false, err
+	}
+	return revision, true, nil
 }
 
 func (t *postgresWorkflowTx) CommitPlanRevision(ctx context.Context, expectedRevision int64, expectedTaskVersions map[string]int64, revision PlanRevision) error {

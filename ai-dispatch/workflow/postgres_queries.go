@@ -187,3 +187,173 @@ func (u *PostgresUnitOfWork) RecoverableExecutions(ctx context.Context, limit in
 	}
 	return loadPayloadRows[Execution](ctx, u.db, `SELECT payload_json FROM workflow_executions WHERE status IN ('created','starting','start_unknown','running','suspended') ORDER BY created_at ASC LIMIT $1`, limit)
 }
+
+func (u *PostgresUnitOfWork) GetFeature(ctx context.Context, featureID string) (Feature, error) {
+	var payload []byte
+	if err := u.db.QueryRowContext(ctx, `SELECT payload_json FROM workflow_features WHERE id=$1`, featureID).Scan(&payload); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Feature{}, ErrFeatureNotFound
+		}
+		return Feature{}, err
+	}
+	var feature Feature
+	if err := json.Unmarshal(payload, &feature); err != nil {
+		return Feature{}, err
+	}
+	rows, err := u.db.QueryContext(ctx, `SELECT status FROM workflows WHERE feature_id=$1`, featureID)
+	if err != nil {
+		return Feature{}, err
+	}
+	var results []WorkflowResult
+	for rows.Next() {
+		var status string
+		if err := rows.Scan(&status); err != nil {
+			rows.Close()
+			return Feature{}, err
+		}
+		results = append(results, WorkflowResult{Status: WorkflowStatus(status)})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Feature{}, err
+	}
+	rows.Close()
+	if len(results) > 0 {
+		feature.Status = BuildFeatureResult(feature, results).Status
+	}
+	return feature, nil
+}
+func (u *PostgresUnitOfWork) GetWorkflow(ctx context.Context, workflowID string) (Workflow, error) {
+	var payload []byte
+	if err := u.db.QueryRowContext(ctx, `SELECT payload_json FROM workflows WHERE id=$1`, workflowID).Scan(&payload); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Workflow{}, ErrWorkflowNotFound
+		}
+		return Workflow{}, err
+	}
+	var workflow Workflow
+	if err := json.Unmarshal(payload, &workflow); err != nil {
+		return Workflow{}, err
+	}
+	return workflow, nil
+}
+func (u *PostgresUnitOfWork) Tasks(ctx context.Context, workflowID string) ([]Task, error) {
+	return loadPayloadRows[Task](ctx, u.db, `SELECT payload_json FROM workflow_tasks WHERE workflow_id=$1 ORDER BY created_at,id`, workflowID)
+}
+func (u *PostgresUnitOfWork) Interactions(ctx context.Context, workflowID string) ([]Interaction, error) {
+	return loadPayloadRows[Interaction](ctx, u.db, `SELECT payload_json FROM workflow_interactions WHERE workflow_id=$1 ORDER BY created_at,id`, workflowID)
+}
+
+func (u *PostgresUnitOfWork) GetTask(ctx context.Context, workflowID, taskID string) (Task, error) {
+	var payload []byte
+	err := u.db.QueryRowContext(ctx, `SELECT payload_json FROM workflow_tasks WHERE workflow_id=$1 AND id=$2`, workflowID, taskID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Task{}, ErrTaskNotFound
+	}
+	if err != nil {
+		return Task{}, err
+	}
+	var v Task
+	if err := json.Unmarshal(payload, &v); err != nil {
+		return Task{}, err
+	}
+	return v, nil
+}
+func (u *PostgresUnitOfWork) GetExecution(ctx context.Context, workflowID, taskID, executionID string) (Execution, error) {
+	var payload []byte
+	err := u.db.QueryRowContext(ctx, `SELECT payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3`, workflowID, taskID, executionID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Execution{}, ErrExecutionNotFound
+	}
+	if err != nil {
+		return Execution{}, err
+	}
+	var v Execution
+	if err := json.Unmarshal(payload, &v); err != nil {
+		return Execution{}, err
+	}
+	return v, nil
+}
+
+var _ WorkflowEntityQueryRepository = (*PostgresUnitOfWork)(nil)
+
+func (u *PostgresUnitOfWork) GetExecutionByID(ctx context.Context, workflowID, executionID string) (Execution, error) {
+	var payload []byte
+	err := u.db.QueryRowContext(ctx, `SELECT payload_json FROM workflow_executions WHERE workflow_id=$1 AND id=$2`, workflowID, executionID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Execution{}, ErrExecutionNotFound
+	}
+	if err != nil {
+		return Execution{}, err
+	}
+	var v Execution
+	if err := json.Unmarshal(payload, &v); err != nil {
+		return Execution{}, err
+	}
+	return v, nil
+}
+
+var _ WorkflowExecutionLookup = (*PostgresUnitOfWork)(nil)
+
+func (u *PostgresUnitOfWork) Executions(ctx context.Context, workflowID string) ([]Execution, error) {
+	return loadPayloadRows[Execution](ctx, u.db, `SELECT payload_json FROM workflow_executions WHERE workflow_id=$1 ORDER BY created_at,id`, workflowID)
+}
+func (u *PostgresUnitOfWork) GetInteraction(ctx context.Context, workflowID, interactionID string) (Interaction, error) {
+	var payload []byte
+	err := u.db.QueryRowContext(ctx, `SELECT payload_json FROM workflow_interactions WHERE workflow_id=$1 AND id=$2`, workflowID, interactionID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Interaction{}, ErrInteractionNotFound
+	}
+	if err != nil {
+		return Interaction{}, err
+	}
+	var v Interaction
+	if err := json.Unmarshal(payload, &v); err != nil {
+		return Interaction{}, err
+	}
+	return v, nil
+}
+
+func (u *PostgresUnitOfWork) FindPlanRevisionByCreator(ctx context.Context, workflowID, creatorKey string) (PlanRevision, bool, error) {
+	var revision PlanRevision
+	var planJSON, changeJSON []byte
+	var createdBy sql.NullString
+	err := u.db.QueryRowContext(ctx, `SELECT revision,parent_revision,plan_json,change_set_json,created_by_turn_id,created_at FROM workflow_plan_revisions WHERE workflow_id=$1 AND created_by_turn_id=$2`, workflowID, creatorKey).Scan(&revision.Revision, &revision.ParentRevision, &planJSON, &changeJSON, &createdBy, &revision.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PlanRevision{}, false, nil
+	}
+	if err != nil {
+		return PlanRevision{}, false, err
+	}
+	revision.WorkflowID = workflowID
+	revision.CreatedByTurnID = createdBy.String
+	if err := json.Unmarshal(planJSON, &revision.Plan); err != nil {
+		return PlanRevision{}, false, err
+	}
+	if len(changeJSON) > 0 {
+		if err := json.Unmarshal(changeJSON, &revision.ChangeSet); err != nil {
+			return PlanRevision{}, false, err
+		}
+	}
+	return revision, true, nil
+}
+
+var _ PlanRevisionIdempotencyRepository = (*PostgresUnitOfWork)(nil)
+
+func (u *PostgresUnitOfWork) GetFeatureByIdempotencyKey(ctx context.Context, key string) (Feature, error) {
+	var payload []byte
+	err := u.db.QueryRowContext(ctx, `SELECT payload_json FROM workflow_features WHERE idempotency_key=$1`, key).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Feature{}, ErrFeatureNotFound
+	}
+	if err != nil {
+		return Feature{}, err
+	}
+	var feature Feature
+	if err := json.Unmarshal(payload, &feature); err != nil {
+		return Feature{}, err
+	}
+	return feature, nil
+}
+
+var _ FeatureIdempotencyRepository = (*PostgresUnitOfWork)(nil)

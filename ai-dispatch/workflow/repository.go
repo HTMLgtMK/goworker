@@ -27,6 +27,7 @@ var (
 	ErrActionIdempotencyConflict  = errors.New("workflow: action idempotency key reused with a different request")
 	ErrActionInProgress           = errors.New("workflow: action is already in progress")
 	ErrActionLeaseLost            = errors.New("workflow: action idempotency lease lost")
+	ErrActionDeadLettered         = errors.New("workflow: action exceeded retry limit and was dead-lettered")
 )
 
 // TaskStateSnapshot is the part of Task state that plan mutation must observe.
@@ -78,6 +79,7 @@ type WorkflowOutboxRepository interface {
 type WorkflowOrchestrationRepository interface {
 	CreateOrchestrationTurn(context.Context, OrchestrationTurn) error
 	ClaimOrchestrationTurns(context.Context, string, int, time.Duration) ([]OrchestrationTurn, error)
+	RenewOrchestrationTurnLease(context.Context, string, string, time.Duration) error
 	CompleteOrchestrationTurn(context.Context, string, string, *OrchestrationDecision, *Failure) (OrchestrationTurn, error)
 }
 
@@ -97,4 +99,68 @@ type WorkflowActionIdempotencyRepository interface {
 	BeginAction(context.Context, string, string, string, string, time.Duration) (ActionIdempotencyRecord, bool, error)
 	CompleteAction(context.Context, string, string, string, []byte) error
 	ReleaseAction(context.Context, string, string, string) error
+}
+
+// ExecutionStartRepository persists the runtime acknowledgement and handle
+// before the execution is considered running.
+type ExecutionStartRepository interface {
+	AcknowledgeExecutionStart(context.Context, string, string, string, int64, RuntimeHandle, string, string) (Execution, error)
+}
+
+// InteractionCommandRepository persists HITL interactions independently from
+// Task and Execution lifecycle states.
+type InteractionCommandRepository interface {
+	CreateInteraction(context.Context, Interaction, string, string) (Interaction, error)
+	ResolveInteraction(context.Context, string, string, map[string]any, string, string) (Interaction, error)
+}
+
+var (
+	ErrInteractionNotFound            = errors.New("workflow: interaction not found")
+	ErrInteractionAlreadyResolved     = errors.New("workflow: interaction is not pending")
+	ErrInteractionIdempotencyConflict = errors.New("workflow: interaction idempotency key conflicts with existing interaction")
+)
+
+var ErrFeatureNotFound = errors.New("workflow: feature not found")
+
+type WorkflowReadRepository interface {
+	GetFeature(context.Context, string) (Feature, error)
+	GetWorkflow(context.Context, string) (Workflow, error)
+	Tasks(context.Context, string) ([]Task, error)
+	Interactions(context.Context, string) ([]Interaction, error)
+}
+
+type ExecutionOutcomeRepository interface {
+	FinishExecution(context.Context, string, string, string, int64, ExecutionStatus, *ExecutionResult, *Failure, string, string) (Execution, error)
+}
+type TaskOutcomeRepository interface {
+	CompleteTask(context.Context, string, string, int64, TaskResult, string, string) (Task, error)
+	FailTask(context.Context, string, string, int64, Failure, string, string) (Task, error)
+}
+type TaskArtifactRepository interface {
+	AppendTaskArtifact(context.Context, string, string, int64, Artifact, string, string) (Task, error)
+}
+type WorkflowEntityQueryRepository interface {
+	GetTask(context.Context, string, string) (Task, error)
+	GetExecution(context.Context, string, string, string) (Execution, error)
+	Executions(context.Context, string) ([]Execution, error)
+	GetInteraction(context.Context, string, string) (Interaction, error)
+}
+
+type WorkflowExecutionLookup interface {
+	GetExecutionByID(context.Context, string, string) (Execution, error)
+}
+
+var ErrTaskDependenciesPending = errors.New("workflow: task dependencies are not complete")
+var ErrExecutionIdempotencyConflict = errors.New("workflow: execution idempotency key conflicts with existing execution")
+
+type RuntimeEventRepository interface {
+	ApplyRuntimeEvent(context.Context, string, string, RuntimeEvent) (Execution, bool, error)
+}
+
+type PlanRevisionIdempotencyRepository interface {
+	FindPlanRevisionByCreator(context.Context, string, string) (PlanRevision, bool, error)
+}
+
+type FeatureIdempotencyRepository interface {
+	GetFeatureByIdempotencyKey(context.Context, string) (Feature, error)
 }

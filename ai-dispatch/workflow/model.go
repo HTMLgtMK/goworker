@@ -73,6 +73,8 @@ const (
 type Feature struct {
 	ID                string            `json:"id"`
 	Title             string            `json:"title"`
+	IdempotencyKey    string            `json:"idempotency_key,omitempty"`
+	IdempotencyHash   string            `json:"idempotency_hash,omitempty"`
 	Description       string            `json:"description,omitempty"`
 	Requester         WorkflowRequester `json:"requester"`
 	WorkflowIDs       []string          `json:"workflow_ids,omitempty"`
@@ -137,6 +139,7 @@ type TaskSpec struct {
 	RequiredCapabilities []string `json:"required_capabilities,omitempty"`
 	PreferredAgents      []string `json:"preferred_agents,omitempty"`
 	PreferredRuntimes    []string `json:"preferred_runtimes,omitempty"`
+	WorkingDirectory     string   `json:"working_directory,omitempty"`
 }
 
 type TaskDependency struct {
@@ -171,6 +174,8 @@ type Task struct {
 type Execution struct {
 	ID              string           `json:"id"`
 	TaskID          string           `json:"task_id"`
+	WorkflowID      string           `json:"workflow_id,omitempty"`
+	IdempotencyKey  string           `json:"idempotency_key,omitempty"`
 	Sequence        int64            `json:"sequence"`
 	Status          ExecutionStatus  `json:"status"`
 	AgentID         string           `json:"agent_id,omitempty"`
@@ -194,16 +199,17 @@ type RuntimeHandle struct {
 }
 
 type Interaction struct {
-	ID          string            `json:"id"`
-	WorkflowID  string            `json:"workflow_id"`
-	TaskID      string            `json:"task_id,omitempty"`
-	ExecutionID string            `json:"execution_id,omitempty"`
-	Type        InteractionType   `json:"type"`
-	Status      InteractionStatus `json:"status"`
-	Request     map[string]any    `json:"request,omitempty"`
-	Response    map[string]any    `json:"response,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	ResolvedAt  *time.Time        `json:"resolved_at,omitempty"`
+	ID             string            `json:"id"`
+	WorkflowID     string            `json:"workflow_id"`
+	TaskID         string            `json:"task_id,omitempty"`
+	ExecutionID    string            `json:"execution_id,omitempty"`
+	Type           InteractionType   `json:"type"`
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	Status         InteractionStatus `json:"status"`
+	Request        map[string]any    `json:"request,omitempty"`
+	Response       map[string]any    `json:"response,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	ResolvedAt     *time.Time        `json:"resolved_at,omitempty"`
 }
 
 type ExecutionResult struct {
