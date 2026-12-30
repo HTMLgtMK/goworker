@@ -38,6 +38,11 @@ type RuntimeInspection struct {
 	Handle         RuntimeHandle
 	Result         *ExecutionResult
 	Failure        *Failure
+	// ManualReviewRequired means the adapter can identify the external session
+	// but cannot safely determine whether the submitted prompt ran. Retrying
+	// could duplicate side effects, so recovery must surface a durable HITL gate.
+	ManualReviewRequired bool
+	Reason               string
 }
 
 // AgentRuntime is the adapter boundary. ACP, HTTP and Local implementations

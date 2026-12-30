@@ -376,13 +376,15 @@ WITH candidates AS (
     SELECT id FROM workflow_executions
     WHERE status IN ('created','starting','start_unknown','running','suspended')
       AND (recovery_lease_until IS NULL OR recovery_lease_until <= now())
-    ORDER BY created_at ASC
+      AND (recovery_next_at IS NULL OR recovery_next_at <= now())
+    ORDER BY COALESCE(recovery_next_at, created_at) ASC, created_at ASC
     LIMIT $2
     FOR UPDATE SKIP LOCKED
 )
 UPDATE workflow_executions e
 SET recovery_lease_owner=$1,
-    recovery_lease_until=now() + ($3 * interval '1 millisecond')
+    recovery_lease_until=now() + ($3 * interval '1 millisecond'),
+    recovery_next_at=now() + interval '1 minute'
 FROM candidates c
 WHERE e.id=c.id
 RETURNING e.payload_json`, workerID, limit, lease.Milliseconds())
@@ -403,6 +405,29 @@ RETURNING e.payload_json`, workerID, limit, lease.Milliseconds())
 		executions = append(executions, execution)
 	}
 	return executions, rows.Err()
+}
+
+// RenewRecoveryClaim extends a recovery lease while a potentially slow Runtime
+// inspection or resume is in progress. It never renews a lease owned by another worker.
+func (u *PostgresUnitOfWork) RenewRecoveryClaim(ctx context.Context, workerID, executionID string, lease time.Duration) error {
+	if workerID == "" || executionID == "" {
+		return errors.New("workflow: recovery worker and execution ids are required")
+	}
+	if lease <= 0 {
+		lease = 5 * time.Minute
+	}
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_executions SET recovery_lease_until=now() + ($1 * interval '1 millisecond') WHERE id=$2 AND recovery_lease_owner=$3 AND recovery_lease_until>now()`, lease.Milliseconds(), executionID, workerID)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return errors.New("workflow: recovery lease lost")
+	}
+	return nil
 }
 
 // ReleaseRecoveryClaim releases only the lease owned by this daemon process.

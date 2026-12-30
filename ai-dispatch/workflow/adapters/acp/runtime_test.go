@@ -91,3 +91,14 @@ func TestEventQueueDropsProgressWhenFullWithoutBlocking(t *testing.T) {
 		t.Fatalf("expected queue to stay bounded at %d, got %d", eventQueueCapacity, got)
 	}
 }
+
+func TestInspectWithoutDurableSessionHandleRequiresManualReview(t *testing.T) {
+	rt := newTestRuntime(t)
+	inspection, err := rt.Inspect(context.Background(), workflow.Execution{ID: "exec-1"}, workflow.RuntimeHandle{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inspection.ManualReviewRequired || !inspection.OutcomeUnknown {
+		t.Fatalf("missing durable session handle must require manual review: %+v", inspection)
+	}
+}
