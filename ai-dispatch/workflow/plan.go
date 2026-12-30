@@ -19,6 +19,9 @@ type PlanChangeSet struct {
 	RemoveTaskIDs      []string         `json:"remove_task_ids,omitempty"`
 	AddDependencies    []TaskDependency `json:"add_dependencies,omitempty"`
 	RemoveDependencies []TaskDependency `json:"remove_dependencies,omitempty"`
+	// CompletionPolicy replaces the policy for the new revision when non-nil.
+	// Task removal never silently changes workflow completion semantics.
+	CompletionPolicy *CompletionPolicy `json:"completion_policy,omitempty"`
 }
 
 // ApplyPlanChange validates and returns a new immutable revision. The caller
@@ -28,6 +31,9 @@ func ApplyPlanChange(current PlanRevision, expectedRevision int64, change PlanCh
 		return PlanRevision{}, fmt.Errorf("%w: expected %d, current %d", ErrPlanRevisionConflict, expectedRevision, current.Revision)
 	}
 	plan := clonePlan(current.Plan)
+	if change.CompletionPolicy != nil {
+		plan.CompletionPolicy = cloneCompletionPolicy(*change.CompletionPolicy)
+	}
 	statuses := make(map[string]TaskStatus, len(taskStates)+len(change.AddTasks))
 	for id, status := range taskStates {
 		statuses[id] = status
@@ -235,7 +241,17 @@ func cloneChangeSet(change PlanChangeSet) PlanChangeSet {
 	out.RemoveTaskIDs = append([]string(nil), change.RemoveTaskIDs...)
 	out.AddDependencies = append([]TaskDependency(nil), change.AddDependencies...)
 	out.RemoveDependencies = append([]TaskDependency(nil), change.RemoveDependencies...)
+	if change.CompletionPolicy != nil {
+		policy := cloneCompletionPolicy(*change.CompletionPolicy)
+		out.CompletionPolicy = &policy
+	}
 	return out
+}
+
+func cloneCompletionPolicy(policy CompletionPolicy) CompletionPolicy {
+	policy.RequiredTaskIDs = append([]string(nil), policy.RequiredTaskIDs...)
+	policy.OptionalTaskIDs = append([]string(nil), policy.OptionalTaskIDs...)
+	return policy
 }
 
 func removeTaskEdges(edges []TaskDependency, taskID string) []TaskDependency {

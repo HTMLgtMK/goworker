@@ -33,14 +33,19 @@ func (u *PostgresUnitOfWork) CreateOrchestrationTurn(ctx context.Context, turn O
 	if turn.ObservedVersion != currentVersion || turn.ObservedPlanRevision != currentRevision {
 		return ErrOrchestrationSnapshotStale
 	}
-	if len(turn.ObservedTaskVersions) > 0 {
-		currentTasks, err := loadTaskVersionsTx(ctx, tx, turn.WorkflowID)
-		if err != nil {
-			return err
-		}
-		if !sameVersions(turn.ObservedTaskVersions, currentTasks) {
-			return ErrOrchestrationSnapshotStale
-		}
+	currentTasks, err := loadTaskVersionsTx(ctx, tx, turn.WorkflowID)
+	if err != nil {
+		return err
+	}
+	if !sameVersions(turn.ObservedTaskVersions, currentTasks) {
+		return ErrOrchestrationSnapshotStale
+	}
+	currentExecutions, err := loadExecutionVersionsTx(ctx, tx, turn.WorkflowID)
+	if err != nil {
+		return err
+	}
+	if !sameVersions(turn.ObservedExecutionVersions, currentExecutions) {
+		return ErrOrchestrationSnapshotStale
 	}
 	if turn.TriggerEventID != "" {
 		var existingTurnID string
@@ -201,7 +206,11 @@ func (u *PostgresUnitOfWork) CompleteOrchestrationTurn(ctx context.Context, work
 	if err != nil {
 		return OrchestrationTurn{}, err
 	}
-	stale := turn.ObservedVersion != currentWorkflowVersion || turn.ObservedPlanRevision != currentPlanRevision || !sameVersions(turn.ObservedTaskVersions, currentTaskVersions)
+	currentExecutionVersions, err := loadExecutionVersionsTx(ctx, tx, workflowID)
+	if err != nil {
+		return OrchestrationTurn{}, err
+	}
+	stale := turn.ObservedVersion != currentWorkflowVersion || turn.ObservedPlanRevision != currentPlanRevision || !sameVersions(turn.ObservedTaskVersions, currentTaskVersions) || !sameVersions(turn.ObservedExecutionVersions, currentExecutionVersions)
 	if stale {
 		turn.Status = OrchestrationTurnStale
 		turn.Failure = &Failure{Class: "orchestration", Code: "stale_snapshot", Message: "workflow state changed while orchestration decision was running"}
@@ -458,4 +467,22 @@ func (u *PostgresUnitOfWork) RenewOrchestrationTurnLease(ctx context.Context, wo
 		return ErrOrchestrationTurnLeaseLost
 	}
 	return nil
+}
+
+func loadExecutionVersionsTx(ctx context.Context, tx *sql.Tx, workflowID string) (map[string]int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,version FROM workflow_executions WHERE workflow_id=$1 ORDER BY id`, workflowID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	versions := make(map[string]int64)
+	for rows.Next() {
+		var id string
+		var version int64
+		if err := rows.Scan(&id, &version); err != nil {
+			return nil, err
+		}
+		versions[id] = version
+	}
+	return versions, rows.Err()
 }

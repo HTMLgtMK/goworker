@@ -35,7 +35,11 @@ func (r *OrchestrationEventRouter) PublishWorkflowEvent(ctx context.Context, eve
 	for _, task := range input.Tasks {
 		taskVersions[task.ID] = task.Version
 	}
-	turn := OrchestrationTurn{ID: id, WorkflowID: event.WorkflowID, TriggerEventID: event.ID, ObservedVersion: input.Workflow.Version, ObservedPlanRevision: input.Workflow.CurrentPlanRevision, ObservedTaskVersions: taskVersions, Status: OrchestrationTurnPending, CreatedAt: time.Now().UTC()}
+	executionVersions := make(map[string]int64, len(input.Executions))
+	for _, execution := range input.Executions {
+		executionVersions[execution.ID] = execution.Version
+	}
+	turn := OrchestrationTurn{ID: id, WorkflowID: event.WorkflowID, TriggerEventID: event.ID, ObservedVersion: input.Workflow.Version, ObservedPlanRevision: input.Workflow.CurrentPlanRevision, ObservedTaskVersions: taskVersions, ObservedExecutionVersions: executionVersions, Status: OrchestrationTurnPending, CreatedAt: time.Now().UTC()}
 	if err := r.Turns.CreateOrchestrationTurn(ctx, turn); err != nil {
 		return err
 	}

@@ -35,18 +35,19 @@ const (
 )
 
 type OrchestrationTurn struct {
-	ID                   string                  `json:"id"`
-	WorkflowID           string                  `json:"workflow_id"`
-	TriggerEventID       string                  `json:"trigger_event_id"`
-	ObservedVersion      int64                   `json:"observed_version"`
-	ObservedPlanRevision int64                   `json:"observed_plan_revision"`
-	ObservedTaskVersions map[string]int64        `json:"observed_task_versions,omitempty"`
-	Status               OrchestrationTurnStatus `json:"status"`
-	Decision             *OrchestrationDecision  `json:"decision,omitempty"`
-	Failure              *Failure                `json:"failure,omitempty"`
-	StartedAt            *time.Time              `json:"started_at,omitempty"`
-	FinishedAt           *time.Time              `json:"finished_at,omitempty"`
-	CreatedAt            time.Time               `json:"created_at"`
+	ID                        string                  `json:"id"`
+	WorkflowID                string                  `json:"workflow_id"`
+	TriggerEventID            string                  `json:"trigger_event_id"`
+	ObservedVersion           int64                   `json:"observed_version"`
+	ObservedPlanRevision      int64                   `json:"observed_plan_revision"`
+	ObservedTaskVersions      map[string]int64        `json:"observed_task_versions,omitempty"`
+	ObservedExecutionVersions map[string]int64        `json:"observed_execution_versions,omitempty"`
+	Status                    OrchestrationTurnStatus `json:"status"`
+	Decision                  *OrchestrationDecision  `json:"decision,omitempty"`
+	Failure                   *Failure                `json:"failure,omitempty"`
+	StartedAt                 *time.Time              `json:"started_at,omitempty"`
+	FinishedAt                *time.Time              `json:"finished_at,omitempty"`
+	CreatedAt                 time.Time               `json:"created_at"`
 }
 
 type OrchestrationDecision struct {

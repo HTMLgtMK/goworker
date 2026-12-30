@@ -89,3 +89,30 @@ func TestApplyPlanChangeCanAddTaskWithDependencyInSameRevision(t *testing.T) {
 		t.Fatalf("unexpected plan: %#v", next.Plan)
 	}
 }
+
+func TestApplyPlanChangeRequiresExplicitCompletionPolicyUpdateWhenRemovingPolicyTask(t *testing.T) {
+	current := PlanRevision{WorkflowID: "wf-1", Revision: 1, Plan: WorkflowPlan{
+		Tasks:            []TaskSpec{{ID: "required"}, {ID: "optional"}},
+		CompletionPolicy: CompletionPolicy{RequiredTaskIDs: []string{"required"}, OptionalTaskIDs: []string{"optional"}},
+	}}
+	_, err := ApplyPlanChange(current, 1, PlanChangeSet{RemoveTaskIDs: []string{"required"}}, map[string]TaskStatus{"required": TaskPending, "optional": TaskPending}, "turn-1")
+	if !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("expected explicit policy update to be required, got %v", err)
+	}
+
+	policy := CompletionPolicy{OptionalTaskIDs: []string{"optional"}}
+	next, err := ApplyPlanChange(current, 1, PlanChangeSet{
+		RemoveTaskIDs: []string{"required"}, CompletionPolicy: &policy,
+	}, map[string]TaskStatus{"required": TaskPending, "optional": TaskPending}, "turn-2")
+	if err != nil {
+		t.Fatalf("ApplyPlanChange with explicit policy: %v", err)
+	}
+	if len(next.Plan.CompletionPolicy.RequiredTaskIDs) != 0 || len(next.Plan.CompletionPolicy.OptionalTaskIDs) != 1 || next.Plan.CompletionPolicy.OptionalTaskIDs[0] != "optional" {
+		t.Fatalf("unexpected completion policy: %+v", next.Plan.CompletionPolicy)
+	}
+	// The immutable revision must not alias the caller's mutable policy slices.
+	policy.OptionalTaskIDs[0] = "mutated"
+	if next.Plan.CompletionPolicy.OptionalTaskIDs[0] != "optional" || next.ChangeSet.CompletionPolicy.OptionalTaskIDs[0] != "optional" {
+		t.Fatal("completion policy was not deeply cloned")
+	}
+}

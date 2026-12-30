@@ -186,7 +186,7 @@ type RecoveryCandidate struct {
 }
 
 func (c *ExecutionCoordinator) InspectRecoverable(ctx context.Context, limit int) ([]RecoveryCandidate, error) {
-	if c.Commands == nil || c.Runtimes == nil {
+	if c.Commands == nil {
 		return nil, errors.New("workflow: execution coordinator is not configured")
 	}
 	queries, ok := c.Commands.(WorkflowRepository)
@@ -196,6 +196,15 @@ func (c *ExecutionCoordinator) InspectRecoverable(ctx context.Context, limit int
 	executions, err := queries.RecoverableExecutions(ctx, limit)
 	if err != nil {
 		return nil, err
+	}
+	return c.InspectExecutions(ctx, executions)
+}
+
+// InspectExecutions reconciles only the supplied executions. Callers using
+// multi-process recovery must obtain database leases before calling this.
+func (c *ExecutionCoordinator) InspectExecutions(ctx context.Context, executions []Execution) ([]RecoveryCandidate, error) {
+	if c.Runtimes == nil {
+		return nil, errors.New("workflow: execution coordinator is not configured")
 	}
 	result := make([]RecoveryCandidate, 0, len(executions))
 	for _, execution := range executions {

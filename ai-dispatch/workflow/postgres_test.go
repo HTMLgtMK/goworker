@@ -39,6 +39,9 @@ func TestWorkflowSchemaContainsCrossProcessSafetyConstraints(t *testing.T) {
 			t.Fatalf("workflow schema is missing %q", fragment)
 		}
 	}
+	if !strings.Contains(workflowSchemaV8, "recovery_lease_owner") || !strings.Contains(workflowSchemaV8, "recovery_lease_until") || !strings.Contains(workflowSchemaV8, "idx_execution_recovery_lease") {
+		t.Fatal("recovery lease migration is incomplete")
+	}
 	statements := strings.Split(workflowSchemaV1, ";")
 	for _, statement := range statements {
 		cleaned := stripSQLLineComments(statement)

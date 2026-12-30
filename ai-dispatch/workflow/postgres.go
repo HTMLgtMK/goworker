@@ -39,6 +39,9 @@ var workflowSchemaV6 string
 //go:embed migrations/007_feature_idempotency_hash.sql
 var workflowSchemaV7 string
 
+//go:embed migrations/008_execution_recovery_leases.sql
+var workflowSchemaV8 string
+
 type PostgresUnitOfWork struct {
 	db *sql.DB
 }

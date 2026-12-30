@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 func (u *PostgresUnitOfWork) PlanRevision(ctx context.Context, workflowID string, revision int64) (PlanRevision, error) {
@@ -357,3 +358,60 @@ func (u *PostgresUnitOfWork) GetFeatureByIdempotencyKey(ctx context.Context, key
 }
 
 var _ FeatureIdempotencyRepository = (*PostgresUnitOfWork)(nil)
+
+// ClaimRecoverableExecutions atomically leases recovery candidates across all
+// daemon processes. SKIP LOCKED ensures only one process can claim a row.
+func (u *PostgresUnitOfWork) ClaimRecoverableExecutions(ctx context.Context, workerID string, limit int, lease time.Duration) ([]Execution, error) {
+	if workerID == "" {
+		return nil, errors.New("workflow: recovery worker id is required")
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	if lease <= 0 {
+		lease = 5 * time.Minute
+	}
+	rows, err := u.db.QueryContext(ctx, `
+WITH candidates AS (
+    SELECT id FROM workflow_executions
+    WHERE status IN ('created','starting','start_unknown','running','suspended')
+      AND (recovery_lease_until IS NULL OR recovery_lease_until <= now())
+    ORDER BY created_at ASC
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE workflow_executions e
+SET recovery_lease_owner=$1,
+    recovery_lease_until=now() + ($3 * interval '1 millisecond')
+FROM candidates c
+WHERE e.id=c.id
+RETURNING e.payload_json`, workerID, limit, lease.Milliseconds())
+	if err != nil {
+		return nil, fmt.Errorf("workflow: claim recoverable executions: %w", err)
+	}
+	defer rows.Close()
+	var executions []Execution
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return nil, err
+		}
+		var execution Execution
+		if err := json.Unmarshal(payload, &execution); err != nil {
+			return nil, err
+		}
+		executions = append(executions, execution)
+	}
+	return executions, rows.Err()
+}
+
+// ReleaseRecoveryClaim releases only the lease owned by this daemon process.
+func (u *PostgresUnitOfWork) ReleaseRecoveryClaim(ctx context.Context, workerID, executionID string) error {
+	if workerID == "" || executionID == "" {
+		return errors.New("workflow: recovery worker and execution ids are required")
+	}
+	_, err := u.db.ExecContext(ctx, `UPDATE workflow_executions SET recovery_lease_owner=NULL,recovery_lease_until=NULL WHERE id=$1 AND recovery_lease_owner=$2`, executionID, workerID)
+	return err
+}
+
+var _ WorkflowRecoveryRepository = (*PostgresUnitOfWork)(nil)

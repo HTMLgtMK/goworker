@@ -55,6 +55,14 @@ type WorkflowRepository interface {
 	RecoverableExecutions(context.Context, int) ([]Execution, error)
 }
 
+// WorkflowRecoveryRepository provides database-backed cross-process leases for
+// execution reconciliation. A process must hold the lease before inspecting or
+// resuming an external runtime execution.
+type WorkflowRecoveryRepository interface {
+	ClaimRecoverableExecutions(context.Context, string, int, time.Duration) ([]Execution, error)
+	ReleaseRecoveryClaim(context.Context, string, string) error
+}
+
 // WorkflowCommandRepository owns durable commands and the Workflow UoW.
 // Runtime side effects must happen after these methods commit.
 type WorkflowCommandRepository interface {

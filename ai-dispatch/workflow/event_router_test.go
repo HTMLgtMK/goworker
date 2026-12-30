@@ -44,7 +44,11 @@ func (r *routerTurns) CompleteOrchestrationTurn(context.Context, string, string,
 
 func TestOrchestrationEventRouterCreatesTurnFromConsistentSnapshot(t *testing.T) {
 	turns := &routerTurns{}
-	repo := routerRepo{input: OrchestrationInput{Workflow: Workflow{ID: "wf", Version: 7, CurrentPlanRevision: 3}}}
+	repo := routerRepo{input: OrchestrationInput{
+		Workflow:   Workflow{ID: "wf", Version: 7, CurrentPlanRevision: 3},
+		Tasks:      []Task{{ID: "task-1", Version: 4}},
+		Executions: []Execution{{ID: "exec-1", Version: 9}, {ID: "exec-2", Version: 2}},
+	}}
 	router := OrchestrationEventRouter{Repository: repo, Turns: turns, NewID: func() (string, error) { return "turn-1", nil }}
 	err := router.PublishWorkflowEvent(context.Background(), WorkflowEvent{ID: "evt-1", WorkflowID: "wf", Type: EventExecutionCompleted})
 	if err != nil {
@@ -52,6 +56,9 @@ func TestOrchestrationEventRouterCreatesTurnFromConsistentSnapshot(t *testing.T)
 	}
 	if turns.turn.ObservedVersion != 7 || turns.turn.ObservedPlanRevision != 3 || turns.turn.TriggerEventID != "evt-1" {
 		t.Fatalf("unexpected turn: %+v", turns.turn)
+	}
+	if turns.turn.ObservedTaskVersions["task-1"] != 4 || turns.turn.ObservedExecutionVersions["exec-1"] != 9 || turns.turn.ObservedExecutionVersions["exec-2"] != 2 {
+		t.Fatalf("turn did not capture task/execution versions: %+v", turns.turn)
 	}
 }
 func TestOrchestrationEventRouterKeepsEventRetryableWhenTurnActive(t *testing.T) {
