@@ -1,0 +1,97 @@
+# Workflow Engine — Orchestration
+
+## 1. 职责
+
+Orchestrator 是 Workflow 的决策引擎，负责在每个可观察事件之后判断下一步行动。它不直接访问 Store，不绕过 Domain / Application Service 修改实体。
+
+核心循环：
+
+```text
+Observe -> Decide -> Act -> Wait for Events -> Observe ...
+```
+
+- **Observe**：读取 Workflow Snapshot、当前 Plan Revision、Task / Execution / Interaction 状态和触发事件。
+- **Decide**：结合目标、策略、预算、并发约束和上下文生成 WorkflowDecision。
+- **Act**：将决策转为 WorkflowAction，经 ActionExecutor 调用领域命令。
+- **Wait**：无可执行动作时等待 Runtime、用户、Webhook、定时器或系统事件。
+
+## 2. Orchestrator 不是 Agent Runtime
+
+Orchestrator 不要求使用 LLM。实现可包括：
+
+- `RuleBasedOrchestrator`：确定性规则与状态策略。
+- `LLMOrchestrator`：基于目标和上下文动态规划。
+- `HybridOrchestrator`：规则处理确定性约束，LLM 处理任务拆解与复杂决策。
+
+LLM 只能提出决策；ActionExecutor 与 Domain Service 必须重新校验权限、状态、版本、DAG 和资源限制。
+
+## 3. 契约草案
+
+```go
+type Orchestrator interface {
+    Decide(ctx context.Context, input OrchestrationInput) (OrchestrationDecision, error)
+}
+
+type OrchestrationDecision struct {
+    Actions []WorkflowAction
+    Reason  string // 可审计的决策摘要，不保存模型内部思维链
+}
+```
+
+`OrchestrationInput` 至少包含 Workflow Snapshot、Plan Revision、Task / Execution / Interaction Snapshot、触发事件与策略上下文。
+
+`WorkflowAction` 初始动作集合：
+
+- `CreateTask`
+- `UpdateTask`
+- `RemoveTask`（语义上是受约束的弃用/取消，不抹除历史）
+- `AddDependency`, `RemoveDependency`, `UpdateDependency`
+- `DispatchTask`
+- `RetryExecution`, `ResumeExecution`
+- `CompleteTask`, `FailTask`
+- `RequestInteraction`
+- `DeliverArtifact`
+- `CompleteWorkflow`, `FailWorkflow`, `CancelWorkflow`
+- `Wait`
+
+一个 Decision 可以包含多个可并行执行的 Action。Action 执行器需要处理依赖顺序、原子边界和部分失败，不应把任意 Action 数组视为一个无条件事务。
+
+## 4. 动态 Plan 修改
+
+Orchestrator 可以根据执行结果动态增删 Task、调整依赖。修改不是原地覆盖，而是创建新的 PlanRevision。
+
+Plan 更新流程：
+
+1. Orchestrator 在 Revision N 的上下文中产生 PlanChangeSet。
+2. ActionExecutor 提交 `ExpectedRevision=N`。
+3. PlanValidator 校验 Task 引用、DAG 无环、运行态约束、权限和策略。
+4. Workflow Store 以乐观锁提交 Revision N+1。
+5. 发布 `workflow.plan.updated`，后续决策观察新版本。
+
+并发冲突时不得静默覆盖；Orchestrator 必须重新 Observe 后再决策。
+
+已启动 Task / Execution 是历史事实。删除此类 Task 必须采用 Cancel / Supersede / Obsolete 语义，保留 Execution、Result、Event 和审计记录。不能通过新 Plan 抹掉旧执行。
+
+## 5. OrchestrationTurn
+
+每次决策轮次使用持久化 `OrchestrationTurn` 记录：
+
+- `ID`, `WorkflowID`, `Revision`
+- `TriggerEventID`
+- `Status`：`Pending`, `Running`, `Decided`, `Applying`, `Completed`, `Failed`
+- Decision 摘要与 Action 列表
+- Policy / Orchestrator 版本、时间与错误
+
+同一触发事件应通过唯一约束或幂等键避免重复创建有效决策轮次。Turn 失败可恢复；Action 需要独立幂等键，避免进程崩溃恢复后重复启动 Runtime 或重复创建 Task。
+
+## 6. 执行与恢复
+
+- Workflow Revision 用于计划并发控制；Workflow Version 用于聚合状态并发控制，两者语义不同。
+- 事件可能重复、乱序或并发到达；先持久化事件，再由 Orchestration Scheduler 合并/串行化同一 Workflow 的决策轮次。
+- 不要求每个高频进度事件都触发 LLM 决策。Progress 事件可聚合、节流；生命周期与 Interaction 事件应及时触发。
+- 达到最大轮次、Token / Cost / Time Budget 或安全策略限制时，转入 Waiting 或 Require Human，不允许无限循环。
+- Action 的外部副作用采用幂等键和可对账状态；尤其处理 HTTP Start 超时但远端可能已接收的情况。
+
+## 7. 完成判定
+
+Orchestrator 负责依据 CompletionPolicy 判断是否结束 Workflow。CompletionPolicy 可表达 required / optional Task、允许失败、条件分支和动态新增 Task；不能简单假设所有 Task 都必须成功。
