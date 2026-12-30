@@ -70,25 +70,29 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 		if interaction.Type != InteractionReview || interaction.Status != InteractionResolved || interaction.TaskID == "" {
 			continue
 		}
-		if accepted, ok := interaction.Response["accepted"].(bool); ok {
-			task, exists := taskByID[interaction.TaskID]
-			if exists && task.Status == TaskInProgress {
-				if accepted {
-					result := TaskResult{Summary: "Reviewed and accepted", AcceptanceStatus: "accepted"}
-					if execution, ok := latest[task.ID]; ok && execution.Result != nil {
-						result.Summary = execution.Result.Summary
-						result.Artifacts = execution.Result.Artifacts
-					}
-					executionID := latestExecutionID(latest, task.ID)
-					addStable(WorkflowAction{ID: "complete-task:" + task.ID, Type: ActionCompleteTask, TaskID: task.ID, TaskResult: &result}, "complete-task:"+input.Workflow.ID+":"+task.ID+":"+executionID)
-				} else {
-					failure := Failure{Class: "acceptance", Code: "review_rejected", Message: "Task result was rejected during review", Retryable: false}
-					executionID := latestExecutionID(latest, task.ID)
-					addStable(WorkflowAction{ID: "fail-task:" + task.ID, Type: ActionFailTask, TaskID: task.ID, Failure: &failure}, "fail-task:"+input.Workflow.ID+":"+task.ID+":"+executionID)
-				}
-				return decision, nil
-			}
+		task, exists := taskByID[interaction.TaskID]
+		if !exists || task.Status != TaskInProgress {
+			continue
 		}
+		executionID := latestExecutionID(latest, task.ID)
+		accepted, ok := interaction.Response["accepted"].(bool)
+		if !ok {
+			failure := Failure{Class: "acceptance", Code: "review_invalid_response", Message: "Review response is missing a boolean accepted field", Retryable: false}
+			addStable(WorkflowAction{ID: "fail-task:" + task.ID, Type: ActionFailTask, TaskID: task.ID, Failure: &failure}, "fail-task:"+input.Workflow.ID+":"+task.ID+":"+executionID)
+			return decision, nil
+		}
+		if accepted {
+			result := TaskResult{Summary: "Reviewed and accepted", AcceptanceStatus: "accepted"}
+			if execution, ok := latest[task.ID]; ok && execution.Result != nil {
+				result.Summary = execution.Result.Summary
+				result.Artifacts = execution.Result.Artifacts
+			}
+			addStable(WorkflowAction{ID: "complete-task:" + task.ID, Type: ActionCompleteTask, TaskID: task.ID, TaskResult: &result}, "complete-task:"+input.Workflow.ID+":"+task.ID+":"+executionID)
+		} else {
+			failure := Failure{Class: "acceptance", Code: "review_rejected", Message: "Task result was rejected during review", Retryable: false}
+			addStable(WorkflowAction{ID: "fail-task:" + task.ID, Type: ActionFailTask, TaskID: task.ID, Failure: &failure}, "fail-task:"+input.Workflow.ID+":"+task.ID+":"+executionID)
+		}
+		return decision, nil
 	}
 
 	// Successful execution requires a separate acceptance/review interaction.

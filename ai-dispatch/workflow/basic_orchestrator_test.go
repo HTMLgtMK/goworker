@@ -66,6 +66,40 @@ func TestBasicRuleDecisionEngineCompletesAfterAcceptance(t *testing.T) {
 	}
 }
 
+func TestBasicRuleDecisionEngineFailsTaskOnMalformedReviewResponse(t *testing.T) {
+	cases := []struct {
+		name     string
+		response map[string]any
+	}{
+		{name: "missing accepted", response: map[string]any{}},
+		{name: "non-boolean accepted", response: map[string]any{"accepted": "yes"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := OrchestrationInput{
+				Workflow:     Workflow{ID: "wf", Status: WorkflowActive},
+				Plan:         PlanRevision{Plan: WorkflowPlan{Tasks: []TaskSpec{{ID: "a"}}}},
+				Tasks:        []Task{{ID: "a", Status: TaskInProgress}},
+				Executions:   []Execution{{ID: "e", TaskID: "a", Sequence: 1, Status: ExecutionSucceeded, Result: &ExecutionResult{Summary: "done"}}},
+				Interactions: []Interaction{{ID: "i", TaskID: "a", Type: InteractionReview, Status: InteractionResolved, Response: tc.response}},
+			}
+			decision, err := (BasicRuleDecisionEngine{}).Decide(context.Background(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(decision.Actions) != 1 || decision.Actions[0].Type != ActionFailTask {
+				t.Fatalf("expected malformed review to fail task, got %+v", decision)
+			}
+			if decision.Actions[0].Failure == nil || decision.Actions[0].Failure.Code != "review_invalid_response" {
+				t.Fatalf("unexpected failure payload: %+v", decision.Actions[0].Failure)
+			}
+			if err := ValidateDecision(decision); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestBasicRuleDecisionEngineDispatchIdempotencySurvivesNewTrigger(t *testing.T) {
 	base := OrchestrationInput{Workflow: Workflow{ID: "wf", Status: WorkflowActive, CurrentPlanRevision: 4}, Plan: PlanRevision{Revision: 4, Plan: WorkflowPlan{Tasks: []TaskSpec{{ID: "task-a"}}}}, Tasks: []Task{{ID: "task-a", Status: TaskPending}}}
 	firstInput := base

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -36,6 +37,9 @@ type session struct {
 	ctx       context.Context
 	running   bool
 }
+
+const eventQueueCapacity = 256
+
 type Runtime struct {
 	config      Config
 	mu          sync.Mutex
@@ -43,6 +47,8 @@ type Runtime struct {
 	closed      bool
 	onEvent     EventHandler
 	baseOnEvent EventHandler
+	eventQueue  chan workflow.RuntimeEvent
+	done        chan struct{}
 }
 
 func New(config Config) (*Runtime, error) {
@@ -55,7 +61,16 @@ func New(config Config) (*Runtime, error) {
 	if config.Worker.Name == "" {
 		config.Worker.Name = config.ID
 	}
-	return &Runtime{config: config, sessions: make(map[string]*session), onEvent: config.OnEvent, baseOnEvent: config.OnEvent}, nil
+	r := &Runtime{
+		config:      config,
+		sessions:    make(map[string]*session),
+		onEvent:     config.OnEvent,
+		baseOnEvent: config.OnEvent,
+		eventQueue:  make(chan workflow.RuntimeEvent, eventQueueCapacity),
+		done:        make(chan struct{}),
+	}
+	go r.dispatchEvents()
+	return r, nil
 }
 func (r *Runtime) ID() string             { return r.config.ID }
 func (r *Runtime) Capabilities() []string { return append([]string(nil), r.config.Capabilities...) }
@@ -67,6 +82,16 @@ func (r *Runtime) Start(ctx context.Context, request workflow.RuntimeStartReques
 	}
 	if cwd == "" {
 		return workflow.RuntimeStartResult{}, errors.New("acp runtime: task cwd is required")
+	}
+	r.mu.Lock()
+	existing := r.sessions[request.Execution.ID]
+	var existingHandle workflow.RuntimeHandle
+	if existing != nil {
+		existingHandle = workflow.RuntimeHandle{ExecutionID: request.Execution.ID, RuntimeID: r.ID(), ExternalSessionID: existing.sessionID}
+	}
+	r.mu.Unlock()
+	if existing != nil {
+		return workflow.RuntimeStartResult{Handle: existingHandle}, nil
 	}
 	client, err := r.open(ctx)
 	if err != nil {
@@ -90,6 +115,14 @@ func (r *Runtime) Start(ctx context.Context, request workflow.RuntimeStartReques
 		_ = client.Close()
 		return workflow.RuntimeStartResult{}, errors.New("acp runtime: closed")
 	}
+	if existing := r.sessions[request.Execution.ID]; existing != nil {
+		// 并发重复启动：保留已登记会话，丢弃这次新开的 worker，防止旧进程泄漏。
+		existingHandle := workflow.RuntimeHandle{ExecutionID: request.Execution.ID, RuntimeID: r.ID(), ExternalSessionID: existing.sessionID}
+		r.mu.Unlock()
+		cancel()
+		_ = client.Close()
+		return workflow.RuntimeStartResult{Handle: existingHandle}, nil
+	}
 	r.sessions[request.Execution.ID] = &session{client: client, sessionID: sessionID, cancel: cancel, ctx: runCtx, running: false}
 	r.mu.Unlock()
 	return workflow.RuntimeStartResult{Handle: handle}, nil
@@ -98,12 +131,13 @@ func (r *Runtime) Start(ctx context.Context, request workflow.RuntimeStartReques
 func (r *Runtime) Resume(ctx context.Context, execution workflow.Execution, handle workflow.RuntimeHandle) (workflow.RuntimeStartResult, error) {
 	r.mu.Lock()
 	existing := r.sessions[execution.ID]
+	var existingHandle workflow.RuntimeHandle
+	if existing != nil {
+		existingHandle = workflow.RuntimeHandle{ExecutionID: execution.ID, RuntimeID: r.ID(), ExternalSessionID: existing.sessionID}
+	}
 	r.mu.Unlock()
 	if existing != nil {
-		if existing.running {
-			return workflow.RuntimeStartResult{Handle: handle}, nil
-		}
-		return workflow.RuntimeStartResult{Handle: handle}, nil
+		return workflow.RuntimeStartResult{Handle: existingHandle}, nil
 	}
 	if handle.ExternalSessionID == "" {
 		return workflow.RuntimeStartResult{}, workflow.ErrRuntimeNotResumable
@@ -133,6 +167,13 @@ func (r *Runtime) Resume(ctx context.Context, execution workflow.Execution, hand
 		cancel()
 		_ = client.Close()
 		return workflow.RuntimeStartResult{}, errors.New("acp runtime: closed")
+	}
+	if existing := r.sessions[execution.ID]; existing != nil {
+		existingHandle := workflow.RuntimeHandle{ExecutionID: execution.ID, RuntimeID: r.ID(), ExternalSessionID: existing.sessionID}
+		r.mu.Unlock()
+		cancel()
+		_ = client.Close()
+		return workflow.RuntimeStartResult{Handle: existingHandle}, nil
 	}
 	r.sessions[execution.ID] = &session{client: client, sessionID: sessionID, cancel: cancel, ctx: runCtx, running: false}
 	r.mu.Unlock()
@@ -170,11 +211,7 @@ func (r *Runtime) StartAcknowledged(_ context.Context, execution workflow.Execut
 func (r *Runtime) runPrompt(ctx context.Context, workflowID, taskID, executionID string, client *aiacp.Client, sessionID, prompt string) {
 	client.SetCallbacks(aiacp.ClientCallbacks{
 		OnUpdate: func(update protocol.SessionUpdate) {
-			id, err := r.config.NewID()
-			if err != nil {
-				return
-			}
-			r.emit(context.Background(), workflow.RuntimeEvent{ID: id, WorkflowID: workflowID, TaskID: taskID, ExecutionID: executionID, Type: "progress", OccurredAt: time.Now().Unix(), Payload: map[string]any{"session_update": update.Update}})
+			r.queueEvent(workflowID, taskID, executionID, "progress", map[string]any{"session_update": update.Update}, nil, false)
 		},
 		OnPermission: r.config.Permission,
 	})
@@ -191,23 +228,62 @@ func (r *Runtime) runPrompt(ctx context.Context, workflowID, taskID, executionID
 					eventType = "cancelled"
 					payload = nil
 				}
-				id, idErr := r.config.NewID()
-				if idErr == nil {
-					r.emit(context.Background(), workflow.RuntimeEvent{ID: id, WorkflowID: workflowID, TaskID: taskID, ExecutionID: executionID, Type: eventType, OccurredAt: time.Now().Unix(), Payload: payload})
-				}
+				r.queueEvent(workflowID, taskID, executionID, eventType, payload, nil, true)
 			}
 		} else {
 			eventType := "completed"
 			if stopReason == "cancelled" {
 				eventType = "cancelled"
 			}
-			id, idErr := r.config.NewID()
-			if idErr == nil {
-				r.emit(context.Background(), workflow.RuntimeEvent{ID: id, WorkflowID: workflowID, TaskID: taskID, ExecutionID: executionID, Type: eventType, OccurredAt: time.Now().Unix(), Result: &workflow.ExecutionResult{Summary: stopReason, Output: map[string]any{"stop_reason": stopReason}}})
-			}
+			result := &workflow.ExecutionResult{Summary: stopReason, Output: map[string]any{"stop_reason": stopReason}}
+			r.queueEvent(workflowID, taskID, executionID, eventType, nil, result, true)
 		}
 		r.remove(executionID, client)
 	}()
+}
+
+func (r *Runtime) queueEvent(workflowID, taskID, executionID, eventType string, payload map[string]any, result *workflow.ExecutionResult, block bool) {
+	id, err := r.config.NewID()
+	if err != nil {
+		slog.Warn("acp runtime: failed to generate runtime event id; dropping event",
+			"workflow_id", workflowID, "task_id", taskID, "execution_id", executionID, "event_type", eventType, "error", err)
+		return
+	}
+	event := workflow.RuntimeEvent{
+		ID:          id,
+		WorkflowID:  workflowID,
+		TaskID:      taskID,
+		ExecutionID: executionID,
+		Type:        eventType,
+		OccurredAt:  time.Now().Unix(),
+		Payload:     payload,
+		Result:      result,
+	}
+	if block {
+		select {
+		case r.eventQueue <- event:
+		case <-r.done:
+		}
+		return
+	}
+	select {
+	case r.eventQueue <- event:
+	case <-r.done:
+	default:
+		slog.Warn("acp runtime: runtime event queue is full; dropping progress event",
+			"workflow_id", workflowID, "task_id", taskID, "execution_id", executionID, "event_id", id)
+	}
+}
+
+func (r *Runtime) dispatchEvents() {
+	for {
+		select {
+		case <-r.done:
+			return
+		case event := <-r.eventQueue:
+			r.emit(context.Background(), event)
+		}
+	}
 }
 func (r *Runtime) emit(ctx context.Context, event workflow.RuntimeEvent) {
 	r.mu.Lock()
@@ -283,9 +359,13 @@ func (r *Runtime) Cancel(ctx context.Context, execution workflow.Execution, hand
 func (r *Runtime) Inspect(ctx context.Context, execution workflow.Execution, handle workflow.RuntimeHandle) (workflow.RuntimeInspection, error) {
 	r.mu.Lock()
 	current := r.sessions[execution.ID]
+	running := false
+	if current != nil {
+		running = current.running
+	}
 	r.mu.Unlock()
 	if current != nil {
-		return workflow.RuntimeInspection{Known: true, Running: current.running, Handle: handle}, nil
+		return workflow.RuntimeInspection{Known: true, Running: running, Handle: handle}, nil
 	}
 	if handle.ExternalSessionID == "" {
 		return workflow.RuntimeInspection{Known: false, OutcomeUnknown: true, Handle: handle}, nil
@@ -323,6 +403,7 @@ func (r *Runtime) Close() error {
 		return nil
 	}
 	r.closed = true
+	close(r.done)
 	sessions := make([]*session, 0, len(r.sessions))
 	for _, s := range r.sessions {
 		sessions = append(sessions, s)

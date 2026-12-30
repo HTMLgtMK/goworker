@@ -65,6 +65,9 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 	case ActionWait:
 		return map[string]any{"status": "waiting"}, nil
 	case ActionChangePlan:
+		if action.PlanChange == nil {
+			return nil, fmt.Errorf("workflow: action %q requires a plan_change payload", action.Type)
+		}
 		if h.Plans == nil {
 			return nil, errors.New("workflow: plan service is not configured")
 		}
@@ -136,6 +139,9 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		}
 		return h.Executions.Resume(ctx, workflowID, execution)
 	case ActionCompleteTask:
+		if action.TaskResult == nil {
+			return nil, fmt.Errorf("workflow: action %q requires a task_result payload", action.Type)
+		}
 		task, err := h.Store.GetTask(ctx, workflowID, action.TaskID)
 		if err != nil {
 			return nil, err
@@ -149,6 +155,9 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		}
 		return h.Store.CompleteTask(ctx, workflowID, action.TaskID, task.Version, *action.TaskResult, eventID, action.ID)
 	case ActionFailTask:
+		if action.Failure == nil {
+			return nil, fmt.Errorf("workflow: action %q requires a failure payload", action.Type)
+		}
 		task, err := h.Store.GetTask(ctx, workflowID, action.TaskID)
 		if err != nil {
 			return nil, err
@@ -162,6 +171,9 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		}
 		return h.Store.FailTask(ctx, workflowID, action.TaskID, task.Version, *action.Failure, eventID, action.ID)
 	case ActionRequestInteraction:
+		if action.Interaction == nil {
+			return nil, fmt.Errorf("workflow: action %q requires an interaction payload", action.Type)
+		}
 		id, err := h.NewID()
 		if err != nil {
 			return nil, err
@@ -173,6 +185,9 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		interaction := Interaction{ID: id, WorkflowID: workflowID, TaskID: action.TaskID, Type: action.Interaction.Type, IdempotencyKey: action.IdempotencyKey, Status: InteractionPending, Request: action.Interaction.Request, CreatedAt: time.Now().UTC()}
 		return h.Store.CreateInteraction(ctx, interaction, eventID, action.ID)
 	case ActionDeliverArtifact:
+		if action.Artifact == nil {
+			return nil, fmt.Errorf("workflow: action %q requires an artifact payload", action.Type)
+		}
 		if h.Delivery == nil {
 			return nil, errors.New("workflow: artifact delivery is not configured")
 		}

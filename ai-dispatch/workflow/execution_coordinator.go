@@ -120,13 +120,18 @@ func (c *ExecutionCoordinator) Dispatch(ctx context.Context, workflowID string, 
 	}
 	result, startErr := runtime.Start(ctx, RuntimeStartRequest{Execution: starting, Task: task, Prompt: prompt, Metadata: metadata})
 	if startErr != nil {
+		unknownOutcome := ctx.Err() != nil || errors.Is(startErr, context.Canceled) || errors.Is(startErr, context.DeadlineExceeded)
 		var typed *RuntimeStartError
 		if errors.As(startErr, &typed) && typed.Unknown {
+			unknownOutcome = true
+		}
+		if unknownOutcome {
+			persistCtx := context.WithoutCancel(ctx)
 			eventID, idErr := c.NewID()
 			if idErr != nil {
 				return starting, idErr
 			}
-			unknown, transitionErr := c.Commands.TransitionExecutionStatus(ctx, workflowID, task.ID, starting.ID, starting.Version, ExecutionStartUnknown, eventID, causationID)
+			unknown, transitionErr := c.Commands.TransitionExecutionStatus(persistCtx, workflowID, task.ID, starting.ID, starting.Version, ExecutionStartUnknown, eventID, causationID)
 			if transitionErr != nil {
 				return starting, transitionErr
 			}
