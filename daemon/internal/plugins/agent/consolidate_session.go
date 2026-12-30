@@ -39,6 +39,9 @@ func (p *AgentPlugin) ConsolidateSession(ctx context.Context, sessionID string) 
 		if s == nil {
 			return sessionNotFoundErr(sessionID)
 		}
+		if p.memoryService != nil {
+			return p.queueServiceCheckpoint(runCtx, sessionID)
+		}
 		if _, err := s.Consolidate(runCtx); err != nil {
 			return fmt.Errorf("agent: consolidate session %q: %w", sessionID, err)
 		}

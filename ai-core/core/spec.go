@@ -78,6 +78,7 @@ type ChatRequest struct {
 	Tools      []Tool     `json:"tools,omitempty"`
 	ToolChoice ToolChoice `json:"tool_choice,omitempty"`
 	JSONMode   bool       `json:"json_mode,omitempty"`
+	MaxTokens  int        `json:"max_tokens,omitempty"`
 }
 
 // ChatResponse 非流式响应。

@@ -2,12 +2,15 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/tinguo/goworker/ai-memory"
 	runtimeagent "github.com/tinguo/goworker/ai-runtime/agent"
+	"github.com/tinguo/goworker/daemon/internal/agentcontrol"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
 )
 
@@ -15,8 +18,19 @@ import (
 
 // ---- /memory 命令 ----
 
+func authorizeMemoryCommand(ctx *model.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("memory: command context is required: %w", memory.ErrUnauthorized)
+	}
+	if agentcontrol.HasACPMemoryTransportGrant(ctx.Ctx) &&
+		!agentcontrol.ACPMemoryTransportGrantFromCtx(ctx.Ctx).AllowsManagement() {
+		return fmt.Errorf("memory: ACP transport is not authorized for management: %w", memory.ErrUnauthorized)
+	}
+	return nil
+}
+
 func (p *AgentPlugin) handleMemory(ctx *model.Context) error {
-	if p.memory == nil {
+	if p.memoryService == nil && p.memory == nil {
 		ctx.Writer("memory 未启用（检查 config.yaml 的 memory.enabled 与存储目录权限）\n")
 		return nil
 	}
@@ -24,6 +38,9 @@ func (p *AgentPlugin) handleMemory(ctx *model.Context) error {
 	if len(args) == 0 {
 		p.memoryHelp(ctx)
 		return nil
+	}
+	if p.memoryService != nil && args[0] != "profile" {
+		return p.handleServiceMemory(ctx, args)
 	}
 
 	switch args[0] {
@@ -157,6 +174,133 @@ func (p *AgentPlugin) handleMemory(ctx *model.Context) error {
 	return nil
 }
 
+func (p *AgentPlugin) handleServiceMemory(ctx *model.Context, args []string) error {
+	actor := memory.Actor{Kind: memory.ActorOperator, ID: "memory-command"}
+	commandContext := ctx.Ctx
+	if commandContext == nil {
+		commandContext = context.Background()
+	}
+	switch args[0] {
+	case "help":
+		p.memoryHelp(ctx)
+	case "add":
+		if len(args) < 2 {
+			ctx.Writer("用法: /memory add <要记住的事实>\n")
+			return nil
+		}
+		content := strings.TrimSpace(strings.Join(args[1:], " "))
+		key := fmt.Sprintf("manual:%x", sha256.Sum256([]byte(content)))
+		item, err := p.memoryService.Remember(commandContext, actor, memory.ManualInput{
+			Key: key, Category: memory.CategoryKnowledge, Scope: memory.Scope{Kind: memory.ScopeGlobal},
+			Content: content, Tags: []string{"manual"},
+		})
+		if err != nil {
+			ctx.Writer(fmt.Sprintf("✘ %v\n", err))
+			return nil
+		}
+		ctx.Writer(fmt.Sprintf("✔ added %s\n", item.ID))
+	case "search", "list":
+		limit, query := 20, ""
+		if args[0] == "search" {
+			if len(args) < 2 {
+				ctx.Writer("用法: /memory search <关键词> [条数]\n")
+				return nil
+			}
+			limit, query = 8, strings.Join(args[1:], " ")
+			if len(args) >= 3 {
+				if parsed, err := strconv.Atoi(args[len(args)-1]); err == nil && parsed > 0 {
+					limit = parsed
+					query = strings.Join(args[1:len(args)-1], " ")
+				}
+			}
+		}
+		search := memory.SearchQuery{Text: query, Scope: memory.Scope{Kind: memory.ScopeGlobal}, Categories: serviceFactCategories, Limit: limit}
+		var items []memory.Item
+		var err error
+		if args[0] == "search" {
+			items, err = p.memoryService.Search(commandContext, actor, search)
+		} else {
+			items, err = p.memoryService.List(commandContext, actor, search)
+		}
+		if err != nil {
+			ctx.Writer(fmt.Sprintf("✘ %v\n", err))
+			return nil
+		}
+		if len(items) == 0 {
+			ctx.Writer("(no matching facts)\n")
+			return nil
+		}
+		ctx.Writer(fmt.Sprintf("facts: %d\n\n", len(items)))
+		for i, item := range items {
+			ctx.Writer(fmt.Sprintf("  #%d [%s|%s] %s (%s)\n", i+1, item.ID, item.Key,
+				runtimeagent.Truncate(runtimeagent.OneLine(item.Content), 160), item.UpdatedAt.Format("01-02 15:04")))
+		}
+	case "tasks":
+		limit := 10
+		if len(args) >= 2 {
+			if parsed, err := strconv.Atoi(args[1]); err == nil && parsed > 0 {
+				limit = parsed
+			}
+		}
+		items, err := p.memoryService.List(commandContext, actor, memory.SearchQuery{
+			Scope: memory.Scope{Kind: memory.ScopeGlobal}, Categories: []memory.Category{memory.CategoryTask},
+			Limit: limit, IncludeHistory: true,
+		})
+		if err != nil {
+			ctx.Writer(fmt.Sprintf("✘ %v\n", err))
+			return nil
+		}
+		p.writeServiceTasks(ctx, items)
+	case "forget":
+		if len(args) < 2 {
+			ctx.Writer("用法: /memory forget <id> [id...]\n")
+			return nil
+		}
+		for _, id := range args[1:] {
+			item, err := p.memoryService.Get(commandContext, actor, memory.ItemID(id))
+			if err == nil && item.Category == memory.CategoryTask {
+				err = fmt.Errorf("task items must be closed, not forgotten")
+			}
+			if err == nil {
+				err = p.memoryService.Forget(commandContext, actor, item.ID, item.Revision)
+			}
+			if err != nil {
+				ctx.Writer(fmt.Sprintf("✘ %v\n", err))
+				return nil
+			}
+		}
+		ctx.Writer(fmt.Sprintf("✔ forgot %d\n", len(args)-1))
+	default:
+		ctx.Writer(fmt.Sprintf("未知子命令: %s（使用 /memory help 查看用法）\n", args[0]))
+	}
+	return nil
+}
+
+var serviceFactCategories = []memory.Category{
+	memory.CategoryProfile, memory.CategoryPreference, memory.CategoryKnowledge,
+	memory.CategoryExperience, memory.CategoryLegacy,
+}
+
+func (p *AgentPlugin) writeServiceTasks(ctx *model.Context, items []memory.Item) {
+	if len(items) == 0 {
+		ctx.Writer("(no tasks yet — run /agent then /compact or /new to checkpoint)\n")
+		return
+	}
+	ctx.Writer(fmt.Sprintf("tasks: %d\n\n", len(items)))
+	for i, item := range items {
+		var value struct {
+			Summary   string   `json:"summary"`
+			NextSteps []string `json:"next_steps"`
+		}
+		_ = json.Unmarshal(item.Value, &value)
+		ctx.Writer(fmt.Sprintf("  #%d [%s|%s] %s\n     %s\n", i+1, item.ID, item.Status,
+			runtimeagent.Truncate(runtimeagent.OneLine(item.Content), 80), runtimeagent.Truncate(runtimeagent.OneLine(value.Summary), 160)))
+		if len(value.NextSteps) > 0 {
+			ctx.Writer("     下一步: " + strings.Join(value.NextSteps, "；") + "\n")
+		}
+	}
+}
+
 func (p *AgentPlugin) memoryHelp(ctx *model.Context) {
 	ctx.Writer("Usage:\n")
 	ctx.Writer("  /memory                 — show this help\n")
@@ -181,7 +325,7 @@ func (p *AgentPlugin) handleTask(ctx *model.Context) error {
 }
 
 func (p *AgentPlugin) handleTaskLocked(ctx *model.Context) error {
-	if p.memory == nil {
+	if p.memoryService == nil && p.memory == nil {
 		ctx.Writer("memory 未启用（检查 config.yaml 的 memory.enabled 与存储目录权限）\n")
 		return nil
 	}
@@ -189,6 +333,9 @@ func (p *AgentPlugin) handleTaskLocked(ctx *model.Context) error {
 	if len(args) == 0 {
 		p.taskHelp(ctx)
 		return nil
+	}
+	if p.memoryService != nil {
+		return p.handleServiceTask(ctx, args)
 	}
 
 	switch args[0] {
@@ -263,6 +410,87 @@ func (p *AgentPlugin) handleTaskLocked(ctx *model.Context) error {
 			ctx.Writer("✔ Session consolidated (no new memory)\n")
 		}
 
+	default:
+		ctx.Writer(fmt.Sprintf("未知子命令: %s（使用 /task help 查看用法）\n", args[0]))
+	}
+	return nil
+}
+
+func (p *AgentPlugin) handleServiceTask(ctx *model.Context, args []string) error {
+	actor := memory.Actor{Kind: memory.ActorOperator, ID: "memory-command"}
+	commandContext := ctx.Ctx
+	if commandContext == nil {
+		commandContext = context.Background()
+	}
+	switch args[0] {
+	case "help":
+		p.taskHelp(ctx)
+	case "list":
+		items, err := p.memoryService.List(commandContext, actor, memory.SearchQuery{
+			Scope: memory.Scope{Kind: memory.ScopeGlobal}, Categories: []memory.Category{memory.CategoryTask}, Limit: 20,
+		})
+		if err != nil {
+			ctx.Writer(fmt.Sprintf("✘ %v\n", err))
+			return nil
+		}
+		p.writeServiceTasks(ctx, items)
+	case "start":
+		if len(args) < 2 {
+			ctx.Writer("用法: /task start <任务标题>\n")
+			return nil
+		}
+		item, err := p.memoryService.Remember(commandContext, actor, memory.ManualInput{
+			Category: memory.CategoryTask, Scope: memory.Scope{Kind: memory.ScopeGlobal},
+			Content: strings.TrimSpace(strings.Join(args[1:], " ")),
+		})
+		if err != nil {
+			ctx.Writer(fmt.Sprintf("✘ %v\n", err))
+			return nil
+		}
+		ctx.Writer(fmt.Sprintf("✔ 已创建 task %s，后续对话将在检查点时归入\n", item.ID))
+	case "end":
+		var item memory.Item
+		var err error
+		if len(args) >= 2 {
+			item, err = p.memoryService.Get(commandContext, actor, memory.ItemID(args[1]))
+		} else {
+			items, listErr := p.memoryService.List(commandContext, actor, memory.SearchQuery{
+				Scope: memory.Scope{Kind: memory.ScopeGlobal}, Categories: []memory.Category{memory.CategoryTask}, Limit: 1,
+			})
+			if listErr != nil {
+				err = listErr
+			} else if len(items) > 0 {
+				item = items[0]
+			}
+		}
+		if err != nil {
+			ctx.Writer(fmt.Sprintf("✘ %v\n", err))
+			return nil
+		}
+		if item.ID == "" {
+			ctx.Writer("(no open task to close)\n")
+			return nil
+		}
+		if item.Category != memory.CategoryTask {
+			ctx.Writer("✘ item is not a task\n")
+			return nil
+		}
+		if _, err := p.memoryService.Archive(commandContext, actor, item.ID, item.Revision); err != nil {
+			ctx.Writer(fmt.Sprintf("✘ %v\n", err))
+			return nil
+		}
+		ctx.Writer(fmt.Sprintf("✔ 已关闭 task %s\n", item.ID))
+	case "checkpoint":
+		runtime, err := p.sessionRuntimeIn(ctx.Ctx)
+		if err != nil || runtime == nil {
+			ctx.Writer("✘ service-backed checkpoint requires an active session\n")
+			return nil
+		}
+		if _, err := p.requestMemoryCheckpoint(ctx.Ctx, runtime.ID); err != nil {
+			ctx.Writer(fmt.Sprintf("✘ service-backed checkpoint unavailable: %v\n", err))
+			return nil
+		}
+		ctx.Writer(fmt.Sprintf("✔ checkpoint queued for session %s\n", runtime.ID))
 	default:
 		ctx.Writer(fmt.Sprintf("未知子命令: %s（使用 /task help 查看用法）\n", args[0]))
 	}

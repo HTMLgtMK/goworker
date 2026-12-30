@@ -141,7 +141,7 @@ func (s *daemonWorkflowService) Start() error {
 			cancel()
 			return errors.New("workflow service: HTTP listener requires authenticator and authorizer")
 		}
-		handler, err := workflowhttp.New(store, plans, s.options.Authenticator, s.options.Authorizer, s.options.NewID)
+		handler, err := workflowhttp.New(store, plans, s.options.Authenticator, s.options.Authorizer, workflowhttp.IDGenerator(s.options.NewID))
 		if err != nil {
 			cancel()
 			return err

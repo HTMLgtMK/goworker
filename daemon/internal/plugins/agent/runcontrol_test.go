@@ -408,6 +408,7 @@ func newPersistedPlugin(t *testing.T, pv core.Provider) *AgentPlugin {
 	cfg.Session.Dir = root
 	cfg.Session.Enabled = true
 	cfg.Memory.Enabled = false
+	cfg.Memory.Backend = runtimeconfig.MemoryBackendLegacy
 	hub := initHub(cfg)
 	p := NewPlugin(cfg, runtimeconfig.Paths{})
 	if err := p.Init(hub); err != nil {

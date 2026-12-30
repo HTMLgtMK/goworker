@@ -40,17 +40,30 @@ type RunRequest struct {
 	ToolOptions ToolCollectionOptions
 	// ToolSource 是本轮请求的连接级工具源（nil = 无）。
 	// 惰性调用：probe 发生在 Session.Run 收集工具的时机。
-	ToolSource func(ctx context.Context) []core.Tool
+	ToolSource  func(ctx context.Context) []core.Tool
+	MemoryGrant memory.RunGrant
 
 	securitySnapshot *session.SecurityState
 }
 
 // ToolCollectionOptions controls which built-in tools are collected for a run.
 // The zero value preserves the normal tool set; request-scoped tools are independent.
+type RunMemoryAccess struct {
+	Actor     memory.Actor
+	Grant     memory.RunGrant
+	Scope     memory.Scope
+	SessionID string
+}
+
+func (a RunMemoryAccess) Validate() error {
+	return a.Grant.ValidateRecallAccess(a.Actor, a.SessionID, a.Scope)
+}
+
 type ToolCollectionOptions struct {
 	DisableDefaultTools bool
 	// HostTools collects host-owned tools separately from request tool sources.
-	HostTools *core.HostToolCollector
+	HostTools    *core.HostToolCollector
+	MemoryAccess RunMemoryAccess
 }
 
 type RenderKind string
@@ -103,6 +116,10 @@ type ConversationStore interface {
 
 // RunStateJournal 是 Run 状态持久化接口；*session.RunJournalStore 实现它。
 // State 使用 string，避免 session 反向依赖 agent。
+type AdmittedEvidenceCommitter interface {
+	CommitAdmittedInput(msgs []core.Message, inputMsgID string, grant memory.RunGrant) ([]core.Message, bool, error)
+}
+
 type RunStateJournal interface {
 	AppendState(rec session.RunStateRecord) error
 }
@@ -135,12 +152,16 @@ type SessionDeps struct {
 	AuditDir                 string                                            // sandbox 审计落盘目录
 	CWD                      string                                            // 会话工作目录（client 经 wire 声明、宿主校验后注入）；空 = 未声明，工具回退 cfg.AllowedWorkDir
 	Memory                   *memory.Client                                    // nil = 禁用
+	MemoryReader             memory.RunReaderCapability
+	MemoryScope              memory.Scope
 	// CollectTools assembles built-in, plugin, and session resources for each run.
 	CollectTools         func(cfg *sandbox.Config, options ToolCollectionOptions) []core.Tool
 	NewProvider          func(cfg *runtimeconfig.Config) (core.Provider, error)            // 按当前 default_provider 构造协议适配器
 	NewReviewer          func(cfg *runtimeconfig.Config) (middlewares.AutoReviewer, error) // 构造独立审查请求，可复用聊天 provider 配置
 	Instruction          *memory.InstructionSet                                            // 会话边界刷新（Init / /new 经 startSession 重载）
 	Store                ConversationStore                                                 // nil = 持久化禁用（接口字段必须真 nil，typed-nil 会让禁用判断失效）
+	EvidenceCommitter    AdmittedEvidenceCommitter                                         // nil = no memory evidence admission
+	EvidenceSignals      chan<- memory.EvidenceSignal                                      // bounded nonblocking committed-evidence hints
 	SecurityStore        SecurityStateStore                                                // nil = session 安全状态不可持久化
 	RunJournal           RunStateJournal                                                   // nil = Run 状态不持久化（接口字段必须真 nil，typed-nil 陷阱同 Store）
 	RunEvents            EventJournal                                                      // nil = 不启用事件流（P2+P3 的 daemon 不接线，openQuestion ④；P5 随 x-goworker 协议接入；接口字段必须真 nil，typed-nil 陷阱同 Store/RunJournal）

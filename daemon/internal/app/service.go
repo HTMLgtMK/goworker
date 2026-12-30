@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	aiacp "github.com/tinguo/goworker/ai-acp"
+	memory "github.com/tinguo/goworker/ai-memory"
 	"github.com/tinguo/goworker/ai-runtime/observe"
 	"github.com/tinguo/goworker/daemon/internal/app/config"
 	"github.com/tinguo/goworker/daemon/internal/core/model"
@@ -28,6 +29,7 @@ var serviceRegistrations = []serviceRegistration{
 	{name: "scheduler", register: registerSchedulerService},
 	{name: "acp", register: registerACPService},
 	{name: "status", register: registerStatusService},
+	{name: "memory-http", register: registerMemoryHTTPService},
 }
 
 // registerServices wires every application-owned service into the generic core
@@ -84,14 +86,15 @@ func registerACPService(a *Application, options applicationOptions) error {
 		logger = a.Log.Logger
 	}
 	acp, err := newACPService(acpServiceOptions{
-		socketPath:              a.Config.Frontend.ACP.Socket,
-		observer:                a.telemetry.Observer(),
-		connection:              options.acpConnection,
-		providerWriteAuthorizer: options.providerWriteAuthorizer,
-		evaluate:                a.Engine.Eval,
-		commands:                a.Engine.Commands,
-		sessions:                sessions,
-		logger:                  logger,
+		socketPath:                 a.Config.Frontend.ACP.Socket,
+		observer:                   a.telemetry.Observer(),
+		connection:                 options.acpConnection,
+		providerWriteAuthorizer:    options.providerWriteAuthorizer,
+		memoryTransportGrantIssuer: options.memoryTransportGrantIssuer,
+		evaluate:                   a.Engine.Eval,
+		commands:                   a.Engine.Commands,
+		sessions:                   sessions,
+		logger:                     logger,
 	})
 	if err != nil {
 		return fmt.Errorf("construct ACP service: %w", err)
@@ -114,14 +117,15 @@ func resolveACPSessions(a *Application) (model.SessionSource, error) {
 }
 
 type acpServiceOptions struct {
-	observer                observe.Observer
-	socketPath              string
-	connection              io.ReadWriteCloser
-	providerWriteAuthorizer acpservice.ProviderWriteAuthorizer
-	evaluate                acpservice.Evaluator
-	commands                func() []model.Command
-	sessions                model.SessionSource
-	logger                  *slog.Logger
+	observer                   observe.Observer
+	socketPath                 string
+	connection                 io.ReadWriteCloser
+	providerWriteAuthorizer    acpservice.ProviderWriteAuthorizer
+	memoryTransportGrantIssuer acpservice.MemoryTransportGrantIssuer
+	evaluate                   acpservice.Evaluator
+	commands                   func() []model.Command
+	sessions                   model.SessionSource
+	logger                     *slog.Logger
 }
 
 // newACPService constructs the daemon's main ACP endpoint without starting it.
@@ -156,6 +160,12 @@ func newACPService(options acpServiceOptions) (*acpservice.Service, error) {
 		// identity, so its default remains deny.
 		providerWriteAuthorizer = func(string) bool { return true }
 	}
+	memoryGrantIssuer := options.memoryTransportGrantIssuer
+	if memoryGrantIssuer == nil && options.connection == nil {
+		memoryGrantIssuer = func(string) memory.ACPTransportGrant {
+			return memory.NewLocalUnixACPTransportGrant()
+		}
+	}
 
 	// 无会话数据源时显式关闭 loader/lister 自动发现：FrontendHandler 静态实现
 	// 了这两个接口，auto-discovery 会让 initialize 通告 loadSession，客户端随即
@@ -172,7 +182,7 @@ func newACPService(options acpServiceOptions) (*acpservice.Service, error) {
 	// gate 全 daemon 一份：prompt 执行与会话切换（session/new、load-current）跨
 	// 所有连接互斥。放在工厂闭包里被捕获，每连接 handler 共享同一把门禁。
 	return acpservice.NewService(
-		acpservice.NewObservedFrontendHandlerFactory(options.evaluate, options.commands, options.sessions, acpservice.NewSessionGate(), options.observer, providerWriteAuthorizer),
+		acpservice.NewObservedFrontendHandlerFactoryWithMemoryGrantIssuer(options.evaluate, options.commands, options.sessions, acpservice.NewSessionGate(), options.observer, providerWriteAuthorizer, memoryGrantIssuer),
 		listenerFactory,
 		serverOptions...,
 	), nil

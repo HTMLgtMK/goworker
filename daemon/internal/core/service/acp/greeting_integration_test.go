@@ -59,6 +59,7 @@ func TestGreetingWireLifecycle(t *testing.T) {
 	cfg.Session.Enabled = true
 	cfg.Session.Dir = t.TempDir()
 	cfg.Memory.Enabled = true
+	cfg.Memory.Backend = runtimeconfig.MemoryBackendLegacy
 	cfg.Memory.Dir = t.TempDir()
 	parent := t.TempDir()
 	cfg.Sandbox.AllowedWorkDir = filepath.Join(parent, "allowed")

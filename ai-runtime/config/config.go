@@ -14,6 +14,14 @@ import (
 const defaultContextWindow = 256000
 const maxReviewerTimeoutSeconds = int64((1<<63 - 1) / 1_000_000_000)
 
+const (
+	maxMemoryServiceIdleSeconds       = 86400
+	maxMemoryServiceExtractTokens     = 1000000
+	maxMemoryServiceDailyTokens       = 10000000
+	maxMemoryServiceJobTimeoutSeconds = 3600
+	maxMemoryServiceAttempts          = 10
+)
+
 // DefaultLLM 返回默认 LLM 配置（不含 APIKey）。
 func DefaultLLM() LLMConfig {
 	return LLMConfig{
@@ -349,7 +357,16 @@ func validProviderName(name string) bool {
 // DefaultMemory 返回默认记忆配置。Dir 留空，由宿主按配置目录派生。
 func DefaultMemory() MemoryConfig {
 	return MemoryConfig{
-		Enabled:           true,
+		Enabled: true,
+		Backend: MemoryBackendService,
+		Service: MemoryServiceConfig{
+			IdleSeconds:            1800,
+			ExtractTokens:          8000,
+			ConsolidateIdleSeconds: 300,
+			DailyTokens:            40000,
+			JobTimeoutSeconds:      30,
+			MaxAttempts:            3,
+		},
 		TaskKeep:          50,
 		TaskInjectN:       3,
 		LtmInjectTopK:     8,
@@ -358,6 +375,63 @@ func DefaultMemory() MemoryConfig {
 		UserMaxChars:      1500,
 		AgentsMaxChars:    4096,
 	}
+}
+
+func (c MemoryConfig) Validate() error {
+	if c.Backend != MemoryBackendLegacy && c.Backend != MemoryBackendService {
+		return fmt.Errorf("memory.backend must be %q or %q", MemoryBackendLegacy, MemoryBackendService)
+	}
+	s := c.Service
+	if s.IdleSeconds < 1 || s.IdleSeconds > maxMemoryServiceIdleSeconds {
+		return fmt.Errorf("memory.service.idle_seconds must be between 1 and %d", maxMemoryServiceIdleSeconds)
+	}
+	if s.ExtractTokens < 1 || s.ExtractTokens > maxMemoryServiceExtractTokens {
+		return fmt.Errorf("memory.service.extract_tokens must be between 1 and %d", maxMemoryServiceExtractTokens)
+	}
+	if s.ConsolidateIdleSeconds < 1 || s.ConsolidateIdleSeconds > maxMemoryServiceIdleSeconds {
+		return fmt.Errorf("memory.service.consolidate_idle_seconds must be between 1 and %d", maxMemoryServiceIdleSeconds)
+	}
+	if s.DailyTokens < 1 || s.DailyTokens > maxMemoryServiceDailyTokens {
+		return fmt.Errorf("memory.service.daily_tokens must be between 1 and %d", maxMemoryServiceDailyTokens)
+	}
+	if s.JobTimeoutSeconds < 1 || s.JobTimeoutSeconds > maxMemoryServiceJobTimeoutSeconds {
+		return fmt.Errorf("memory.service.job_timeout_seconds must be between 1 and %d", maxMemoryServiceJobTimeoutSeconds)
+	}
+	if s.MaxAttempts < 1 || s.MaxAttempts > maxMemoryServiceAttempts {
+		return fmt.Errorf("memory.service.max_attempts must be between 1 and %d", maxMemoryServiceAttempts)
+	}
+	if s.Automatic {
+		if c.Backend != MemoryBackendService {
+			return fmt.Errorf("memory.service.automatic requires memory.backend=%q", MemoryBackendService)
+		}
+		if strings.TrimSpace(s.ProviderName) == "" || strings.TrimSpace(s.Model) == "" {
+			return fmt.Errorf("memory.service.automatic requires an explicit provider_name and model")
+		}
+	}
+	if s.HTTP.Enabled {
+		if c.Backend != MemoryBackendService {
+			return fmt.Errorf("memory.service.http.enabled requires memory.backend=%q", MemoryBackendService)
+		}
+		if strings.TrimSpace(s.HTTP.TokenFile) == "" {
+			return fmt.Errorf("memory.service.http.token_file is required when HTTP is enabled")
+		}
+	}
+	return nil
+}
+
+// ValidateWithLLM also checks automatic memory selections against the shared provider registry.
+func (c MemoryConfig) ValidateWithLLM(llm LLMConfig) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if !c.Service.Automatic {
+		return nil
+	}
+	llm.Current = CurrentConfig{Provider: c.Service.ProviderName, Model: c.Service.Model}
+	if _, _, err := llm.ResolveCurrent(); err != nil {
+		return fmt.Errorf("memory: %w", err)
+	}
+	return nil
 }
 
 // ValidateDefaultApprovalMode rejects unsupported defaults instead of silently changing policy.

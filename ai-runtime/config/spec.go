@@ -102,18 +102,43 @@ type ReviewerConfig struct {
 	MaxConcurrent  int            `yaml:"max_concurrent"`
 }
 
+const (
+	MemoryBackendLegacy  = "legacy"
+	MemoryBackendService = "service"
+)
+
 // MemoryConfig 是 agent 记忆模块（MTM 任务档案 + LTM 事实条目）的配置。
 // 声明式指令层（USER.md + AGENTS.md）与记忆组件同开关：Enabled=false 时两者都关。
 type MemoryConfig struct {
-	Dir               string  `yaml:"dir"`                 // 存储目录，默认 <DefaultDir>/memory
-	Enabled           bool    `yaml:"enabled"`             // false = 整个记忆模块关闭
-	TaskKeep          int     `yaml:"task_keep"`           // 保留任务档案数，0 = 不裁剪
-	TaskInjectN       int     `yaml:"task_inject_n"`       // 会话边界时注入最近 N 个未完成任务
-	LtmInjectTopK     int     `yaml:"ltm_inject_top_k"`    // 会话边界时注入相关事实条数
-	LtmExtract        bool    `yaml:"ltm_extract"`         // 检查点固化时是否 LLM 抽取 LTM
-	InjectBudgetRatio float64 `yaml:"inject_budget_ratio"` // 注入块占 context 窗口的比例上限（0-1）
-	UserMaxChars      int     `yaml:"user_max_chars"`      // USER.md 画像容量上限（rune），超限 profile 工具报错
-	AgentsMaxChars    int     `yaml:"agents_max_chars"`    // AGENTS.md（全局+项目合并）注入上限，超出截断
+	Dir               string              `yaml:"dir"`     // 存储目录，默认 <DefaultDir>/memory
+	Enabled           bool                `yaml:"enabled"` // false = 整个记忆模块关闭
+	Backend           string              `yaml:"backend"` // service is the default; legacy remains selectable
+	Service           MemoryServiceConfig `yaml:"service"`
+	TaskKeep          int                 `yaml:"task_keep"`           // 保留任务档案数，0 = 不裁剪
+	TaskInjectN       int                 `yaml:"task_inject_n"`       // 会话边界时注入最近 N 个未完成任务
+	LtmInjectTopK     int                 `yaml:"ltm_inject_top_k"`    // 会话边界时注入相关事实条数
+	LtmExtract        bool                `yaml:"ltm_extract"`         // 检查点固化时是否 LLM 抽取 LTM
+	InjectBudgetRatio float64             `yaml:"inject_budget_ratio"` // 注入块占 context 窗口的比例上限（0-1）
+	UserMaxChars      int                 `yaml:"user_max_chars"`      // USER.md 画像容量上限（rune），超限 profile 工具报错
+	AgentsMaxChars    int                 `yaml:"agents_max_chars"`    // AGENTS.md（全局+项目合并）注入上限，超出截断
+}
+
+type MemoryServiceConfig struct {
+	Automatic              bool             `yaml:"automatic"`
+	ProviderName           string           `yaml:"provider_name,omitempty"`
+	Model                  string           `yaml:"model,omitempty"`
+	IdleSeconds            int              `yaml:"idle_seconds"`
+	ExtractTokens          int              `yaml:"extract_tokens"`
+	ConsolidateIdleSeconds int              `yaml:"consolidate_idle_seconds"`
+	DailyTokens            int              `yaml:"daily_tokens"`
+	JobTimeoutSeconds      int              `yaml:"job_timeout_seconds"`
+	MaxAttempts            int              `yaml:"max_attempts"`
+	HTTP                   MemoryHTTPConfig `yaml:"http"`
+}
+
+type MemoryHTTPConfig struct {
+	Enabled   bool   `yaml:"enabled"`
+	TokenFile string `yaml:"token_file,omitempty"`
 }
 
 // SessionConfig 是会话持久化模块的配置。

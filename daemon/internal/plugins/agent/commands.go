@@ -162,6 +162,7 @@ func (p *AgentPlugin) admitAgent(ctx *model.Context, input string) (runtimeagent
 		Input:           core.TextInput(input),
 		ToolSource:      ctx.ToolSource,
 		ToolOptions:     ctx.ToolOptions,
+		MemoryGrant:     p.admitMemoryRunGrant(rt.ID, agentcontrol.ACPMemoryTransportGrantFromCtx(reqCtx)),
 	}, callbacksFromPlugin(ctx))
 	if err != nil {
 		return runtimeagent.RunHandle{}, err
@@ -277,18 +278,26 @@ func (p *AgentPlugin) handleNew(ctx *model.Context) error {
 		} else if old != nil {
 			pending = old.Conversation()
 		}
-		consolidate := p.memory != nil && len(pending) > 0
+		consolidate := (p.memory != nil || p.memoryService != nil) && len(pending) > 0
 
 		if binding := agentcontrol.BindingFromCtx(runCtx); binding != nil && agentcontrol.ClientIDFromCtx(runCtx) == "" {
 			binding.Set("")
 			runContext.Writer("✔ New session draft ready\n")
 			runContext.Writer("✔ STM cleared, memory will be retrieved on every query\\n")
 			if consolidate {
-				p.bgFinalizers.Add(1)
-				go func() {
-					defer p.bgFinalizers.Done()
-					old.CheckpointSync(context.Background(), pending, callbacksFromPlugin(runContext))
-				}()
+				if p.memoryService != nil {
+					if oldRT == nil {
+						runContext.Writer("⚠ service-backed checkpoint has no active session\n")
+					} else if err := p.queueServiceCheckpoint(runCtx, oldRT.ID); err != nil {
+						runContext.Writer(fmt.Sprintf("⚠ %v\n", err))
+					}
+				} else {
+					p.bgFinalizers.Add(1)
+					go func() {
+						defer p.bgFinalizers.Done()
+						old.CheckpointSync(context.Background(), pending, callbacksFromPlugin(runContext))
+					}()
+				}
 			}
 			if oldRT != nil {
 				p.tryReleaseSession(oldRT.ID)
@@ -323,20 +332,28 @@ func (p *AgentPlugin) handleNew(ctx *model.Context) error {
 			)
 		}
 
-		if p.memory == nil {
+		if p.memory == nil && p.memoryService == nil {
 			runContext.Writer("✔ New session started (memory disabled)\n")
 		} else {
 			runContext.Writer("✔ New session started\n")
 		}
 		runContext.Writer("✔ STM cleared, memory will be retrieved on every query\\n")
 
-		// Background consolidation survives disconnects and cancellation; failures are reported through callbacks.
+		// Background legacy consolidation survives disconnects and cancellation.
 		if consolidate {
-			p.bgFinalizers.Add(1)
-			go func() {
-				defer p.bgFinalizers.Done()
-				old.CheckpointSync(context.Background(), pending, callbacksFromPlugin(runContext))
-			}()
+			if p.memoryService != nil {
+				if oldRT == nil {
+					runContext.Writer("⚠ service-backed checkpoint has no active session\n")
+				} else if err := p.queueServiceCheckpoint(runCtx, oldRT.ID); err != nil {
+					runContext.Writer(fmt.Sprintf("⚠ %v\n", err))
+				}
+			} else {
+				p.bgFinalizers.Add(1)
+				go func() {
+					defer p.bgFinalizers.Done()
+					old.CheckpointSync(context.Background(), pending, callbacksFromPlugin(runContext))
+				}()
+			}
 		}
 
 		// Detach only this caller's prior lifecycle reference. Other connections and
@@ -691,7 +708,20 @@ func (p *AgentPlugin) handleCompact(ctx *model.Context) error {
 		if st := p.currentStoreIn(runCtx); st != nil && st.Archived() {
 			return fmt.Errorf("agent: session %q is archived and read-only", st.SessionID())
 		}
-		return s.Compact(runCtx, callbacksFromPlugin(runContext))
+		if compactErr := s.Compact(runCtx, callbacksFromPlugin(runContext)); compactErr != nil {
+			return compactErr
+		}
+		if p.memoryService != nil {
+			runtime, err := p.sessionRuntimeIn(runCtx)
+			if err != nil {
+				return err
+			}
+			if err := p.queueServiceCheckpoint(runCtx, runtime.ID); err != nil {
+				runContext.Writer(fmt.Sprintf("⚠ %v\n", err))
+			}
+		}
+		return nil
+
 	})
 }
 
