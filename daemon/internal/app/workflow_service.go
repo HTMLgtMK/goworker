@@ -201,11 +201,7 @@ func (s *daemonWorkflowService) recoveryLoop(ctx context.Context, coordinator *w
 	}
 }
 func (s *daemonWorkflowService) reconcileRecoveries(ctx context.Context, coordinator *workflow.ExecutionCoordinator) {
-	recoveryStore, ok := s.store.(workflow.WorkflowRecoveryRepository)
-	if !ok {
-		s.report(errors.New("workflow: repository does not support recovery leases"))
-		return
-	}
+	recoveryStore := s.store
 	executions, err := recoveryStore.ClaimRecoverableExecutions(ctx, s.options.WorkerID, 20, 5*time.Minute)
 	if err != nil {
 		s.report(err)
