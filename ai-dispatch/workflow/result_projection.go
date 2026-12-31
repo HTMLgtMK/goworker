@@ -1,7 +1,15 @@
 package workflow
 
-// BuildWorkflowResult derives the public result from durable Task outcomes.
-// It is a projection, not a second mutable result store.
+// BuildWorkflowResult derives the public result from durable Workflow and Task
+// outcomes. It is a projection, not a second mutable result store.
+//
+// Failure precedence: a Workflow-level Failure is authoritative because it is
+// written by the orchestration decision that terminated the Workflow (e.g.
+// dependency_failed while the dependent Task is still pending). Only when the
+// Workflow carries no Failure do we fall back to a Task Failure, picking the
+// lexicographically smallest failing TaskID so the projection stays stable
+// regardless of storage iteration order. Every per-Task failure remains visible
+// in TaskResults; the top-level Failure is a representative, not an aggregate.
 func BuildWorkflowResult(input OrchestrationInput) WorkflowResult {
 	result := WorkflowResult{WorkflowID: input.Workflow.ID, Status: input.Workflow.Status}
 	for _, task := range input.Tasks {
@@ -10,12 +18,30 @@ func BuildWorkflowResult(input OrchestrationInput) WorkflowResult {
 		if task.Result != nil {
 			result.Artifacts = append(result.Artifacts, task.Result.Artifacts...)
 		}
-		if result.Failure == nil && task.Failure != nil {
-			copy := *task.Failure
-			result.Failure = &copy
+	}
+	if input.Workflow.Failure != nil {
+		failure := *input.Workflow.Failure
+		result.Failure = &failure
+		return result
+	}
+	result.Failure = firstTaskFailure(input.Tasks)
+	return result
+}
+
+func firstTaskFailure(tasks []Task) *Failure {
+	var chosen *Failure
+	chosenID := ""
+	for _, task := range tasks {
+		if task.Failure == nil {
+			continue
+		}
+		if chosen == nil || task.ID < chosenID {
+			failure := *task.Failure
+			chosen = &failure
+			chosenID = task.ID
 		}
 	}
-	return result
+	return chosen
 }
 func BuildFeatureResult(feature Feature, workflows []WorkflowResult) FeatureResult {
 	result := FeatureResult{FeatureID: feature.ID, Workflows: workflows, Status: FeatureActive}
