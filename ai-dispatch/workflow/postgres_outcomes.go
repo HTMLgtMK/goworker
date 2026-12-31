@@ -125,6 +125,15 @@ func (u *PostgresUnitOfWork) finishTask(ctx context.Context, workflowID, taskID 
 	if err := ValidateTaskTransition(TaskStatus(current), status); err != nil {
 		return Task{}, err
 	}
+	if status == TaskCompleted {
+		var pendingInteraction bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_interactions WHERE workflow_id=$1 AND task_id=$2 AND status='pending')`, workflowID, taskID).Scan(&pendingInteraction); err != nil {
+			return Task{}, err
+		}
+		if pendingInteraction {
+			return Task{}, ErrTaskHasPendingInteraction
+		}
+	}
 	var active bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND status IN ('created','starting','start_unknown','running','suspended'))`, workflowID, taskID).Scan(&active); err != nil {
 		return Task{}, err

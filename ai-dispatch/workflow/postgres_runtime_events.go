@@ -86,39 +86,47 @@ func (u *PostgresUnitOfWork) ApplyRuntimeEvent(ctx context.Context, workflowID, 
 		}
 	}
 	now := runtimeEventTime(event.OccurredAt)
-	execution.Status = next
-	execution.Version++
-	if event.Handle.ExecutionID != "" {
+	// Progress is an append-only observation, not an Execution state
+	// transition. Bumping the Execution version for every streamed update
+	// invalidates orchestration snapshots and can starve decisions under a
+	// high-volume runtime. Persist only the receipt and business event.
+	if event.Type != "progress" {
+		execution.Status = next
+		execution.Version++
+	}
+	if event.Type != "progress" && event.Handle.ExecutionID != "" {
 		if event.Handle.ExecutionID != execution.ID {
 			return Execution{}, false, errors.New("workflow: runtime event handle execution mismatch")
 		}
 		execution.RuntimeHandle = event.Handle
 	}
-	if event.Result != nil {
+	if event.Type != "progress" && event.Result != nil {
 		execution.Result = event.Result
 	}
-	if event.Failure != nil {
+	if event.Type != "progress" && event.Failure != nil {
 		execution.Failure = event.Failure
 	}
-	if next == ExecutionRunning && execution.StartedAt == nil {
+	if event.Type != "progress" && next == ExecutionRunning && execution.StartedAt == nil {
 		execution.StartedAt = &now
 	}
-	if next == ExecutionSucceeded || next == ExecutionFailed || next == ExecutionCancelled {
+	if event.Type != "progress" && (next == ExecutionSucceeded || next == ExecutionFailed || next == ExecutionCancelled) {
 		execution.FinishedAt = &now
 		if execution.Result != nil && execution.Result.FinishedAt == nil {
 			execution.Result.FinishedAt = &now
 		}
 	}
-	updated, err := json.Marshal(execution)
-	if err != nil {
-		return Execution{}, false, err
-	}
-	handleJSON, err := json.Marshal(execution.RuntimeHandle)
-	if err != nil {
-		return Execution{}, false, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,runtime_handle_json=$3::jsonb,finished_at=$4,payload_json=$5::jsonb WHERE workflow_id=$6 AND task_id=$7 AND id=$8 AND version=$9`, string(next), execution.Version, string(handleJSON), execution.FinishedAt, string(updated), workflowID, taskID, event.ExecutionID, version); err != nil {
-		return Execution{}, false, err
+	if event.Type != "progress" {
+		updated, err := json.Marshal(execution)
+		if err != nil {
+			return Execution{}, false, err
+		}
+		handleJSON, err := json.Marshal(execution.RuntimeHandle)
+		if err != nil {
+			return Execution{}, false, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,runtime_handle_json=$3::jsonb,finished_at=$4,payload_json=$5::jsonb WHERE workflow_id=$6 AND task_id=$7 AND id=$8 AND version=$9`, string(next), execution.Version, string(handleJSON), execution.FinishedAt, string(updated), workflowID, taskID, event.ExecutionID, version); err != nil {
+			return Execution{}, false, err
+		}
 	}
 	eventType := EventExecutionStatusChanged
 	switch event.Type {

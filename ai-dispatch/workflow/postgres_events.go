@@ -47,8 +47,7 @@ func (u *PostgresUnitOfWork) ReleaseOutboxAfter(ctx context.Context, workerID, e
 	if delay < 0 {
 		delay = 0
 	}
-	availableAt := time.Now().UTC().Add(delay)
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_outbox SET status='pending', available_at=$1, lease_owner=NULL, lease_until=NULL WHERE event_id=$2 AND status='leased' AND lease_owner=$3`, availableAt, eventID, workerID)
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_outbox SET status='pending', available_at=clock_timestamp() + ($1::double precision * interval '1 millisecond'), lease_owner=NULL, lease_until=NULL WHERE event_id=$2 AND status='leased' AND lease_owner=$3 AND lease_until>clock_timestamp()`, delay.Milliseconds(), eventID, workerID)
 	if err != nil {
 		return err
 	}
@@ -110,7 +109,7 @@ func (u *PostgresUnitOfWork) ClaimOutbox(ctx context.Context, workerID string, l
 	defer func() { _ = tx.Rollback() }()
 	rows, err := tx.QueryContext(ctx, `
 		SELECT event_id, payload_json FROM workflow_outbox
-		WHERE (status = 'pending' AND available_at <= now()) OR (status = 'leased' AND lease_until < now())
+		WHERE (status = 'pending' AND available_at <= clock_timestamp()) OR (status = 'leased' AND lease_until < clock_timestamp())
 		ORDER BY created_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: claim outbox: %w", err)
@@ -133,10 +132,9 @@ func (u *PostgresUnitOfWork) ClaimOutbox(ctx context.Context, workerID string, l
 		return nil, err
 	}
 	rows.Close()
-	until := time.Now().UTC().Add(lease)
 	var events []WorkflowEvent
 	for _, item := range items {
-		if _, err := tx.ExecContext(ctx, `UPDATE workflow_outbox SET status='leased', lease_owner=$1, lease_until=$2, attempts=attempts+1 WHERE event_id=$3`, workerID, until, item.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE workflow_outbox SET status='leased', lease_owner=$1, lease_until=clock_timestamp() + ($2::double precision * interval '1 millisecond'), attempts=attempts+1 WHERE event_id=$3`, workerID, lease.Milliseconds(), item.id); err != nil {
 			return nil, err
 		}
 		var event WorkflowEvent
@@ -152,7 +150,7 @@ func (u *PostgresUnitOfWork) ClaimOutbox(ctx context.Context, workerID string, l
 }
 
 func (u *PostgresUnitOfWork) MarkOutboxPublished(ctx context.Context, workerID, eventID string) error {
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_outbox SET status='published', published_at=now(), lease_owner=NULL, lease_until=NULL WHERE event_id=$1 AND status='leased' AND lease_owner=$2`, eventID, workerID)
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_outbox SET status='published', published_at=now(), lease_owner=NULL, lease_until=NULL WHERE event_id=$1 AND status='leased' AND lease_owner=$2 AND lease_until>clock_timestamp()`, eventID, workerID)
 	if err != nil {
 		return err
 	}

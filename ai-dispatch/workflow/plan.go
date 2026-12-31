@@ -134,6 +134,40 @@ func ApplyPlanChange(current PlanRevision, expectedRevision int64, change PlanCh
 	}, nil
 }
 
+// requiredTaskIDs resolves the default completion set. When no explicit
+// required list is supplied, every planned Task is required except those
+// explicitly declared optional.
+func requiredTaskIDs(plan WorkflowPlan) []string {
+	if len(plan.CompletionPolicy.RequiredTaskIDs) > 0 {
+		return append([]string(nil), plan.CompletionPolicy.RequiredTaskIDs...)
+	}
+	optional := make(map[string]struct{}, len(plan.CompletionPolicy.OptionalTaskIDs))
+	for _, id := range plan.CompletionPolicy.OptionalTaskIDs {
+		optional[id] = struct{}{}
+	}
+	required := make([]string, 0, len(plan.Tasks)-len(optional))
+	for _, task := range plan.Tasks {
+		if _, isOptional := optional[task.ID]; !isOptional {
+			required = append(required, task.ID)
+		}
+	}
+	return required
+}
+
+func optionalTaskIDSet(plan WorkflowPlan) map[string]struct{} {
+	required := make(map[string]struct{})
+	for _, id := range requiredTaskIDs(plan) {
+		required[id] = struct{}{}
+	}
+	optional := make(map[string]struct{})
+	for _, task := range plan.Tasks {
+		if _, isRequired := required[task.ID]; !isRequired {
+			optional[task.ID] = struct{}{}
+		}
+	}
+	return optional
+}
+
 func ValidatePlan(plan WorkflowPlan) error {
 	ids := make(map[string]struct{}, len(plan.Tasks))
 	for _, spec := range plan.Tasks {

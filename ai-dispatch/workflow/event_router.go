@@ -47,7 +47,7 @@ func (r *OrchestrationEventRouter) PublishWorkflowEvent(ctx context.Context, eve
 }
 func requiresOrchestration(t WorkflowEventType) bool {
 	switch t {
-	case EventWorkflowCreated, EventWorkflowStarted, EventTaskStarted, EventTaskStatusChanged, EventTaskCompleted, EventTaskFailed, EventTaskCancelled, EventTaskArtifactAdded, EventExecutionStatusChanged, EventExecutionCompleted, EventExecutionFailed, EventExecutionCancelled, EventInteractionResolved, EventPlanRevised:
+	case EventWorkflowCreated, EventWorkflowStarted, EventTaskStarted, EventTaskStatusChanged, EventTaskCompleted, EventTaskFailed, EventTaskCancelled, EventTaskArtifactAdded, EventExecutionStatusChanged, EventExecutionCompleted, EventExecutionFailed, EventExecutionCancelled, EventInteractionRequired, EventInteractionResolved, EventPlanRevised:
 		return true
 	default:
 		return false

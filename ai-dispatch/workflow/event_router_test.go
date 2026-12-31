@@ -79,3 +79,18 @@ func TestOrchestrationEventRouterIgnoresNonDecisionEvents(t *testing.T) {
 		t.Fatal("unexpected turn for progress event")
 	}
 }
+
+func TestOrchestrationEventRouterCreatesTurnForInteractionRequired(t *testing.T) {
+	turns := &routerTurns{}
+	router := OrchestrationEventRouter{
+		Repository: routerRepo{input: OrchestrationInput{Workflow: Workflow{ID: "wf", Version: 3, CurrentPlanRevision: 1}}},
+		Turns:      turns,
+		NewID:      func() (string, error) { return "turn-interaction", nil },
+	}
+	if err := router.PublishWorkflowEvent(context.Background(), WorkflowEvent{ID: "interaction-event", WorkflowID: "wf", Type: EventInteractionRequired}); err != nil {
+		t.Fatal(err)
+	}
+	if turns.turn.ID != "turn-interaction" {
+		t.Fatalf("interaction-required event did not create an orchestration turn: %+v", turns.turn)
+	}
+}

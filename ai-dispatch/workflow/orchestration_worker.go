@@ -52,10 +52,61 @@ func (e *WorkflowActionExecutor) Execute(ctx context.Context, workflowID string,
 		}
 		return ErrActionInProgress
 	}
-	result, err := e.Handler.Execute(ctx, workflowID, action)
-	if err != nil {
+	lease := e.Lease
+	if lease <= 0 {
+		lease = 30 * time.Second
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := make(chan struct{})
+	renewDone := make(chan struct{})
+	renewErr := make(chan error, 1)
+	interval := lease / 3
+	if interval < time.Millisecond {
+		interval = time.Millisecond
+	}
+	go func() {
+		defer close(renewDone)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-workCtx.Done():
+				return
+			case <-ticker.C:
+				if err := e.Idempotency.RenewActionLease(workCtx, workflowID, action.IdempotencyKey, e.WorkerID, lease); err != nil {
+					select {
+					case renewErr <- err:
+					default:
+					}
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	result, handlerErr := e.Handler.Execute(workCtx, workflowID, action)
+	cancel()
+	close(stop)
+	<-renewDone
+	select {
+	case leaseErr := <-renewErr:
+		if leaseErr != nil && !errors.Is(leaseErr, context.Canceled) {
+			return leaseErr
+		}
+	default:
+	}
+	if errors.Is(handlerErr, ErrActionNotApplied) {
+		// The queue item is consumed, but the idempotency reservation remains
+		// pending so a later Turn can retry the same logical action after its
+		// preconditions change.
+		return e.Idempotency.ReleaseAction(ctx, workflowID, action.IdempotencyKey, e.WorkerID)
+	}
+	if handlerErr != nil {
 		_ = e.Idempotency.ReleaseAction(ctx, workflowID, action.IdempotencyKey, e.WorkerID)
-		return err
+		return handlerErr
 	}
 	response, err := json.Marshal(result)
 	if err != nil {
@@ -126,19 +177,26 @@ func (w *OrchestrationWorker) Run(ctx context.Context) error {
 func (w *OrchestrationWorker) process(ctx context.Context, turn OrchestrationTurn) error {
 	input, err := w.Repository.LoadOrchestrationInput(ctx, turn.WorkflowID, turn.TriggerEventID)
 	if err != nil {
-		failure := &Failure{Class: "orchestration", Code: "input_load_failed", Message: err.Error(), Retryable: true}
-		_, completeErr := w.Turns.CompleteOrchestrationTurn(ctx, w.WorkerID, turn.ID, nil, failure)
-		if completeErr != nil {
-			return completeErr
+		// Missing durable inputs are terminal. Other read failures are treated as
+		// transient: leave the lease in place so another worker can reclaim the
+		// same Turn after expiry instead of losing the triggering event.
+		if errors.Is(err, ErrWorkflowNotFound) || errors.Is(err, ErrWorkflowEventNotFound) {
+			failure := &Failure{Class: "orchestration", Code: "input_not_found", Message: err.Error(), Retryable: false}
+			_, completeErr := w.Turns.CompleteOrchestrationTurn(ctx, w.WorkerID, turn.ID, nil, failure)
+			if completeErr != nil {
+				return completeErr
+			}
 		}
 		return err
 	}
 	decision, err := w.decideWithLease(ctx, turn, input)
-	if err == nil {
-		err = ValidateDecision(decision)
-	}
 	if err != nil {
-		failure := &Failure{Class: "orchestration", Code: "decision_failed", Message: err.Error(), Retryable: true}
+		// Engine/network/model failures are retryable. Do not terminally fail the
+		// Turn; its durable lease expiry is the recovery mechanism.
+		return err
+	}
+	if err := ValidateDecision(decision); err != nil {
+		failure := &Failure{Class: "orchestration", Code: "invalid_decision", Message: err.Error(), Retryable: false}
 		_, completeErr := w.Turns.CompleteOrchestrationTurn(ctx, w.WorkerID, turn.ID, nil, failure)
 		if completeErr != nil {
 			return completeErr
@@ -179,12 +237,14 @@ func (w *OrchestrationWorker) decideWithLease(ctx context.Context, turn Orchestr
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := make(chan struct{})
+	renewDone := make(chan struct{})
 	renewErr := make(chan error, 1)
 	interval := lease / 3
-	if interval < time.Second {
-		interval = time.Second
+	if interval < time.Millisecond {
+		interval = time.Millisecond
 	}
 	go func() {
+		defer close(renewDone)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -206,10 +266,12 @@ func (w *OrchestrationWorker) decideWithLease(ctx context.Context, turn Orchestr
 		}
 	}()
 	decision, err := w.Engine.Decide(workCtx, input)
+	cancel()
 	close(stop)
+	<-renewDone
 	select {
 	case leaseErr := <-renewErr:
-		if leaseErr != nil {
+		if leaseErr != nil && !errors.Is(leaseErr, context.Canceled) {
 			return OrchestrationDecision{}, leaseErr
 		}
 	default:
@@ -225,12 +287,14 @@ func (w *OrchestrationWorker) executeActionWithLease(ctx context.Context, item Q
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := make(chan struct{})
+	renewDone := make(chan struct{})
 	renewErr := make(chan error, 1)
 	interval := lease / 3
-	if interval < time.Second {
-		interval = time.Second
+	if interval < time.Millisecond {
+		interval = time.Millisecond
 	}
 	go func() {
+		defer close(renewDone)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -252,10 +316,12 @@ func (w *OrchestrationWorker) executeActionWithLease(ctx context.Context, item Q
 		}
 	}()
 	err := w.Actions.Execute(workCtx, item.WorkflowID, item.Action)
+	cancel()
 	close(stop)
+	<-renewDone
 	select {
 	case leaseErr := <-renewErr:
-		if leaseErr != nil {
+		if leaseErr != nil && !errors.Is(leaseErr, context.Canceled) {
 			return leaseErr
 		}
 	default:

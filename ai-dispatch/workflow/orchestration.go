@@ -144,6 +144,9 @@ var ErrInvalidDecision = errors.New("workflow: invalid orchestration decision")
 // executed. Domain-specific authorization and state-transition checks remain
 // the responsibility of the command handlers.
 func ValidateDecision(decision OrchestrationDecision) error {
+	if len(decision.Actions) == 0 {
+		return fmt.Errorf("%w: at least one action is required; use ActionWait for an explicit no-op", ErrInvalidDecision)
+	}
 	seenIDs := make(map[string]struct{}, len(decision.Actions))
 	seenKeys := make(map[string]struct{}, len(decision.Actions))
 	for index, action := range decision.Actions {
@@ -166,7 +169,7 @@ func ValidateDecision(decision OrchestrationDecision) error {
 		case ActionChangePlan:
 			valid = action.PlanChange != nil
 		case ActionDispatchTask, ActionRetryExecution:
-			valid = action.TaskID != ""
+			valid = action.TaskID != "" && action.ExpectedPlanRevision > 0
 		case ActionResumeExecution:
 			valid = action.ExecutionID != ""
 		case ActionCompleteTask:
@@ -174,7 +177,7 @@ func ValidateDecision(decision OrchestrationDecision) error {
 		case ActionFailTask:
 			valid = action.TaskID != "" && action.Failure != nil
 		case ActionRequestInteraction:
-			valid = action.TaskID != "" && action.Interaction != nil && validInteractionType(action.Interaction.Type)
+			valid = action.TaskID != "" && action.Interaction != nil && validInteractionType(action.Interaction.Type) && (action.Interaction.Type != InteractionReview || action.ExecutionID != "")
 		case ActionDeliverArtifact:
 			valid = action.TaskID != "" && action.Artifact != nil && action.Artifact.URI != ""
 		case ActionCompleteWorkflow:

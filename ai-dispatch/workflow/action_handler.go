@@ -54,8 +54,11 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		if err != nil {
 			return nil, err
 		}
-		if wf.Status == WorkflowActive {
+		if wf.Status == WorkflowActive || wf.Status == WorkflowCompleted || wf.Status == WorkflowFailed || wf.Status == WorkflowCancelled {
 			return wf, nil
+		}
+		if wf.Status != WorkflowCreated {
+			return nil, ErrActionNotApplied
 		}
 		eventID, err := h.NewID()
 		if err != nil {
@@ -84,6 +87,9 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		if err != nil {
 			return nil, err
 		}
+		if wf.Status == WorkflowCompleted || wf.Status == WorkflowFailed || wf.Status == WorkflowCancelled {
+			return wf, nil
+		}
 		expected := wf.CurrentPlanRevision
 		if action.ExpectedPlanRevision > 0 {
 			if wf.CurrentPlanRevision != action.ExpectedPlanRevision {
@@ -91,7 +97,11 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 			}
 			expected = action.ExpectedPlanRevision
 		}
-		return h.Plans.ApplyChange(ctx, workflowID, expected, *action.PlanChange, action.IdempotencyKey)
+		revision, err := h.Plans.ApplyChange(ctx, workflowID, expected, *action.PlanChange, action.IdempotencyKey)
+		if errors.Is(err, ErrPlanRevisionConflict) || errors.Is(err, ErrInvalidStateTransition) || errors.Is(err, ErrTaskVersionConflict) || errors.Is(err, ErrTaskStateConflict) {
+			return nil, ErrActionNotApplied
+		}
+		return revision, err
 	case ActionDispatchTask, ActionRetryExecution:
 		if h.Executions == nil {
 			return nil, errors.New("workflow: execution coordinator is not configured")
@@ -99,6 +109,17 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		wf, err := h.Store.GetWorkflow(ctx, workflowID)
 		if err != nil {
 			return nil, err
+		}
+		if wf.Status == WorkflowFailed || wf.Status == WorkflowCompleted || wf.Status == WorkflowCancelled {
+			return wf, nil
+		}
+		if wf.Status != WorkflowActive {
+			return nil, ErrActionNotApplied
+		}
+		if action.ExpectedPlanRevision > 0 && wf.CurrentPlanRevision != action.ExpectedPlanRevision {
+			// The action was decided against an older plan. Treat it as a safe
+			// no-op; the PlanRevised event will produce a fresh orchestration turn.
+			return nil, ErrActionNotApplied
 		}
 		revision, err := h.Store.PlanRevision(ctx, workflowID, wf.CurrentPlanRevision)
 		if err != nil {
@@ -127,7 +148,10 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 			return nil, err
 		}
 		executionID := stableExecutionID(workflowID, action.IdempotencyKey)
-		execution, err := h.Executions.Dispatch(ctx, workflowID, *spec, task, Execution{ID: executionID, IdempotencyKey: action.IdempotencyKey}, prompt, map[string]string{"cwd": spec.WorkingDirectory}, action.DispatchConstraints, action.ID)
+		execution, err := h.Executions.Dispatch(ctx, workflowID, *spec, task, Execution{ID: executionID, IdempotencyKey: action.IdempotencyKey, PlanRevision: action.ExpectedPlanRevision}, prompt, map[string]string{"cwd": spec.WorkingDirectory}, action.DispatchConstraints, action.ID)
+		if isStaleDispatchError(err) {
+			return nil, ErrActionNotApplied
+		}
 		return execution, err
 	case ActionResumeExecution:
 		if h.Executions == nil {
@@ -137,7 +161,11 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		if err != nil {
 			return nil, err
 		}
-		return h.Executions.Resume(ctx, workflowID, execution)
+		resumed, err := h.Executions.Resume(ctx, workflowID, execution)
+		if errors.Is(err, ErrRuntimeStartUnknown) {
+			return nil, ErrActionNotApplied
+		}
+		return resumed, err
 	case ActionCompleteTask:
 		if action.TaskResult == nil {
 			return nil, fmt.Errorf("workflow: action %q requires a task_result payload", action.Type)
@@ -146,14 +174,18 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		if err != nil {
 			return nil, err
 		}
-		if task.Status == TaskCompleted {
+		if task.Status == TaskCompleted || task.Status == TaskFailed || task.Status == TaskCancelled {
 			return task, nil
 		}
 		eventID, err := h.NewID()
 		if err != nil {
 			return nil, err
 		}
-		return h.Store.CompleteTask(ctx, workflowID, action.TaskID, task.Version, *action.TaskResult, eventID, action.ID)
+		completed, err := h.Store.CompleteTask(ctx, workflowID, action.TaskID, task.Version, *action.TaskResult, eventID, action.ID)
+		if errors.Is(err, ErrTaskHasPendingInteraction) {
+			return nil, ErrActionNotApplied
+		}
+		return completed, err
 	case ActionFailTask:
 		if action.Failure == nil {
 			return nil, fmt.Errorf("workflow: action %q requires a failure payload", action.Type)
@@ -162,7 +194,7 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		if err != nil {
 			return nil, err
 		}
-		if task.Status == TaskFailed {
+		if task.Status == TaskFailed || task.Status == TaskCompleted || task.Status == TaskCancelled {
 			return task, nil
 		}
 		eventID, err := h.NewID()
@@ -182,8 +214,12 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		if err != nil {
 			return nil, err
 		}
-		interaction := Interaction{ID: id, WorkflowID: workflowID, TaskID: action.TaskID, Type: action.Interaction.Type, IdempotencyKey: action.IdempotencyKey, Status: InteractionPending, Request: action.Interaction.Request, CreatedAt: time.Now().UTC()}
-		return h.Store.CreateInteraction(ctx, interaction, eventID, action.ID)
+		interaction := Interaction{ID: id, WorkflowID: workflowID, TaskID: action.TaskID, ExecutionID: action.ExecutionID, Type: action.Interaction.Type, IdempotencyKey: action.IdempotencyKey, Status: InteractionPending, Request: action.Interaction.Request, CreatedAt: time.Now().UTC()}
+		created, err := h.Store.CreateInteraction(ctx, interaction, eventID, action.ID)
+		if errors.Is(err, ErrTaskNotActive) || errors.Is(err, ErrInvalidStateTransition) {
+			return nil, ErrActionNotApplied
+		}
+		return created, err
 	case ActionDeliverArtifact:
 		if action.Artifact == nil {
 			return nil, fmt.Errorf("workflow: action %q requires an artifact payload", action.Type)
@@ -219,13 +255,20 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 			return wf, nil
 		}
 		if err := h.validateWorkflowCompletion(ctx, workflowID); err != nil {
+			if errors.Is(err, ErrWorkflowCompletionNotReady) || errors.Is(err, ErrWorkflowHasActiveExecutions) {
+				return nil, ErrActionNotApplied
+			}
 			return nil, err
 		}
 		eventID, err := h.NewID()
 		if err != nil {
 			return nil, err
 		}
-		return h.Store.TransitionWorkflowStatus(ctx, workflowID, wf.Version, WorkflowCompleted, eventID, action.ID)
+		completed, err := h.Store.TransitionWorkflowStatus(ctx, workflowID, wf.Version, WorkflowCompleted, eventID, action.ID)
+		if errors.Is(err, ErrWorkflowCompletionNotReady) || errors.Is(err, ErrWorkflowHasActiveExecutions) || errors.Is(err, ErrInvalidStateTransition) {
+			return nil, ErrActionNotApplied
+		}
+		return completed, err
 	case ActionFailWorkflow:
 		wf, err := h.Store.GetWorkflow(ctx, workflowID)
 		if err != nil {
@@ -237,15 +280,38 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		if wf.Status == WorkflowFailed || wf.Status == WorkflowCompleted || wf.Status == WorkflowCancelled {
 			return wf, nil
 		}
+		executions, err := h.Store.Executions(ctx, workflowID)
+		if err != nil {
+			return nil, err
+		}
+		for _, execution := range executions {
+			if execution.Status.Active() {
+				return nil, ErrActionNotApplied
+			}
+		}
 		eventID, err := h.NewID()
 		if err != nil {
 			return nil, err
 		}
-		return h.Store.TransitionWorkflowStatus(ctx, workflowID, wf.Version, WorkflowFailed, eventID, action.ID)
+		failed, err := h.Store.TransitionWorkflowStatus(ctx, workflowID, wf.Version, WorkflowFailed, eventID, action.ID)
+		if errors.Is(err, ErrWorkflowHasActiveExecutions) || errors.Is(err, ErrInvalidStateTransition) {
+			return nil, ErrActionNotApplied
+		}
+		return failed, err
 	default:
 		return nil, fmt.Errorf("workflow: unsupported action type %q", action.Type)
 	}
 }
+func isStaleDispatchError(err error) bool {
+	return errors.Is(err, ErrPlanRevisionConflict) ||
+		errors.Is(err, ErrTaskHasPendingInteraction) ||
+		errors.Is(err, ErrTaskDependenciesPending) ||
+		errors.Is(err, ErrTaskNotInCurrentPlan) ||
+		errors.Is(err, ErrTaskVersionConflict) ||
+		errors.Is(err, ErrActiveExecutionExists) ||
+		errors.Is(err, ErrInvalidStateTransition)
+}
+
 func (h *DefaultWorkflowActionHandler) validateWorkflowCompletion(ctx context.Context, workflowID string) error {
 	wf, err := h.Store.GetWorkflow(ctx, workflowID)
 	if err != nil {
@@ -263,25 +329,40 @@ func (h *DefaultWorkflowActionHandler) validateWorkflowCompletion(ctx context.Co
 	for _, task := range tasks {
 		states[task.ID] = task.Status
 	}
-	required := plan.Plan.CompletionPolicy.RequiredTaskIDs
-	if len(required) == 0 {
-		for _, spec := range plan.Plan.Tasks {
-			required = append(required, spec.ID)
-		}
-	}
+	required := requiredTaskIDs(plan.Plan)
+	requiredSet := make(map[string]struct{}, len(required))
 	for _, id := range required {
+		requiredSet[id] = struct{}{}
 		status := states[id]
 		if status != TaskCompleted && !(status == TaskFailed && plan.Plan.CompletionPolicy.AllowFailedTasks) {
-			return fmt.Errorf("workflow: cannot complete; required task %q is %s", id, status)
+			return fmt.Errorf("%w: required task %q is %s", ErrWorkflowCompletionNotReady, id, status)
+		}
+	}
+	executions, err := h.Store.Executions(ctx, workflowID)
+	if err != nil {
+		return err
+	}
+	for _, execution := range executions {
+		if execution.Status.Active() {
+			return ErrWorkflowHasActiveExecutions
 		}
 	}
 	interactions, err := h.Store.Interactions(ctx, workflowID)
 	if err != nil {
 		return err
 	}
+	for _, task := range tasks {
+		if task.Status == TaskInProgress {
+			return fmt.Errorf("%w: task %q is still in progress", ErrWorkflowCompletionNotReady, task.ID)
+		}
+	}
 	for _, interaction := range interactions {
-		if interaction.Status == InteractionPending {
-			return fmt.Errorf("workflow: cannot complete; interaction %q is pending", interaction.ID)
+		if interaction.Status != InteractionPending {
+			continue
+		}
+		_, requiredTask := requiredSet[interaction.TaskID]
+		if interaction.TaskID == "" || requiredTask {
+			return fmt.Errorf("%w: interaction %q is pending", ErrWorkflowCompletionNotReady, interaction.ID)
 		}
 	}
 	return nil

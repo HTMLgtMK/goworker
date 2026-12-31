@@ -25,6 +25,8 @@ type RuntimeStartResult struct {
 
 // RuntimeStartAcknowledger lets an adapter defer the actual prompt/run until
 // the durable RuntimeHandle and ExecutionRunning transition have committed.
+// StartAcknowledged must be idempotent because a worker may retry it after a
+// crash or a failed post-acknowledgement hook.
 type RuntimeStartAcknowledger interface {
 	StartAcknowledged(context.Context, Execution, RuntimeHandle) error
 }

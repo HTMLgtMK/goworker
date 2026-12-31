@@ -151,10 +151,8 @@ func (s *daemonWorkflowService) Start() error {
 	s.store = store
 	s.cancel = cancel
 	s.runtimeEvents.Repository = store
-	s.options.Runtimes.SetRuntimeEventHandler(func(eventCtx context.Context, event workflow.RuntimeEvent) {
-		if _, eventErr := s.runtimeEvents.HandleEvent(eventCtx, event); eventErr != nil {
-			s.report(eventErr)
-		}
+	s.options.Runtimes.SetRuntimeEventHandler(func(_ context.Context, event workflow.RuntimeEvent) {
+		s.deliverRuntimeEvent(ctx, event)
 	})
 	s.started = true
 	s.reconcileRecoveries(ctx, executions)
@@ -187,6 +185,43 @@ func (s *daemonWorkflowService) Start() error {
 	}
 	return nil
 }
+
+// deliverRuntimeEvent retries transient persistence failures with the same
+// Runtime event ID. The repository receipt makes a successful redelivery
+// idempotent; dropping a terminal callback on one database hiccup would leave
+// the Execution stuck in Running and force ambiguous manual recovery.
+func (s *daemonWorkflowService) deliverRuntimeEvent(ctx context.Context, event workflow.RuntimeEvent) {
+	delay := 100 * time.Millisecond
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, err := s.runtimeEvents.HandleEvent(ctx, event); err == nil {
+			return
+		} else {
+			s.report(err)
+			if errors.Is(err, workflow.ErrWorkflowNotFound) || errors.Is(err, workflow.ErrTaskNotFound) || errors.Is(err, workflow.ErrExecutionNotFound) || errors.Is(err, workflow.ErrInvalidStateTransition) || errors.Is(err, workflow.ErrExecutionVersionConflict) {
+				return
+			}
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		case <-timer.C:
+		}
+		if delay < 5*time.Second {
+			delay *= 2
+		}
+	}
+}
+
 func (s *daemonWorkflowService) recoveryLoop(ctx context.Context, coordinator *workflow.ExecutionCoordinator) {
 	defer s.wg.Done()
 	ticker := time.NewTicker(s.options.RecoveryInterval)
@@ -262,11 +297,11 @@ func (s *daemonWorkflowService) reconcileRecoveries(ctx context.Context, coordin
 			if _, err := coordinator.ResumeInspected(ctx, candidate.Execution.WorkflowID, candidate.Execution, candidate.Runtime); err != nil {
 				s.report(fmt.Errorf("workflow: resume execution %s: %w", candidate.Execution.ID, err))
 			}
-		case "manual_review_outcome_unknown":
+		case "manual_review_outcome_unknown", "manual_review_runtime_missing":
 			if err := s.createRecoveryReview(ctx, candidate); err != nil {
 				s.report(fmt.Errorf("workflow: create recovery review for execution %s: %w", candidate.Execution.ID, err))
 			}
-		case "reattach_and_wait", "wait_for_runtime", "do_not_duplicate_unknown_start", "retry_inspection", "manual_review_runtime_missing":
+		case "reattach_and_wait", "wait_for_runtime", "do_not_duplicate_unknown_start", "retry_inspection":
 			// These recommendations intentionally do not invoke Runtime.Start.
 		default:
 			s.report(fmt.Errorf("workflow: unsupported recovery recommendation %q for execution %s", candidate.Recommendation, candidate.Execution.ID))
@@ -284,14 +319,20 @@ func (s *daemonWorkflowService) createRecoveryReview(ctx context.Context, candid
 	}
 	execution := candidate.Execution
 	interactionID := "recovery-review-" + execution.ID
+	reason := "Runtime inspection cannot determine whether the prompt was submitted or completed; verify the external session before deciding."
+	question := "The Runtime cannot safely determine whether this prompt is still running, completed, or was never submitted. Verify the external session before choosing an action. Leaving this interaction unresolved keeps this Task blocked; unrelated Tasks may continue."
+	if candidate.Recommendation == "manual_review_runtime_missing" {
+		reason = "The Runtime adapter referenced by this Execution is not registered in the current daemon. Restore the adapter or verify the external session before deciding."
+		question = "The Runtime adapter is missing, so Goworker cannot inspect or resume this Execution. Restore the adapter and verify the external session before choosing an action. Leaving this interaction unresolved keeps this Task blocked; unrelated Tasks may continue."
+	}
 	request := map[string]any{
 		"kind":                "execution_recovery",
 		"title":               "Runtime execution outcome is unknown",
-		"reason":              "ACP recovery cannot determine whether the prompt was submitted or completed; verify the external session before deciding.",
+		"reason":              reason,
 		"execution_id":        execution.ID,
 		"runtime_id":          execution.RuntimeID,
 		"external_session_id": execution.RuntimeHandle.ExternalSessionID,
-		"question":            "The ACP adapter cannot safely determine whether this prompt is still running, completed, or was never submitted. Verify the external session before choosing an action. Leaving this interaction unresolved keeps the Workflow blocked.",
+		"question":            question,
 		"choices": []map[string]string{
 			{"id": "confirm_completed", "label": "Confirm completed (only after external verification)"},
 			{"id": "authorize_retry", "label": "Authorize retry (only after verifying the previous prompt did not execute)"},

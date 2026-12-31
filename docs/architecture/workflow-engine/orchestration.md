@@ -92,6 +92,8 @@ Plan 更新流程：
 - Workflow Revision 用于计划并发控制；Workflow Version 用于聚合状态并发控制，两者语义不同。
 - 事件可能重复、乱序或并发到达；先持久化事件，再由 Orchestration Scheduler 合并/串行化同一 Workflow 的决策轮次。
 - 不要求每个高频进度事件都触发 LLM 决策。Progress 事件可聚合、节流；生命周期与 Interaction 事件应及时触发。
+- Workflow 级 Interaction 才能将 Workflow 置为 `Waiting`；Task 级 Interaction 只阻塞对应 Task。`InteractionRequired` 仍触发一次新 Turn，使其他就绪 Task 可以继续运行。Required Task 的待处理 Interaction 阻止 Workflow 完成；Optional Task 的待处理 Interaction 不阻止完成。
+- Workflow 进入 Completed / Failed / Cancelled 前，必须在持有 Workflow 行锁的事务内重新检查 Active Execution；Completed 还要重新检查 Required Task、InProgress Task 和待处理 Interaction，不能依赖事务外的预检查。
 - 达到最大轮次、Token / Cost / Time Budget 或安全策略限制时，转入 Waiting 或 Require Human，不允许无限循环。
 - Action 的外部副作用采用幂等键和可对账状态；尤其处理 HTTP Start 超时但远端可能已接收的情况。
 
@@ -105,11 +107,11 @@ Orchestrator 负责依据 CompletionPolicy 判断是否结束 Workflow。Complet
 
 - `DecisionEngine`：可替换决策接口。
 - `BasicRuleDecisionEngine`：确定性基线策略，支持 Workflow 启动、依赖就绪分派、最大并发、Execution Retry（同 Agent / 其他 Agent / 其他 Runtime）、成功后的 Review、Task / Workflow 完成与失败。
-- `OrchestrationEventRouter`：将 WorkflowCreated、WorkflowStarted、ExecutionCompleted / Failed / Cancelled、TaskCompleted / Failed / Cancelled、InteractionResolved、PlanRevised 等关键事件转换为 Turn。
+- `OrchestrationEventRouter`：将 WorkflowCreated、WorkflowStarted、ExecutionCompleted / Failed / Cancelled、TaskCompleted / Failed / Cancelled、InteractionRequired / Resolved、PlanRevised 等关键事件转换为 Turn。
 - `OrchestrationWorker`：多进程领取 Turn、Lease 续租、调用 DecisionEngine、校验 Decision、持久化 Decision。
 - `WorkflowActionExecutor`：Action IdempotencyKey + RequestHash；执行委托给 `WorkflowActionHandler`。
 - `workflow_action_queue`：Turn 完成时与 Decision 同事务写入 Action；多个 Worker 通过 Lease + `SKIP LOCKED` 领取；Turn 和 Action 长操作支持 Lease 续租；失败重试并在达到上限后进入死信。
-- BasicRule 的 Dispatch / Retry / Review / Complete 使用跨 Turn 稳定的 Action IdempotencyKey；Dispatch IdempotencyKey 派生稳定 Execution ID，避免 Action 重放创建第二个 Execution。Plan Revision 和 Interaction 也使用事务内幂等检查。
+- BasicRule 的 Dispatch / Retry / Review / Complete 使用跨 Turn 稳定的 Action IdempotencyKey；Dispatch IdempotencyKey 派生稳定 Execution ID，避免 Action 重放创建第二个 Execution。安全跳过的 Action 会释放 Idempotency Lease 而不是记录为 Completed，后续 Turn 可以在前置条件满足后重试同一逻辑动作。Plan Revision 和 Interaction 也使用事务内幂等检查。
 - `DefaultWorkflowActionHandler`：调用 PlanService、ExecutionCoordinator、Task Outcome Repository、Interaction Repository 和 Artifact Delivery 接口。
 
 Action Queue 的存在是必要的：不能仅仅在 `CompleteOrchestrationTurn` 返回后由当前进程直接执行 Action，否则进程在提交 Turn 后、执行 Action 前崩溃会丢失决策动作。
@@ -118,4 +120,4 @@ Action Queue 的存在是必要的：不能仅仅在 `CompleteOrchestrationTurn`
 
 `BasicRuleDecisionEngine` 是可运行的确定性基础策略，不是最终产品级 Planner。它尚未实现 LLM / Hybrid 规划、预算与最大轮次、动态任务拆解、复杂分支、Action 死信管理 API，以及失败后自动重新观察的高级策略。DecisionEngine 可替换，但不能绕过 Action Handler 和 Domain Service 的校验。
 
-OrchestrationTurn 的决策失败目前记录为 Failed；自动重试决策、死信处理与人工恢复入口仍需补齐。Action Queue 与 Outbox 的失败重试机制不应被误认为所有 Turn 决策错误都能自动恢复。
+OrchestrationTurn 的瞬时输入读取或 DecisionEngine 错误会保留 Running 状态并在 Lease 过期后重新领取；无效 Decision 与不可恢复的输入缺失会记录为 Failed。长期运行的 Action 同时续租 Queue Lease 与 Action Idempotency Lease。Turn 的最大重试次数、死信管理 API 与人工恢复入口仍需补齐。
