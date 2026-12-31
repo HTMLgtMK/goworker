@@ -293,7 +293,7 @@ func (s *daemonWorkflowService) reconcileRecoveries(ctx context.Context, coordin
 			if _, err := coordinator.ApplyInspectedOutcome(ctx, candidate); err != nil {
 				s.report(fmt.Errorf("workflow: persist inspected outcome for execution %s: %w", candidate.Execution.ID, err))
 			}
-		case "resume_if_supported":
+		case "resume_if_supported", "acknowledge_start":
 			if _, err := coordinator.ResumeInspected(ctx, candidate.Execution.WorkflowID, candidate.Execution, candidate.Runtime); err != nil {
 				s.report(fmt.Errorf("workflow: resume execution %s: %w", candidate.Execution.ID, err))
 			}

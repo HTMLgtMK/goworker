@@ -90,6 +90,7 @@ type Workflow struct {
 	ID                  string             `json:"id"`
 	FeatureID           string             `json:"feature_id"`
 	Status              WorkflowStatus     `json:"status"`
+	Failure             *Failure           `json:"failure,omitempty"`
 	CurrentPlanRevision int64              `json:"current_plan_revision"`
 	Orchestrator        OrchestratorConfig `json:"orchestrator"`
 	Requester           WorkflowRequester  `json:"requester"`

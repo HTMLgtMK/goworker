@@ -124,3 +124,20 @@ func TestCloseDrainsAcceptedRuntimeEvents(t *testing.T) {
 		t.Fatalf("Close returned before draining accepted events: delivered=%d", got)
 	}
 }
+
+func TestInspectReturnsOwnedSessionHandleBeforePromptAcknowledgement(t *testing.T) {
+	rt := newTestRuntime(t)
+	rt.mu.Lock()
+	rt.sessions["exec-1"] = &session{sessionID: "session-1", running: false}
+	rt.mu.Unlock()
+	inspection, err := rt.Inspect(context.Background(), workflow.Execution{ID: "exec-1"}, workflow.RuntimeHandle{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inspection.Known || inspection.OutcomeUnknown || inspection.ManualReviewRequired {
+		t.Fatalf("owned, not-yet-submitted session should be safely reconcilable: %+v", inspection)
+	}
+	if inspection.Handle.ExternalSessionID != "session-1" {
+		t.Fatalf("inspection must expose the actual session handle: %+v", inspection.Handle)
+	}
+}

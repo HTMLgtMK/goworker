@@ -93,7 +93,7 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		expected := wf.CurrentPlanRevision
 		if action.ExpectedPlanRevision > 0 {
 			if wf.CurrentPlanRevision != action.ExpectedPlanRevision {
-				return wf, nil
+				return nil, ErrActionNotApplied
 			}
 			expected = action.ExpectedPlanRevision
 		}
@@ -293,7 +293,15 @@ func (h *DefaultWorkflowActionHandler) Execute(ctx context.Context, workflowID s
 		if err != nil {
 			return nil, err
 		}
-		failed, err := h.Store.TransitionWorkflowStatus(ctx, workflowID, wf.Version, WorkflowFailed, eventID, action.ID)
+		failure := action.Failure
+		if failure == nil {
+			message := action.Reason
+			if message == "" {
+				message = "workflow failed"
+			}
+			failure = &Failure{Class: "execution", Code: "workflow_failed", Message: message, Retryable: false}
+		}
+		failed, err := h.Store.TransitionWorkflowStatusWithFailure(ctx, workflowID, wf.Version, WorkflowFailed, failure, eventID, action.ID)
 		if errors.Is(err, ErrWorkflowHasActiveExecutions) || errors.Is(err, ErrInvalidStateTransition) {
 			return nil, ErrActionNotApplied
 		}

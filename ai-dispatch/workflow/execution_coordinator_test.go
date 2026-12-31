@@ -317,3 +317,90 @@ func TestInspectExecutionsRequiresManualReviewWhenRuntimeIsMissing(t *testing.T)
 		t.Fatalf("missing runtime must be surfaced for recovery review: %+v", candidates)
 	}
 }
+
+type coordinatorStartingAckStore struct {
+	ExecutionStartRepository
+	acknowledged Execution
+}
+
+func (s *coordinatorStartingAckStore) AcknowledgeExecutionStart(_ context.Context, _, _, executionID string, version int64, handle RuntimeHandle, _, _ string) (Execution, error) {
+	s.acknowledged = Execution{ID: executionID, Status: ExecutionRunning, Version: version + 1, RuntimeHandle: handle}
+	return s.acknowledged, nil
+}
+
+type coordinatorStartingRuntime struct {
+	coordinatorAcknowledgerRuntime
+	inspection RuntimeInspection
+}
+
+func (r *coordinatorStartingRuntime) Inspect(context.Context, Execution, RuntimeHandle) (RuntimeInspection, error) {
+	return r.inspection, nil
+}
+
+func TestDispatchReconcilesExistingStartingExecutionWithoutCallingStart(t *testing.T) {
+	runtime := &coordinatorStartingRuntime{
+		coordinatorAcknowledgerRuntime: coordinatorAcknowledgerRuntime{testRuntime: testRuntime{id: "runtime-a"}},
+		inspection:                     RuntimeInspection{Known: true, Handle: RuntimeHandle{ExecutionID: "exec-1", RuntimeID: "runtime-a", ExternalSessionID: "session-1"}},
+	}
+	registry := NewRuntimeRegistry()
+	if err := registry.Register(runtime); err != nil {
+		t.Fatal(err)
+	}
+	store := &coordinatorExistingStore{execution: Execution{ID: "exec-1", WorkflowID: "wf", TaskID: "task-a", IdempotencyKey: "key", RuntimeID: "runtime-a", Status: ExecutionStarting, Version: 4}}
+	startStore := &coordinatorStartingAckStore{}
+	coordinator := &ExecutionCoordinator{Commands: store, StartStore: startStore, Runtimes: registry, NewID: func() (string, error) { return "ack-event", nil }}
+	got, err := coordinator.Dispatch(context.Background(), "wf", TaskSpec{ID: "task-a"}, Task{ID: "task-a", Status: TaskInProgress, Version: 2}, Execution{ID: "exec-1", IdempotencyKey: "key"}, "prompt", nil, DispatchConstraints{}, "cause")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != ExecutionRunning || startStore.acknowledged.RuntimeHandle.ExternalSessionID != "session-1" {
+		t.Fatalf("starting execution was not reconciled with the inspected handle: %+v", got)
+	}
+	if runtime.startCalls != 0 || runtime.ackCalls != 1 {
+		t.Fatalf("must acknowledge the existing session without starting another: starts=%d acknowledgements=%d", runtime.startCalls, runtime.ackCalls)
+	}
+}
+
+func TestInspectExecutionsRecommendsAcknowledgingKnownStartingSession(t *testing.T) {
+	runtime := &coordinatorStartingRuntime{
+		coordinatorAcknowledgerRuntime: coordinatorAcknowledgerRuntime{testRuntime: testRuntime{id: "runtime-a"}},
+		inspection:                     RuntimeInspection{Known: true, Handle: RuntimeHandle{ExternalSessionID: "session-1"}},
+	}
+	registry := NewRuntimeRegistry()
+	if err := registry.Register(runtime); err != nil {
+		t.Fatal(err)
+	}
+	coordinator := &ExecutionCoordinator{Commands: &coordinatorStubStore{}, Runtimes: registry}
+	candidates, err := coordinator.InspectExecutions(context.Background(), []Execution{{ID: "exec-1", RuntimeID: "runtime-a", Status: ExecutionStarting}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].Recommendation != "acknowledge_start" {
+		t.Fatalf("expected acknowledgement recovery recommendation, got %+v", candidates)
+	}
+}
+
+func TestResumeInspectedAcknowledgesKnownStartingSession(t *testing.T) {
+	runtime := &coordinatorStartingRuntime{
+		coordinatorAcknowledgerRuntime: coordinatorAcknowledgerRuntime{testRuntime: testRuntime{id: "runtime-a"}},
+		inspection:                     RuntimeInspection{Known: true, Handle: RuntimeHandle{ExternalSessionID: "session-1"}},
+	}
+	registry := NewRuntimeRegistry()
+	if err := registry.Register(runtime); err != nil {
+		t.Fatal(err)
+	}
+	startStore := &coordinatorStartingAckStore{}
+	coordinator := &ExecutionCoordinator{
+		Commands: &coordinatorStubStore{}, StartStore: startStore, Runtimes: registry,
+		NewID: func() (string, error) { return "ack-event", nil },
+	}
+	got, err := coordinator.ResumeInspected(context.Background(), "wf", Execution{
+		ID: "exec-1", WorkflowID: "wf", TaskID: "task-a", RuntimeID: "runtime-a", Status: ExecutionStarting, Version: 4,
+	}, runtime.inspection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != ExecutionRunning || got.RuntimeHandle.ExternalSessionID != "session-1" || runtime.ackCalls != 1 || runtime.startCalls != 0 {
+		t.Fatalf("starting execution was not safely acknowledged: execution=%+v starts=%d acknowledgements=%d", got, runtime.startCalls, runtime.ackCalls)
+	}
+}
