@@ -376,7 +376,7 @@ func (h *DefaultWorkflowActionHandler) validateWorkflowCompletion(ctx context.Co
 	return nil
 }
 
-var _ ActionStore = (*PostgresUnitOfWork)(nil)
+var _ ActionStore = (*SQLiteUnitOfWork)(nil)
 var _ WorkflowActionHandler = (*DefaultWorkflowActionHandler)(nil)
 
 func stableExecutionID(workflowID, idempotencyKey string) string {

@@ -9,18 +9,18 @@ import (
 	"time"
 )
 
-func (u *PostgresUnitOfWork) AcknowledgeExecutionStart(ctx context.Context, workflowID, taskID, executionID string, expectedVersion int64, handle RuntimeHandle, eventID, causationID string) (Execution, error) {
+func (u *SQLiteUnitOfWork) AcknowledgeExecutionStart(ctx context.Context, workflowID, taskID, executionID string, expectedVersion int64, handle RuntimeHandle, eventID, causationID string) (Execution, error) {
 	if eventID == "" {
 		return Execution{}, errors.New("workflow: event id is required")
 	}
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Execution{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var featureID string
 	var revision int64
-	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision FROM workflows WHERE id=$1 FOR UPDATE`, workflowID).Scan(&featureID, &revision); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision FROM workflows WHERE id=$1`, workflowID).Scan(&featureID, &revision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Execution{}, ErrWorkflowNotFound
 		}
@@ -29,7 +29,7 @@ func (u *PostgresUnitOfWork) AcknowledgeExecutionStart(ctx context.Context, work
 	var status string
 	var version int64
 	var payload []byte
-	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3 FOR UPDATE`, workflowID, taskID, executionID).Scan(&status, &version, &payload)
+	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3`, workflowID, taskID, executionID).Scan(&status, &version, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Execution{}, ErrExecutionNotFound
 	}
@@ -75,7 +75,7 @@ func (u *PostgresUnitOfWork) AcknowledgeExecutionStart(ctx context.Context, work
 	if err != nil {
 		return Execution{}, err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,runtime_handle_json=$3::jsonb,payload_json=$4::jsonb WHERE workflow_id=$5 AND task_id=$6 AND id=$7 AND version=$8`, string(ExecutionRunning), execution.Version, string(handleJSON), string(updated), workflowID, taskID, executionID, expectedVersion)
+	result, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,runtime_handle_json=$3,payload_json=$4 WHERE workflow_id=$5 AND task_id=$6 AND id=$7 AND version=$8`, string(ExecutionRunning), execution.Version, string(handleJSON), string(updated), workflowID, taskID, executionID, expectedVersion)
 	if err != nil {
 		return Execution{}, err
 	}
@@ -96,4 +96,4 @@ func (u *PostgresUnitOfWork) AcknowledgeExecutionStart(ctx context.Context, work
 	return execution, nil
 }
 
-var _ ExecutionStartRepository = (*PostgresUnitOfWork)(nil)
+var _ ExecutionStartRepository = (*SQLiteUnitOfWork)(nil)

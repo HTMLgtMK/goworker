@@ -9,11 +9,11 @@ import (
 	"time"
 )
 
-func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction Interaction, eventID, causationID string) (Interaction, error) {
+func (u *SQLiteUnitOfWork) CreateInteraction(ctx context.Context, interaction Interaction, eventID, causationID string) (Interaction, error) {
 	if interaction.ID == "" || interaction.WorkflowID == "" || eventID == "" || !validInteractionType(interaction.Type) {
 		return Interaction{}, errors.New("workflow: interaction id, workflow id, event id and valid type are required")
 	}
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Interaction{}, err
 	}
@@ -21,7 +21,7 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 	var featureID, workflowStatus string
 	var revision, workflowVersion int64
 	var workflowPayload []byte
-	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision,status,version,payload_json FROM workflows WHERE id=$1 FOR UPDATE`, interaction.WorkflowID).Scan(&featureID, &revision, &workflowStatus, &workflowVersion, &workflowPayload); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision,status,version,payload_json FROM workflows WHERE id=$1`, interaction.WorkflowID).Scan(&featureID, &revision, &workflowStatus, &workflowVersion, &workflowPayload); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Interaction{}, ErrWorkflowNotFound
 		}
@@ -29,7 +29,7 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 	}
 	if interaction.IdempotencyKey != "" {
 		var existingPayload []byte
-		err := tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_interactions WHERE workflow_id=$1 AND idempotency_key=$2 FOR UPDATE`, interaction.WorkflowID, interaction.IdempotencyKey).Scan(&existingPayload)
+		err := tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_interactions WHERE workflow_id=$1 AND idempotency_key=$2`, interaction.WorkflowID, interaction.IdempotencyKey).Scan(&existingPayload)
 		if err == nil {
 			var existing Interaction
 			if err := json.Unmarshal(existingPayload, &existing); err != nil {
@@ -115,7 +115,7 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 		if err != nil {
 			return Interaction{}, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET status=$1,version=$2,updated_at=$3,payload_json=$4::jsonb WHERE id=$5 AND version=$6`, string(WorkflowWaiting), wf.Version, wf.UpdatedAt, string(updatedWorkflow), interaction.WorkflowID, workflowVersion); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET status=$1,version=$2,updated_at=$3,payload_json=$4 WHERE id=$5 AND version=$6`, string(WorkflowWaiting), wf.Version, sqliteMillis(wf.UpdatedAt), string(updatedWorkflow), interaction.WorkflowID, workflowVersion); err != nil {
 			return Interaction{}, err
 		}
 		statusData, _ := json.Marshal(map[string]any{"from": workflowStatus, "to": WorkflowWaiting, "version": wf.Version})
@@ -135,7 +135,7 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 		if err != nil {
 			return Interaction{}, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET version=$1,updated_at=$2,payload_json=$3::jsonb WHERE id=$4 AND version=$5`, wf.Version, wf.UpdatedAt, string(updatedWorkflow), interaction.WorkflowID, workflowVersion); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET version=$1,updated_at=$2,payload_json=$3 WHERE id=$4 AND version=$5`, wf.Version, sqliteMillis(wf.UpdatedAt), string(updatedWorkflow), interaction.WorkflowID, workflowVersion); err != nil {
 			return Interaction{}, err
 		}
 	}
@@ -152,7 +152,7 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 	if err != nil {
 		return Interaction{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_interactions(id,workflow_id,task_id,execution_id,type,status,payload_json,created_at,idempotency_key) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)`, interaction.ID, interaction.WorkflowID, nullIfEmpty(interaction.TaskID), nullIfEmpty(interaction.ExecutionID), string(interaction.Type), string(interaction.Status), string(payload), interaction.CreatedAt, nullIfEmpty(interaction.IdempotencyKey)); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_interactions(id,workflow_id,task_id,execution_id,type,status,payload_json,created_at,idempotency_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, interaction.ID, interaction.WorkflowID, nullIfEmpty(interaction.TaskID), nullIfEmpty(interaction.ExecutionID), string(interaction.Type), string(interaction.Status), string(payload), sqliteMillis(interaction.CreatedAt), nullIfEmpty(interaction.IdempotencyKey)); err != nil {
 		return Interaction{}, err
 	}
 	data, _ := json.Marshal(map[string]any{"interaction_id": interaction.ID, "interaction_type": interaction.Type, "task_id": interaction.TaskID, "execution_id": interaction.ExecutionID})
@@ -165,11 +165,11 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 	return interaction, nil
 }
 
-func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID, interactionID string, response map[string]any, eventID, causationID string) (Interaction, error) {
+func (u *SQLiteUnitOfWork) ResolveInteraction(ctx context.Context, workflowID, interactionID string, response map[string]any, eventID, causationID string) (Interaction, error) {
 	if eventID == "" {
 		return Interaction{}, errors.New("workflow: event id is required")
 	}
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Interaction{}, err
 	}
@@ -177,14 +177,14 @@ func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID,
 	var featureID, workflowStatus string
 	var revision, workflowVersion int64
 	var workflowPayload []byte
-	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision,status,version,payload_json FROM workflows WHERE id=$1 FOR UPDATE`, workflowID).Scan(&featureID, &revision, &workflowStatus, &workflowVersion, &workflowPayload); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision,status,version,payload_json FROM workflows WHERE id=$1`, workflowID).Scan(&featureID, &revision, &workflowStatus, &workflowVersion, &workflowPayload); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Interaction{}, ErrWorkflowNotFound
 		}
 		return Interaction{}, err
 	}
 	var payload []byte
-	err = tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_interactions WHERE workflow_id=$1 AND id=$2 FOR UPDATE`, workflowID, interactionID).Scan(&payload)
+	err = tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_interactions WHERE workflow_id=$1 AND id=$2`, workflowID, interactionID).Scan(&payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Interaction{}, ErrInteractionNotFound
 	}
@@ -206,7 +206,7 @@ func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID,
 	if err != nil {
 		return Interaction{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE workflow_interactions SET status=$1,payload_json=$2::jsonb,resolved_at=$3 WHERE workflow_id=$4 AND id=$5`, string(InteractionResolved), string(updated), now, workflowID, interactionID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_interactions SET status=$1,payload_json=$2,resolved_at=$3 WHERE workflow_id=$4 AND id=$5`, string(InteractionResolved), string(updated), sqliteMillis(now), workflowID, interactionID); err != nil {
 		return Interaction{}, err
 	}
 	data, _ := json.Marshal(map[string]any{"interaction_id": interaction.ID, "interaction_type": interaction.Type, "response": response})
@@ -234,7 +234,7 @@ func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID,
 		if err != nil {
 			return Interaction{}, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET status=$1,version=$2,updated_at=$3,payload_json=$4::jsonb WHERE id=$5 AND version=$6`, string(WorkflowActive), wf.Version, now, string(updatedWorkflow), workflowID, workflowVersion); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET status=$1,version=$2,updated_at=$3,payload_json=$4 WHERE id=$5 AND version=$6`, string(WorkflowActive), wf.Version, sqliteMillis(now), string(updatedWorkflow), workflowID, workflowVersion); err != nil {
 			return Interaction{}, err
 		}
 		statusData, _ := json.Marshal(map[string]any{"from": WorkflowWaiting, "to": WorkflowActive, "version": wf.Version})
@@ -254,7 +254,7 @@ func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID,
 		if err != nil {
 			return Interaction{}, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET version=$1,updated_at=$2,payload_json=$3::jsonb WHERE id=$4 AND version=$5`, wf.Version, now, string(updatedWorkflow), workflowID, workflowVersion); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE workflows SET version=$1,updated_at=$2,payload_json=$3 WHERE id=$4 AND version=$5`, wf.Version, sqliteMillis(now), string(updatedWorkflow), workflowID, workflowVersion); err != nil {
 			return Interaction{}, err
 		}
 	}
@@ -264,7 +264,7 @@ func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID,
 	return interaction, nil
 }
 
-var _ InteractionCommandRepository = (*PostgresUnitOfWork)(nil)
+var _ InteractionCommandRepository = (*SQLiteUnitOfWork)(nil)
 
 // applyRecoveryInteractionResolutionTx turns an explicit HITL decision into a
 // durable Execution outcome in the same transaction as resolving the gate.
@@ -288,7 +288,7 @@ func applyRecoveryInteractionResolutionTx(ctx context.Context, tx *sql.Tx, workf
 	var current string
 	var version int64
 	var payload []byte
-	err := tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3 FOR UPDATE`, workflowID, interaction.TaskID, interaction.ExecutionID).Scan(&current, &version, &payload)
+	err := tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3`, workflowID, interaction.TaskID, interaction.ExecutionID).Scan(&current, &version, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrExecutionNotFound
 	}
@@ -315,7 +315,7 @@ func applyRecoveryInteractionResolutionTx(ctx context.Context, tx *sql.Tx, workf
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,finished_at=$3,payload_json=$4::jsonb WHERE workflow_id=$5 AND task_id=$6 AND id=$7 AND version=$8`, string(next), execution.Version, now, string(updated), workflowID, interaction.TaskID, interaction.ExecutionID, version); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,finished_at=$3,payload_json=$4 WHERE workflow_id=$5 AND task_id=$6 AND id=$7 AND version=$8`, string(next), execution.Version, sqliteMillis(now), string(updated), workflowID, interaction.TaskID, interaction.ExecutionID, version); err != nil {
 		return err
 	}
 	eventType := EventExecutionCompleted

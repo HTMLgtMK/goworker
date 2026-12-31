@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -10,19 +9,21 @@ import (
 
 // BeginAction atomically reserves an idempotency key. execute=false means the
 // action already completed and Response contains its prior result.
-func (u *PostgresUnitOfWork) BeginAction(ctx context.Context, scope, key, requestHash, workerID string, lease time.Duration) (ActionIdempotencyRecord, bool, error) {
+func (u *SQLiteUnitOfWork) BeginAction(ctx context.Context, scope, key, requestHash, workerID string, lease time.Duration) (ActionIdempotencyRecord, bool, error) {
 	if scope == "" || key == "" || requestHash == "" || workerID == "" {
 		return ActionIdempotencyRecord{}, false, errors.New("workflow: action idempotency scope, key, hash and worker id are required")
 	}
 	if lease <= 0 {
 		lease = 30 * time.Second
 	}
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ActionIdempotencyRecord{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	insertResult, err := tx.ExecContext(ctx, `INSERT INTO workflow_idempotency (scope,idempotency_key,request_hash,status,lease_owner,lease_until,attempts,created_at) VALUES ($1,$2,$3,'running',$4,clock_timestamp() + ($5::double precision * interval '1 millisecond'),1,now()) ON CONFLICT(scope,idempotency_key) DO NOTHING`, scope, key, requestHash, workerID, lease.Milliseconds())
+	now := time.Now()
+	leaseUntil := sqliteMillis(now.Add(lease))
+	insertResult, err := tx.ExecContext(ctx, `INSERT INTO workflow_idempotency (scope,idempotency_key,request_hash,status,lease_owner,lease_until,attempts,created_at) VALUES ($1,$2,$3,'running',$4,$5,1,$6) ON CONFLICT(scope,idempotency_key) DO NOTHING`, scope, key, requestHash, workerID, leaseUntil, sqliteMillis(now))
 	if err != nil {
 		return ActionIdempotencyRecord{}, false, err
 	}
@@ -40,7 +41,7 @@ func (u *PostgresUnitOfWork) BeginAction(ctx context.Context, scope, key, reques
 	var record ActionIdempotencyRecord
 	var response []byte
 	var leaseActive bool
-	err = tx.QueryRowContext(ctx, `SELECT scope,idempotency_key,request_hash,status,response_json,attempts,COALESCE(lease_until > clock_timestamp(),false) FROM workflow_idempotency WHERE scope=$1 AND idempotency_key=$2 FOR UPDATE`, scope, key).Scan(&record.Scope, &record.Key, &record.RequestHash, &record.Status, &response, &record.Attempts, &leaseActive)
+	err = tx.QueryRowContext(ctx, `SELECT scope,idempotency_key,request_hash,status,response_json,attempts,COALESCE(lease_until > $1,0) FROM workflow_idempotency WHERE scope=$2 AND idempotency_key=$3`, sqliteMillis(now), scope, key).Scan(&record.Scope, &record.Key, &record.RequestHash, &record.Status, &response, &record.Attempts, &leaseActive)
 	if err != nil {
 		return ActionIdempotencyRecord{}, false, err
 	}
@@ -57,7 +58,7 @@ func (u *PostgresUnitOfWork) BeginAction(ctx context.Context, scope, key, reques
 	if record.Status == "running" && leaseActive {
 		return record, false, ErrActionInProgress
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE workflow_idempotency SET status='running',lease_owner=$1,lease_until=clock_timestamp() + ($2::double precision * interval '1 millisecond'),attempts=attempts+1 WHERE scope=$3 AND idempotency_key=$4 AND request_hash=$5`, workerID, lease.Milliseconds(), scope, key, requestHash)
+	result, err := tx.ExecContext(ctx, `UPDATE workflow_idempotency SET status='running',lease_owner=$1,lease_until=$2,attempts=attempts+1 WHERE scope=$3 AND idempotency_key=$4 AND request_hash=$5`, workerID, leaseUntil, scope, key, requestHash)
 	if err != nil {
 		return ActionIdempotencyRecord{}, false, err
 	}
@@ -79,11 +80,12 @@ func (u *PostgresUnitOfWork) BeginAction(ctx context.Context, scope, key, reques
 // RenewActionLease keeps a long-running action's idempotency reservation
 // alive. The owner predicate fences a worker after another process reclaims
 // an expired reservation.
-func (u *PostgresUnitOfWork) RenewActionLease(ctx context.Context, scope, key, workerID string, lease time.Duration) error {
+func (u *SQLiteUnitOfWork) RenewActionLease(ctx context.Context, scope, key, workerID string, lease time.Duration) error {
 	if lease <= 0 {
 		lease = 30 * time.Second
 	}
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_idempotency SET lease_until=clock_timestamp() + ($1::double precision * interval '1 millisecond') WHERE scope=$2 AND idempotency_key=$3 AND status='running' AND lease_owner=$4 AND lease_until>clock_timestamp()`, lease.Milliseconds(), scope, key, workerID)
+	now := time.Now()
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_idempotency SET lease_until=$1 WHERE scope=$2 AND idempotency_key=$3 AND status='running' AND lease_owner=$4 AND lease_until>$5`, sqliteMillis(now.Add(lease)), scope, key, workerID, sqliteMillis(now))
 	if err != nil {
 		return err
 	}
@@ -97,11 +99,12 @@ func (u *PostgresUnitOfWork) RenewActionLease(ctx context.Context, scope, key, w
 	return nil
 }
 
-func (u *PostgresUnitOfWork) CompleteAction(ctx context.Context, scope, key, workerID string, response []byte) error {
+func (u *SQLiteUnitOfWork) CompleteAction(ctx context.Context, scope, key, workerID string, response []byte) error {
 	if len(response) == 0 {
 		response = []byte("null")
 	}
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_idempotency SET status='completed',response_json=$1::jsonb,lease_owner=NULL,lease_until=NULL WHERE scope=$2 AND idempotency_key=$3 AND status='running' AND lease_owner=$4 AND lease_until>clock_timestamp()`, string(response), scope, key, workerID)
+	now := time.Now()
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_idempotency SET status='completed',response_json=$1,lease_owner=NULL,lease_until=NULL WHERE scope=$2 AND idempotency_key=$3 AND status='running' AND lease_owner=$4 AND lease_until>$5`, string(response), scope, key, workerID, sqliteMillis(now))
 	if err != nil {
 		return err
 	}
@@ -115,8 +118,9 @@ func (u *PostgresUnitOfWork) CompleteAction(ctx context.Context, scope, key, wor
 	return nil
 }
 
-func (u *PostgresUnitOfWork) ReleaseAction(ctx context.Context, scope, key, workerID string) error {
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_idempotency SET status='pending',lease_owner=NULL,lease_until=NULL WHERE scope=$1 AND idempotency_key=$2 AND status='running' AND lease_owner=$3 AND lease_until>clock_timestamp()`, scope, key, workerID)
+func (u *SQLiteUnitOfWork) ReleaseAction(ctx context.Context, scope, key, workerID string) error {
+	now := time.Now()
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_idempotency SET status='pending',lease_owner=NULL,lease_until=NULL WHERE scope=$1 AND idempotency_key=$2 AND status='running' AND lease_owner=$3 AND lease_until>$4`, scope, key, workerID, sqliteMillis(now))
 	if err != nil {
 		return err
 	}
@@ -130,4 +134,4 @@ func (u *PostgresUnitOfWork) ReleaseAction(ctx context.Context, scope, key, work
 	return nil
 }
 
-var _ WorkflowActionIdempotencyRepository = (*PostgresUnitOfWork)(nil)
+var _ WorkflowActionIdempotencyRepository = (*SQLiteUnitOfWork)(nil)

@@ -20,10 +20,10 @@ import (
 )
 
 // WorkflowServiceOptions are supplied by the daemon host/composition root.
-// The database driver is registered by the executable and the resulting *sql.DB
-// is injected here; ai-dispatch remains independent of a concrete driver.
+// The workflow store opens its own SQLite database from DatabasePath, so the
+// daemon only passes configuration — no database handle crosses this boundary.
 type WorkflowServiceOptions struct {
-	DB               *sql.DB
+	DatabasePath     string
 	WorkerID         string
 	Runtimes         *workflow.RuntimeRegistry
 	Agents           workflow.AgentCatalog
@@ -47,7 +47,8 @@ func WithWorkflowService(options WorkflowServiceOptions) Option {
 
 type daemonWorkflowService struct {
 	options       WorkflowServiceOptions
-	store         *workflow.PostgresUnitOfWork
+	db            *sql.DB
+	store         *workflow.SQLiteUnitOfWork
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	mu            sync.Mutex
@@ -57,8 +58,8 @@ type daemonWorkflowService struct {
 }
 
 func newDaemonWorkflowService(options WorkflowServiceOptions) (*daemonWorkflowService, error) {
-	if options.DB == nil {
-		return nil, errors.New("workflow service: PostgreSQL database is required")
+	if options.DatabasePath == "" {
+		return nil, errors.New("workflow service: database path is required")
 	}
 	if options.NewID == nil {
 		options.NewID = workflowID
@@ -99,16 +100,31 @@ func (s *daemonWorkflowService) Start() error {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	store, err := workflow.NewPostgresUnitOfWork(s.options.DB)
+	db, err := workflow.OpenSQLite(s.options.DatabasePath)
+	if err != nil {
+		cancel()
+		return err
+	}
+	s.db = db
+	// Start has several error exits after the pool is open. If startup did not
+	// complete, the service never reaches the registry and Stop will never run,
+	// so close the pool here instead of leaking WAL file handles per attempt.
+	defer func() {
+		if !s.started && s.db != nil {
+			_ = s.db.Close()
+			s.db = nil
+		}
+	}()
+	store, err := workflow.NewSQLiteUnitOfWork(db)
 	if err != nil {
 		cancel()
 		return err
 	}
 	pingCtx, pingCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer pingCancel()
-	if err := s.options.DB.PingContext(pingCtx); err != nil {
+	if err := db.PingContext(pingCtx); err != nil {
 		cancel()
-		return fmt.Errorf("workflow service: ping postgres: %w", err)
+		return fmt.Errorf("workflow service: ping sqlite: %w", err)
 	}
 	if err := store.Migrate(ctx); err != nil {
 		cancel()
@@ -367,6 +383,11 @@ func (s *daemonWorkflowService) Stop() error {
 		done()
 	}
 	s.wg.Wait()
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			shutdownErr = errors.Join(shutdownErr, err)
+		}
+	}
 	if err := s.options.Runtimes.Close(); err != nil {
 		shutdownErr = errors.Join(shutdownErr, err)
 	}

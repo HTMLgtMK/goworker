@@ -11,12 +11,12 @@ import (
 
 // TransitionWorkflowStatus persists a Workflow state transition, its Version
 // increment, and its event/outbox record atomically. expectedVersion protects
-// commands issued from stale REST/SSE snapshots across daemon processes.
-func (u *PostgresUnitOfWork) TransitionWorkflowStatus(ctx context.Context, workflowID string, expectedVersion int64, next WorkflowStatus, eventID, causationID string) (Workflow, error) {
+// commands issued from stale REST/SSE snapshots.
+func (u *SQLiteUnitOfWork) TransitionWorkflowStatus(ctx context.Context, workflowID string, expectedVersion int64, next WorkflowStatus, eventID, causationID string) (Workflow, error) {
 	return u.transitionWorkflowStatus(ctx, workflowID, expectedVersion, next, nil, eventID, causationID)
 }
 
-func (u *PostgresUnitOfWork) TransitionWorkflowStatusWithFailure(ctx context.Context, workflowID string, expectedVersion int64, next WorkflowStatus, failure *Failure, eventID, causationID string) (Workflow, error) {
+func (u *SQLiteUnitOfWork) TransitionWorkflowStatusWithFailure(ctx context.Context, workflowID string, expectedVersion int64, next WorkflowStatus, failure *Failure, eventID, causationID string) (Workflow, error) {
 	if next != WorkflowFailed {
 		return Workflow{}, errors.New("workflow: failure details require failed status")
 	}
@@ -26,11 +26,11 @@ func (u *PostgresUnitOfWork) TransitionWorkflowStatusWithFailure(ctx context.Con
 	return u.transitionWorkflowStatus(ctx, workflowID, expectedVersion, next, failure, eventID, causationID)
 }
 
-func (u *PostgresUnitOfWork) transitionWorkflowStatus(ctx context.Context, workflowID string, expectedVersion int64, next WorkflowStatus, failure *Failure, eventID, causationID string) (Workflow, error) {
+func (u *SQLiteUnitOfWork) transitionWorkflowStatus(ctx context.Context, workflowID string, expectedVersion int64, next WorkflowStatus, failure *Failure, eventID, causationID string) (Workflow, error) {
 	if eventID == "" {
 		return Workflow{}, errors.New("workflow: event id is required")
 	}
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Workflow{}, err
 	}
@@ -39,7 +39,7 @@ func (u *PostgresUnitOfWork) transitionWorkflowStatus(ctx context.Context, workf
 	var payload []byte
 	var featureID, currentStatus string
 	var currentVersion, currentPlanRevision int64
-	err = tx.QueryRowContext(ctx, `SELECT status,version,feature_id,current_plan_revision,payload_json FROM workflows WHERE id=$1 FOR UPDATE`, workflowID).Scan(&currentStatus, &currentVersion, &featureID, &currentPlanRevision, &payload)
+	err = tx.QueryRowContext(ctx, `SELECT status,version,feature_id,current_plan_revision,payload_json FROM workflows WHERE id=$1`, workflowID).Scan(&currentStatus, &currentVersion, &featureID, &currentPlanRevision, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Workflow{}, ErrWorkflowNotFound
 	}
@@ -75,7 +75,7 @@ func (u *PostgresUnitOfWork) transitionWorkflowStatus(ctx context.Context, workf
 	if err != nil {
 		return Workflow{}, err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE workflows SET status=$1,version=$2,updated_at=$3,payload_json=$4::jsonb WHERE id=$5 AND version=$6`, string(next), current.Version, current.UpdatedAt, string(updatedJSON), workflowID, expectedVersion)
+	result, err := tx.ExecContext(ctx, `UPDATE workflows SET status=$1,version=$2,updated_at=$3,payload_json=$4 WHERE id=$5 AND version=$6`, string(next), current.Version, sqliteMillis(current.UpdatedAt), string(updatedJSON), workflowID, expectedVersion)
 	if err != nil {
 		return Workflow{}, err
 	}
@@ -115,9 +115,9 @@ func (u *PostgresUnitOfWork) transitionWorkflowStatus(ctx context.Context, workf
 }
 
 // validateWorkflowTerminalTransitionTx rechecks terminal-state invariants
-// while holding the Workflow row lock. Every command that can create or mutate
-// Tasks, Executions, or Interactions takes the same lock, so this closes the
-// validation/transition race across daemon processes.
+// inside the transaction that performs the transition. Every command that can
+// create or mutate Tasks, Executions, or Interactions serializes on the same
+// connection, so this closes the validation/transition race.
 func validateWorkflowTerminalTransitionTx(ctx context.Context, tx *sql.Tx, workflowID string, planRevision int64, next WorkflowStatus) error {
 	if next != WorkflowCompleted {
 		rows, err := tx.QueryContext(ctx, `SELECT status FROM workflow_executions WHERE workflow_id=$1`, workflowID)
@@ -239,18 +239,18 @@ func validateWorkflowTerminalState(next WorkflowStatus, plan WorkflowPlan, taskS
 // TransitionTaskStatus changes only Task lifecycle state. Execution failure
 // must not call this method with TaskFailed unless retry/failure policy has
 // decided that the Task itself is terminal.
-func (u *PostgresUnitOfWork) TransitionTaskStatus(ctx context.Context, workflowID, taskID string, expectedVersion int64, next TaskStatus, eventID, causationID string) (Task, error) {
+func (u *SQLiteUnitOfWork) TransitionTaskStatus(ctx context.Context, workflowID, taskID string, expectedVersion int64, next TaskStatus, eventID, causationID string) (Task, error) {
 	if eventID == "" {
 		return Task{}, errors.New("workflow: event id is required")
 	}
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Task{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var featureID string
 	var currentRevision int64
-	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision FROM workflows WHERE id=$1 FOR UPDATE`, workflowID).Scan(&featureID, &currentRevision); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision FROM workflows WHERE id=$1`, workflowID).Scan(&featureID, &currentRevision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Task{}, ErrWorkflowNotFound
 		}
@@ -259,7 +259,7 @@ func (u *PostgresUnitOfWork) TransitionTaskStatus(ctx context.Context, workflowI
 	var status string
 	var version int64
 	var payload []byte
-	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_tasks WHERE workflow_id=$1 AND id=$2 FOR UPDATE`, workflowID, taskID).Scan(&status, &version, &payload)
+	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_tasks WHERE workflow_id=$1 AND id=$2`, workflowID, taskID).Scan(&status, &version, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Task{}, ErrTaskNotFound
 	}
@@ -303,7 +303,7 @@ func (u *PostgresUnitOfWork) TransitionTaskStatus(ctx context.Context, workflowI
 	if err != nil {
 		return Task{}, err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE workflow_tasks SET status=$1,version=$2,updated_at=$3,payload_json=$4::jsonb WHERE workflow_id=$5 AND id=$6 AND version=$7`, string(next), task.Version, task.UpdatedAt, string(updatedJSON), workflowID, taskID, expectedVersion)
+	result, err := tx.ExecContext(ctx, `UPDATE workflow_tasks SET status=$1,version=$2,updated_at=$3,payload_json=$4 WHERE workflow_id=$5 AND id=$6 AND version=$7`, string(next), task.Version, sqliteMillis(task.UpdatedAt), string(updatedJSON), workflowID, taskID, expectedVersion)
 	if err != nil {
 		return Task{}, err
 	}
@@ -340,18 +340,18 @@ func (u *PostgresUnitOfWork) TransitionTaskStatus(ctx context.Context, workflowI
 
 // TransitionExecutionStatus persists an Execution transition and its event in
 // one transaction. It deliberately does not mutate Task status.
-func (u *PostgresUnitOfWork) TransitionExecutionStatus(ctx context.Context, workflowID, taskID, executionID string, expectedVersion int64, next ExecutionStatus, eventID, causationID string) (Execution, error) {
+func (u *SQLiteUnitOfWork) TransitionExecutionStatus(ctx context.Context, workflowID, taskID, executionID string, expectedVersion int64, next ExecutionStatus, eventID, causationID string) (Execution, error) {
 	if eventID == "" {
 		return Execution{}, errors.New("workflow: event id is required")
 	}
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Execution{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var featureID string
 	var currentRevision int64
-	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision FROM workflows WHERE id=$1 FOR UPDATE`, workflowID).Scan(&featureID, &currentRevision); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision FROM workflows WHERE id=$1`, workflowID).Scan(&featureID, &currentRevision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Execution{}, ErrWorkflowNotFound
 		}
@@ -360,7 +360,7 @@ func (u *PostgresUnitOfWork) TransitionExecutionStatus(ctx context.Context, work
 	var status string
 	var version int64
 	var payload []byte
-	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3 FOR UPDATE`, workflowID, taskID, executionID).Scan(&status, &version, &payload)
+	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3`, workflowID, taskID, executionID).Scan(&status, &version, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Execution{}, ErrExecutionNotFound
 	}
@@ -392,7 +392,11 @@ func (u *PostgresUnitOfWork) TransitionExecutionStatus(ctx context.Context, work
 	if err != nil {
 		return Execution{}, err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,finished_at=$3,payload_json=$4::jsonb WHERE workflow_id=$5 AND task_id=$6 AND id=$7 AND version=$8`, string(next), execution.Version, execution.FinishedAt, string(updatedJSON), workflowID, taskID, executionID, expectedVersion)
+	var finishedAt any
+	if execution.FinishedAt != nil {
+		finishedAt = sqliteMillis(*execution.FinishedAt)
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,finished_at=$3,payload_json=$4 WHERE workflow_id=$5 AND task_id=$6 AND id=$7 AND version=$8`, string(next), execution.Version, finishedAt, string(updatedJSON), workflowID, taskID, executionID, expectedVersion)
 	if err != nil {
 		return Execution{}, err
 	}
@@ -427,10 +431,7 @@ func (u *PostgresUnitOfWork) TransitionExecutionStatus(ctx context.Context, work
 	return execution, nil
 }
 
-// Migrate installs the Workflow schema. A PostgreSQL advisory transaction lock
-// makes concurrent daemon startup safe: only one process applies a migration.
-
-func (u *PostgresUnitOfWork) CreateWorkflow(ctx context.Context, feature Feature, workflow Workflow, initialPlan WorkflowPlan) error {
+func (u *SQLiteUnitOfWork) CreateWorkflow(ctx context.Context, feature Feature, workflow Workflow, initialPlan WorkflowPlan) error {
 	if feature.ID == "" || workflow.ID == "" || workflow.FeatureID != feature.ID {
 		return errors.New("workflow: feature and workflow ids are required and must match")
 	}
@@ -486,20 +487,20 @@ func (u *PostgresUnitOfWork) CreateWorkflow(ctx context.Context, feature Feature
 		return err
 	}
 
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("workflow: begin creation: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.ExecContext(ctx, `INSERT INTO workflow_features (id, requester_json, status, version, payload_json, created_at, updated_at, idempotency_key, idempotency_hash) VALUES ($1, $2::jsonb, $3, $4, $5::jsonb, $6, $7, $8, $9)`, feature.ID, string(requesterJSON), string(feature.Status), feature.Version, string(featureJSON), feature.CreatedAt, feature.UpdatedAt, nullIfEmpty(feature.IdempotencyKey), nullIfEmpty(feature.IdempotencyHash))
+	_, err = tx.ExecContext(ctx, `INSERT INTO workflow_features (id, requester_json, status, version, payload_json, created_at, updated_at, idempotency_key, idempotency_hash) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, feature.ID, string(requesterJSON), string(feature.Status), feature.Version, string(featureJSON), sqliteMillis(feature.CreatedAt), sqliteMillis(feature.UpdatedAt), nullIfEmpty(feature.IdempotencyKey), nullIfEmpty(feature.IdempotencyHash))
 	if err != nil {
 		return fmt.Errorf("workflow: create feature: %w", err)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO workflows (id, feature_id, status, current_plan_revision, next_event_sequence, version, payload_json, created_at, updated_at) VALUES ($1, $2, $3, 1, 1, $4, $5::jsonb, $6, $7)`, workflow.ID, feature.ID, string(workflow.Status), workflow.Version, string(workflowJSON), workflow.CreatedAt, workflow.UpdatedAt)
+	_, err = tx.ExecContext(ctx, `INSERT INTO workflows (id, feature_id, status, current_plan_revision, next_event_sequence, version, payload_json, created_at, updated_at) VALUES ($1, $2, $3, 1, 1, $4, $5, $6, $7)`, workflow.ID, feature.ID, string(workflow.Status), workflow.Version, string(workflowJSON), sqliteMillis(workflow.CreatedAt), sqliteMillis(workflow.UpdatedAt))
 	if err != nil {
 		return fmt.Errorf("workflow: create workflow: %w", err)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO workflow_plan_revisions (workflow_id, revision, parent_revision, plan_json, change_set_json, created_at) VALUES ($1, 1, 0, $2::jsonb, '{}'::jsonb, $3)`, workflow.ID, string(planJSON), workflow.CreatedAt)
+	_, err = tx.ExecContext(ctx, `INSERT INTO workflow_plan_revisions (workflow_id, revision, parent_revision, plan_json, change_set_json, created_at) VALUES ($1, 1, 0, $2, '{}', $3)`, workflow.ID, string(planJSON), sqliteMillis(workflow.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("workflow: create initial plan revision: %w", err)
 	}
@@ -509,7 +510,7 @@ func (u *PostgresUnitOfWork) CreateWorkflow(ctx context.Context, feature Feature
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_tasks (id, workflow_id, status, version, payload_json, created_at, updated_at) VALUES ($1, $2, $3, 1, $4::jsonb, $5, $5)`, task.ID, workflow.ID, string(TaskPending), string(taskJSON), task.CreatedAt); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_tasks (id, workflow_id, status, version, payload_json, created_at, updated_at) VALUES ($1, $2, $3, 1, $4, $5, $5)`, task.ID, workflow.ID, string(TaskPending), string(taskJSON), sqliteMillis(task.CreatedAt)); err != nil {
 			return fmt.Errorf("workflow: create task %q: %w", spec.ID, err)
 		}
 	}
@@ -527,10 +528,10 @@ func (u *PostgresUnitOfWork) CreateWorkflow(ctx context.Context, feature Feature
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_events (id, workflow_id, sequence, event_type, occurred_at, payload_json) VALUES ($1,$2,$3,$4,$5,$6::jsonb)`, event.ID, workflow.ID, sequence, string(event.Type), event.OccurredAt, string(payload)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_events (id, workflow_id, sequence, event_type, occurred_at, payload_json) VALUES ($1,$2,$3,$4,$5,$6)`, event.ID, workflow.ID, sequence, string(event.Type), sqliteMillis(event.OccurredAt), string(payload)); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_outbox (event_id, workflow_id, sequence, payload_json, status, created_at) VALUES ($1,$2,$3,$4::jsonb,'pending',$5)`, event.ID, workflow.ID, sequence, string(payload), event.OccurredAt); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_outbox (event_id, workflow_id, sequence, payload_json, status, available_at, created_at) VALUES ($1,$2,$3,$4,'pending',$5,$5)`, event.ID, workflow.ID, sequence, string(payload), sqliteMillis(event.OccurredAt)); err != nil {
 			return err
 		}
 	}
@@ -549,9 +550,6 @@ func appendUniqueString(values []string, value string) []string {
 	return append(values, value)
 }
 
-// LoadOrchestrationInput reads all orchestration context from one repeatable
-// read snapshot. The trigger event is optional for initial/manual turns.
-
 func statusEventData(from, to string, version int64) (json.RawMessage, error) {
 	data, err := json.Marshal(map[string]any{"from": from, "to": to, "version": version})
 	return json.RawMessage(data), err
@@ -560,7 +558,7 @@ func statusEventData(from, to string, version int64) (json.RawMessage, error) {
 // CreateExecution reserves a new execution attempt and links it to its Task in
 // one transaction. It performs no Runtime side effect; the caller starts the
 // Runtime only after this durable reservation commits.
-func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, taskID string, expectedTaskVersion int64, execution Execution, eventID, causationID string) (Execution, Task, error) {
+func (u *SQLiteUnitOfWork) CreateExecution(ctx context.Context, workflowID, taskID string, expectedTaskVersion int64, execution Execution, eventID, causationID string) (Execution, Task, error) {
 	if execution.ID == "" || eventID == "" {
 		return Execution{}, Task{}, errors.New("workflow: execution id and event id are required")
 	}
@@ -570,7 +568,7 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	if execution.RuntimeHandle.ExecutionID != "" && execution.RuntimeHandle.ExecutionID != execution.ID {
 		return Execution{}, Task{}, errors.New("workflow: runtime handle execution id mismatch")
 	}
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Execution{}, Task{}, err
 	}
@@ -578,7 +576,7 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 
 	var featureID, workflowStatus string
 	var planRevision int64
-	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision,status FROM workflows WHERE id=$1 FOR UPDATE`, workflowID).Scan(&featureID, &planRevision, &workflowStatus); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision,status FROM workflows WHERE id=$1`, workflowID).Scan(&featureID, &planRevision, &workflowStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Execution{}, Task{}, ErrWorkflowNotFound
 		}
@@ -588,7 +586,7 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	// previous attempt committed creation but crashed before acknowledging the
 	// Action, return the existing Execution instead of creating another one.
 	var existingPayload []byte
-	existingErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_executions WHERE workflow_id=$1 AND id=$2 FOR UPDATE`, workflowID, execution.ID).Scan(&existingPayload)
+	existingErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_executions WHERE workflow_id=$1 AND id=$2`, workflowID, execution.ID).Scan(&existingPayload)
 	if existingErr == nil {
 		var existing Execution
 		if err := json.Unmarshal(existingPayload, &existing); err != nil {
@@ -634,7 +632,7 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 		return Execution{}, Task{}, ErrPlanRevisionConflict
 	}
 	var taskInPlan bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_plan_revisions r CROSS JOIN LATERAL jsonb_array_elements(r.plan_json->'tasks') AS task(spec) WHERE r.workflow_id=$1 AND r.revision=$2 AND task.spec->>'id'=$3)`, workflowID, planRevision, taskID).Scan(&taskInPlan); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_plan_revisions r, json_each(json_extract(r.plan_json,'$.tasks')) task WHERE r.workflow_id=$1 AND r.revision=$2 AND json_extract(task.value,'$.id')=$3)`, workflowID, planRevision, taskID).Scan(&taskInPlan); err != nil {
 		return Execution{}, Task{}, err
 	}
 	if !taskInPlan {
@@ -644,9 +642,9 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	if err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM workflow_plan_revisions r
-			CROSS JOIN LATERAL jsonb_array_elements(COALESCE(r.plan_json->'dependencies','[]'::jsonb)) edge
-			JOIN workflow_tasks prerequisite ON prerequisite.workflow_id=r.workflow_id AND prerequisite.id=edge->>'depends_on_task_id'
-			WHERE r.workflow_id=$1 AND r.revision=$2 AND edge->>'task_id'=$3 AND prerequisite.status <> 'completed'
+			JOIN json_each(COALESCE(json_extract(r.plan_json,'$.dependencies'),'[]')) edge
+			JOIN workflow_tasks prerequisite ON prerequisite.workflow_id=r.workflow_id AND prerequisite.id=json_extract(edge.value,'$.depends_on_task_id')
+			WHERE r.workflow_id=$1 AND r.revision=$2 AND json_extract(edge.value,'$.task_id')=$3 AND prerequisite.status <> 'completed'
 		)`, workflowID, planRevision, taskID).Scan(&dependenciesPending); err != nil {
 		return Execution{}, Task{}, err
 	}
@@ -663,7 +661,7 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	var taskStatus string
 	var taskVersion int64
 	var taskPayload []byte
-	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_tasks WHERE workflow_id=$1 AND id=$2 FOR UPDATE`, workflowID, taskID).Scan(&taskStatus, &taskVersion, &taskPayload)
+	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_tasks WHERE workflow_id=$1 AND id=$2`, workflowID, taskID).Scan(&taskStatus, &taskVersion, &taskPayload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Execution{}, Task{}, ErrTaskNotFound
 	}
@@ -726,10 +724,10 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	if err != nil {
 		return Execution{}, Task{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_executions (id,workflow_id,task_id,sequence,status,runtime_id,runtime_handle_json,version,payload_json,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10)`, execution.ID, workflowID, taskID, sequence, string(ExecutionCreated), execution.RuntimeID, string(runtimeHandleJSON), execution.Version, string(executionJSON), execution.CreatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_executions (id,workflow_id,task_id,sequence,status,runtime_id,runtime_handle_json,version,payload_json,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, execution.ID, workflowID, taskID, sequence, string(ExecutionCreated), execution.RuntimeID, string(runtimeHandleJSON), execution.Version, string(executionJSON), sqliteMillis(execution.CreatedAt)); err != nil {
 		return Execution{}, Task{}, fmt.Errorf("workflow: create execution: %w", err)
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE workflow_tasks SET status=$1,current_execution_id=$2,version=$3,updated_at=$4,payload_json=$5::jsonb WHERE workflow_id=$6 AND id=$7 AND version=$8`, string(TaskInProgress), execution.ID, task.Version, now, string(taskJSON), workflowID, taskID, expectedTaskVersion)
+	result, err := tx.ExecContext(ctx, `UPDATE workflow_tasks SET status=$1,current_execution_id=$2,version=$3,updated_at=$4,payload_json=$5 WHERE workflow_id=$6 AND id=$7 AND version=$8`, string(TaskInProgress), execution.ID, task.Version, sqliteMillis(now), string(taskJSON), workflowID, taskID, expectedTaskVersion)
 	if err != nil {
 		return Execution{}, Task{}, err
 	}

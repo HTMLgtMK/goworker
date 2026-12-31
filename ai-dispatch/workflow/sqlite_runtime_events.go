@@ -12,21 +12,21 @@ import (
 // ApplyRuntimeEvent deduplicates a Runtime callback and applies its Execution
 // transition plus WorkflowEvent/Outbox append in one database transaction.
 // duplicate=true means the callback was already committed and is safe to ack.
-func (u *PostgresUnitOfWork) ApplyRuntimeEvent(ctx context.Context, workflowID, taskID string, event RuntimeEvent) (Execution, bool, error) {
+func (u *SQLiteUnitOfWork) ApplyRuntimeEvent(ctx context.Context, workflowID, taskID string, event RuntimeEvent) (Execution, bool, error) {
 	if workflowID == "" || taskID == "" || event.ID == "" || event.ExecutionID == "" {
 		return Execution{}, false, errors.New("workflow: runtime event requires workflow, task, execution and event ids")
 	}
 	if (event.WorkflowID != "" && event.WorkflowID != workflowID) || (event.TaskID != "" && event.TaskID != taskID) {
 		return Execution{}, false, errors.New("workflow: runtime event scope does not match target execution")
 	}
-	tx, err := u.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := u.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Execution{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var featureID string
 	var revision int64
-	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision FROM workflows WHERE id=$1 FOR UPDATE`, workflowID).Scan(&featureID, &revision); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT feature_id,current_plan_revision FROM workflows WHERE id=$1`, workflowID).Scan(&featureID, &revision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Execution{}, false, ErrWorkflowNotFound
 		}
@@ -35,14 +35,14 @@ func (u *PostgresUnitOfWork) ApplyRuntimeEvent(ctx context.Context, workflowID, 
 	var currentStatus string
 	var version int64
 	var payload []byte
-	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3 FOR UPDATE`, workflowID, taskID, event.ExecutionID).Scan(&currentStatus, &version, &payload)
+	err = tx.QueryRowContext(ctx, `SELECT status,version,payload_json FROM workflow_executions WHERE workflow_id=$1 AND task_id=$2 AND id=$3`, workflowID, taskID, event.ExecutionID).Scan(&currentStatus, &version, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Execution{}, false, ErrExecutionNotFound
 	}
 	if err != nil {
 		return Execution{}, false, err
 	}
-	insert, err := tx.ExecContext(ctx, `INSERT INTO workflow_runtime_event_receipts(workflow_id,execution_id,runtime_event_id,event_type,received_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(workflow_id,execution_id,runtime_event_id) DO NOTHING`, workflowID, event.ExecutionID, event.ID, event.Type, time.Now().UTC())
+	insert, err := tx.ExecContext(ctx, `INSERT INTO workflow_runtime_event_receipts(workflow_id,execution_id,runtime_event_id,event_type,received_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(workflow_id,execution_id,runtime_event_id) DO NOTHING`, workflowID, event.ExecutionID, event.ID, event.Type, sqliteMillis(time.Now()))
 	if err != nil {
 		return Execution{}, false, err
 	}
@@ -124,7 +124,11 @@ func (u *PostgresUnitOfWork) ApplyRuntimeEvent(ctx context.Context, workflowID, 
 		if err != nil {
 			return Execution{}, false, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,runtime_handle_json=$3::jsonb,finished_at=$4,payload_json=$5::jsonb WHERE workflow_id=$6 AND task_id=$7 AND id=$8 AND version=$9`, string(next), execution.Version, string(handleJSON), execution.FinishedAt, string(updated), workflowID, taskID, event.ExecutionID, version); err != nil {
+		var finishedAt any
+		if execution.FinishedAt != nil {
+			finishedAt = sqliteMillis(*execution.FinishedAt)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE workflow_executions SET status=$1,version=$2,runtime_handle_json=$3,finished_at=$4,payload_json=$5 WHERE workflow_id=$6 AND task_id=$7 AND id=$8 AND version=$9`, string(next), execution.Version, string(handleJSON), finishedAt, string(updated), workflowID, taskID, event.ExecutionID, version); err != nil {
 			return Execution{}, false, err
 		}
 	}
@@ -151,4 +155,4 @@ func (u *PostgresUnitOfWork) ApplyRuntimeEvent(ctx context.Context, workflowID, 
 	return execution, false, nil
 }
 
-var _ RuntimeEventRepository = (*PostgresUnitOfWork)(nil)
+var _ RuntimeEventRepository = (*SQLiteUnitOfWork)(nil)

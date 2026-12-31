@@ -43,6 +43,12 @@ type PlanChanger interface {
 	ApplyChange(context.Context, string, int64, workflow.PlanChangeSet, string) (workflow.PlanRevision, error)
 }
 
+// FeatureLister is optional: stores that can enumerate Features (SQLite, and
+// later any server-grade store) enable GET /v1/features for the Feature Console.
+type FeatureLister interface {
+	ListFeatures(context.Context, int) ([]workflow.Feature, error)
+}
+
 type Server struct {
 	store      Store
 	plans      PlanChanger
@@ -78,6 +84,9 @@ func New(store Store, plans PlanChanger, auth Authenticator, authorizer Authoriz
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
 func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/features", s.createFeature)
+	if _, ok := any(s.store).(FeatureLister); ok {
+		s.mux.HandleFunc("GET /v1/features", s.listFeatures)
+	}
 	s.mux.HandleFunc("GET /v1/features/{featureID}", s.getFeature)
 	s.mux.HandleFunc("GET /v1/features/{featureID}/result", s.getFeatureResult)
 	s.mux.HandleFunc("GET /v1/workflows/{workflowID}", s.getWorkflow)
@@ -341,6 +350,25 @@ func (s *Server) createInteraction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, v)
+}
+
+// listFeatures enumerates stored Features for the Feature Console list view.
+func (s *Server) listFeatures(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.principal(w, r, "features", "read"); !ok {
+		return
+	}
+	lister, ok := any(s.store).(FeatureLister)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "not_implemented", "workflow http api: store does not support feature listing")
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	v, err := lister.ListFeatures(r.Context(), limit)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, 200, v)
 }
 
 func (s *Server) listInteractions(w http.ResponseWriter, r *http.Request) {
