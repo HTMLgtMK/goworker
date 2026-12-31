@@ -36,6 +36,21 @@ func (c *ExecutionCoordinator) Dispatch(ctx context.Context, workflowID string, 
 				return Execution{}, ErrExecutionIdempotencyConflict
 			}
 			if existing.Status != ExecutionCreated {
+				// The durable Running transition may have committed before the
+				// adapter's post-acknowledgement hook failed. Re-run that hook on
+				// Action retry; adapters must make it idempotent. Never call Start
+				// again for an already-reserved external execution.
+				if existing.Status == ExecutionRunning {
+					runtime, runtimeErr := c.Runtimes.Get(existing.RuntimeID)
+					if runtimeErr != nil {
+						return existing, runtimeErr
+					}
+					if acknowledger, ok := runtime.(RuntimeStartAcknowledger); ok {
+						if ackErr := acknowledger.StartAcknowledged(ctx, existing, existing.RuntimeHandle); ackErr != nil {
+							return existing, ackErr
+						}
+					}
+				}
 				return existing, nil
 			}
 			execution = existing
@@ -75,7 +90,30 @@ func (c *ExecutionCoordinator) Dispatch(ctx context.Context, workflowID string, 
 		execution.RuntimeSnapshot["cwd"] = cwd
 		execution.RuntimeSnapshot["metadata"] = metadata
 	}
+	// Generate all event IDs before the durable reservation. If ID generation
+	// fails, no Execution row is created and no later recovery has to guess
+	// whether an external Runtime side effect was attempted.
 	id, err := c.NewID()
+	if err != nil {
+		return Execution{}, err
+	}
+	cancelEventID, err := c.NewID()
+	if err != nil {
+		return Execution{}, err
+	}
+	startingEvent, err := c.NewID()
+	if err != nil {
+		return Execution{}, err
+	}
+	ackEventID, err := c.NewID()
+	if err != nil {
+		return Execution{}, err
+	}
+	unknownEventID, err := c.NewID()
+	if err != nil {
+		return Execution{}, err
+	}
+	failedEventID, err := c.NewID()
 	if err != nil {
 		return Execution{}, err
 	}
@@ -85,11 +123,7 @@ func (c *ExecutionCoordinator) Dispatch(ctx context.Context, workflowID string, 
 	}
 	if currentTask.Status != TaskPending && currentTask.Status != TaskInProgress {
 		if created.Status == ExecutionCreated {
-			eventID, genErr := c.NewID()
-			if genErr != nil {
-				return created, genErr
-			}
-			return c.Commands.TransitionExecutionStatus(ctx, workflowID, task.ID, created.ID, created.Version, ExecutionCancelled, eventID, causationID)
+			return c.Commands.TransitionExecutionStatus(ctx, workflowID, task.ID, created.ID, created.Version, ExecutionCancelled, cancelEventID, causationID)
 		}
 		return created, nil
 	}
@@ -104,15 +138,18 @@ func (c *ExecutionCoordinator) Dispatch(ctx context.Context, workflowID string, 
 			return created, err
 		}
 	}
-	if storedPrompt, ok := created.RuntimeSnapshot["prompt"].(string); ok && storedPrompt != "" {
+	if storedPrompt, ok := created.RuntimeSnapshot["prompt"].(string); ok {
 		prompt = storedPrompt
 	}
-	if storedCWD, ok := created.RuntimeSnapshot["cwd"].(string); ok && storedCWD != "" {
-		metadata["cwd"] = storedCWD
+	if storedMetadata, ok := created.RuntimeSnapshot["metadata"].(map[string]any); ok {
+		for key, value := range storedMetadata {
+			if text, ok := value.(string); ok {
+				metadata[key] = text
+			}
+		}
 	}
-	startingEvent, err := c.NewID()
-	if err != nil {
-		return created, err
+	if storedCWD, ok := created.RuntimeSnapshot["cwd"].(string); ok {
+		metadata["cwd"] = storedCWD
 	}
 	starting, err := c.Commands.TransitionExecutionStatus(ctx, workflowID, task.ID, created.ID, created.Version, ExecutionStarting, startingEvent, causationID)
 	if err != nil {
@@ -127,29 +164,21 @@ func (c *ExecutionCoordinator) Dispatch(ctx context.Context, workflowID string, 
 		}
 		if unknownOutcome {
 			persistCtx := context.WithoutCancel(ctx)
-			eventID, idErr := c.NewID()
-			if idErr != nil {
-				return starting, idErr
-			}
-			unknown, transitionErr := c.Commands.TransitionExecutionStatus(persistCtx, workflowID, task.ID, starting.ID, starting.Version, ExecutionStartUnknown, eventID, causationID)
+			unknown, transitionErr := c.Commands.TransitionExecutionStatus(persistCtx, workflowID, task.ID, starting.ID, starting.Version, ExecutionStartUnknown, unknownEventID, causationID)
 			if transitionErr != nil {
 				return starting, transitionErr
 			}
 			return unknown, fmt.Errorf("%w: %v", ErrRuntimeStartUnknown, startErr)
 		}
-		eventID, idErr := c.NewID()
-		if idErr != nil {
-			return starting, idErr
-		}
 		failure := &Failure{Class: "runtime", Code: "start_failed", Message: startErr.Error(), Retryable: true}
 		if c.Outcomes != nil {
-			failed, outcomeErr := c.Outcomes.FinishExecution(ctx, workflowID, task.ID, starting.ID, starting.Version, ExecutionFailed, nil, failure, eventID, causationID)
+			failed, outcomeErr := c.Outcomes.FinishExecution(ctx, workflowID, task.ID, starting.ID, starting.Version, ExecutionFailed, nil, failure, failedEventID, causationID)
 			if outcomeErr != nil {
 				return starting, outcomeErr
 			}
 			return failed, startErr
 		}
-		failed, transitionErr := c.Commands.TransitionExecutionStatus(ctx, workflowID, task.ID, starting.ID, starting.Version, ExecutionFailed, eventID, causationID)
+		failed, transitionErr := c.Commands.TransitionExecutionStatus(ctx, workflowID, task.ID, starting.ID, starting.Version, ExecutionFailed, failedEventID, causationID)
 		if transitionErr != nil {
 			return starting, transitionErr
 		}
@@ -161,11 +190,7 @@ func (c *ExecutionCoordinator) Dispatch(ctx context.Context, workflowID string, 
 	if result.Handle.RuntimeID == "" {
 		result.Handle.RuntimeID = runtime.ID()
 	}
-	eventID, err := c.NewID()
-	if err != nil {
-		return starting, err
-	}
-	running, err := c.StartStore.AcknowledgeExecutionStart(ctx, workflowID, task.ID, starting.ID, starting.Version, result.Handle, eventID, causationID)
+	running, err := c.StartStore.AcknowledgeExecutionStart(ctx, workflowID, task.ID, starting.ID, starting.Version, result.Handle, ackEventID, causationID)
 	if err != nil {
 		return starting, err
 	}
@@ -230,7 +255,7 @@ func (c *ExecutionCoordinator) InspectExecutions(ctx context.Context, executions
 		} else if inspection.Running {
 			recommendation = "reattach_and_wait"
 		} else if !inspection.Known || inspection.OutcomeUnknown {
-			recommendation = "do_not_duplicate_unknown_start"
+			recommendation = "manual_review_outcome_unknown"
 		} else if execution.Status == ExecutionSuspended {
 			recommendation = "resume_if_supported"
 		} else if execution.Status == ExecutionRunning {
@@ -288,27 +313,44 @@ func (c *ExecutionCoordinator) ResumeInspected(ctx context.Context, workflowID s
 	if execution.Status != ExecutionSuspended && execution.Status != ExecutionRunning {
 		return execution, nil
 	}
+	if inspection.Result != nil || inspection.Failure != nil {
+		if execution.WorkflowID == "" {
+			execution.WorkflowID = workflowID
+		}
+		return c.ApplyInspectedOutcome(ctx, RecoveryCandidate{Execution: execution, Runtime: inspection})
+	}
 	runtime, err := c.Runtimes.Get(execution.RuntimeID)
 	if err != nil {
 		return Execution{}, err
 	}
-	if !inspection.Known {
+	if !inspection.Known || inspection.OutcomeUnknown || inspection.ManualReviewRequired {
 		return execution, ErrRuntimeStartUnknown
 	}
 	if inspection.Running {
 		if execution.Status == ExecutionRunning {
+			if acknowledger, ok := runtime.(RuntimeStartAcknowledger); ok {
+				if err := acknowledger.StartAcknowledged(ctx, execution, execution.RuntimeHandle); err != nil {
+					return execution, err
+				}
+			}
 			return execution, nil
 		}
 		eventID, err := c.NewID()
 		if err != nil {
 			return execution, err
 		}
-		return c.StartStore.AcknowledgeExecutionStart(ctx, workflowID, execution.TaskID, execution.ID, execution.Version, execution.RuntimeHandle, eventID, execution.ID)
+		running, err := c.StartStore.AcknowledgeExecutionStart(ctx, workflowID, execution.TaskID, execution.ID, execution.Version, execution.RuntimeHandle, eventID, execution.ID)
+		if err != nil {
+			return execution, err
+		}
+		if acknowledger, ok := runtime.(RuntimeStartAcknowledger); ok {
+			if err := acknowledger.StartAcknowledged(ctx, running, running.RuntimeHandle); err != nil {
+				return running, err
+			}
+		}
+		return running, nil
 	}
 	if execution.Status == ExecutionRunning {
-		if inspection.OutcomeUnknown {
-			return execution, ErrRuntimeStartUnknown
-		}
 		if acknowledger, ok := runtime.(RuntimeStartAcknowledger); ok {
 			return execution, acknowledger.StartAcknowledged(ctx, execution, execution.RuntimeHandle)
 		}

@@ -507,8 +507,10 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 }
 func writeStoreError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, workflow.ErrFeatureNotFound), errors.Is(err, workflow.ErrWorkflowNotFound), errors.Is(err, workflow.ErrTaskNotFound), errors.Is(err, workflow.ErrExecutionNotFound), errors.Is(err, workflow.ErrInteractionNotFound):
+	case errors.Is(err, workflow.ErrFeatureNotFound), errors.Is(err, workflow.ErrWorkflowNotFound), errors.Is(err, workflow.ErrPlanNotFound), errors.Is(err, workflow.ErrTaskNotFound), errors.Is(err, workflow.ErrExecutionNotFound), errors.Is(err, workflow.ErrInteractionNotFound), errors.Is(err, workflow.ErrWorkflowEventNotFound):
 		writeError(w, 404, "not_found", err.Error())
+	case errors.Is(err, workflow.ErrWorkflowVersionConflict), errors.Is(err, workflow.ErrTaskVersionConflict), errors.Is(err, workflow.ErrExecutionVersionConflict), errors.Is(err, workflow.ErrTaskStateConflict), errors.Is(err, workflow.ErrPlanRevisionConflict), errors.Is(err, workflow.ErrInteractionAlreadyResolved), errors.Is(err, workflow.ErrInteractionIdempotencyConflict), errors.Is(err, workflow.ErrExecutionIdempotencyConflict), errors.Is(err, workflow.ErrActionIdempotencyConflict), errors.Is(err, workflow.ErrTaskHasActiveExecution), errors.Is(err, workflow.ErrTaskHasPendingInteraction), errors.Is(err, workflow.ErrTaskNotActive), errors.Is(err, workflow.ErrActiveExecutionExists), errors.Is(err, workflow.ErrTaskNotInCurrentPlan), errors.Is(err, workflow.ErrTaskDependenciesPending), errors.Is(err, workflow.ErrWorkflowHasActiveExecutions), errors.Is(err, workflow.ErrWorkflowCompletionNotReady), errors.Is(err, workflow.ErrInvalidStateTransition), errors.Is(err, workflow.ErrTaskIDAlreadyUsed):
+		writeError(w, 409, "conflict", err.Error())
 	default:
 		writeError(w, 500, "internal_error", err.Error())
 	}

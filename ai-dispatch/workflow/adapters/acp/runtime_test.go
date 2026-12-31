@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	dispatch "github.com/tinguo/goworker/ai-dispatch"
@@ -100,5 +101,26 @@ func TestInspectWithoutDurableSessionHandleRequiresManualReview(t *testing.T) {
 	}
 	if !inspection.ManualReviewRequired || !inspection.OutcomeUnknown {
 		t.Fatalf("missing durable session handle must require manual review: %+v", inspection)
+	}
+}
+
+func TestCloseDrainsAcceptedRuntimeEvents(t *testing.T) {
+	rt := &Runtime{
+		config:        Config{NewID: func() (string, error) { return "event-id", nil }},
+		eventQueue:    make(chan workflow.RuntimeEvent, eventQueueCapacity),
+		done:          make(chan struct{}),
+		producersDone: make(chan struct{}),
+		dispatchDone:  make(chan struct{}),
+	}
+	var delivered atomic.Int32
+	rt.onEvent = func(context.Context, workflow.RuntimeEvent) { delivered.Add(1) }
+	go rt.dispatchEvents()
+	rt.queueEvent("wf", "task", "exec", "completed", nil, &workflow.ExecutionResult{Summary: "done"}, true)
+	rt.queueEvent("wf", "task", "exec", "failed", nil, &workflow.ExecutionResult{Summary: "failed"}, true)
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := delivered.Load(); got != 2 {
+		t.Fatalf("Close returned before draining accepted events: delivered=%d", got)
 	}
 }

@@ -177,6 +177,8 @@ type Execution struct {
 	WorkflowID      string           `json:"workflow_id,omitempty"`
 	IdempotencyKey  string           `json:"idempotency_key,omitempty"`
 	Sequence        int64            `json:"sequence"`
+	PlanRevision    int64            `json:"plan_revision,omitempty"`
+	RetryAuthorized bool             `json:"retry_authorized,omitempty"`
 	Status          ExecutionStatus  `json:"status"`
 	AgentID         string           `json:"agent_id,omitempty"`
 	RuntimeID       string           `json:"runtime_id,omitempty"`

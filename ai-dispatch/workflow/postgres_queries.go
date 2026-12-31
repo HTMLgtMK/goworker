@@ -117,6 +117,9 @@ func (u *PostgresUnitOfWork) LoadOrchestrationInput(ctx context.Context, workflo
 	if triggerEventID != "" {
 		var payload []byte
 		err := tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_events WHERE id=$1 AND workflow_id=$2`, triggerEventID, workflowID).Scan(&payload)
+		if errors.Is(err, sql.ErrNoRows) {
+			return OrchestrationInput{}, ErrWorkflowEventNotFound
+		}
 		if err != nil {
 			return OrchestrationInput{}, fmt.Errorf("workflow: load trigger event: %w", err)
 		}
@@ -375,16 +378,16 @@ func (u *PostgresUnitOfWork) ClaimRecoverableExecutions(ctx context.Context, wor
 WITH candidates AS (
     SELECT id FROM workflow_executions
     WHERE status IN ('created','starting','start_unknown','running','suspended')
-      AND (recovery_lease_until IS NULL OR recovery_lease_until <= now())
-      AND (recovery_next_at IS NULL OR recovery_next_at <= now())
+      AND (recovery_lease_until IS NULL OR recovery_lease_until <= clock_timestamp())
+      AND (recovery_next_at IS NULL OR recovery_next_at <= clock_timestamp())
     ORDER BY COALESCE(recovery_next_at, created_at) ASC, created_at ASC
     LIMIT $2
     FOR UPDATE SKIP LOCKED
 )
 UPDATE workflow_executions e
 SET recovery_lease_owner=$1,
-    recovery_lease_until=now() + ($3 * interval '1 millisecond'),
-    recovery_next_at=now() + interval '1 minute'
+    recovery_lease_until=clock_timestamp() + ($3::double precision * interval '1 millisecond'),
+    recovery_next_at=clock_timestamp() + interval '1 minute'
 FROM candidates c
 WHERE e.id=c.id
 RETURNING e.payload_json`, workerID, limit, lease.Milliseconds())
@@ -416,7 +419,7 @@ func (u *PostgresUnitOfWork) RenewRecoveryClaim(ctx context.Context, workerID, e
 	if lease <= 0 {
 		lease = 5 * time.Minute
 	}
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_executions SET recovery_lease_until=now() + ($1 * interval '1 millisecond') WHERE id=$2 AND recovery_lease_owner=$3 AND recovery_lease_until>now()`, lease.Milliseconds(), executionID, workerID)
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_executions SET recovery_lease_until=clock_timestamp() + ($1::double precision * interval '1 millisecond') WHERE id=$2 AND recovery_lease_owner=$3 AND recovery_lease_until>clock_timestamp()`, lease.Milliseconds(), executionID, workerID)
 	if err != nil {
 		return err
 	}
@@ -435,7 +438,7 @@ func (u *PostgresUnitOfWork) ReleaseRecoveryClaim(ctx context.Context, workerID,
 	if workerID == "" || executionID == "" {
 		return errors.New("workflow: recovery worker and execution ids are required")
 	}
-	_, err := u.db.ExecContext(ctx, `UPDATE workflow_executions SET recovery_lease_owner=NULL,recovery_lease_until=NULL WHERE id=$1 AND recovery_lease_owner=$2`, executionID, workerID)
+	_, err := u.db.ExecContext(ctx, `UPDATE workflow_executions SET recovery_lease_owner=NULL,recovery_lease_until=NULL WHERE id=$1 AND recovery_lease_owner=$2 AND recovery_lease_until>clock_timestamp()`, executionID, workerID)
 	return err
 }
 

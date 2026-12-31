@@ -59,8 +59,8 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 		}
 	}
 	if interaction.ExecutionID != "" {
-		var executionTaskID string
-		err := tx.QueryRowContext(ctx, `SELECT task_id FROM workflow_executions WHERE workflow_id=$1 AND id=$2`, interaction.WorkflowID, interaction.ExecutionID).Scan(&executionTaskID)
+		var executionTaskID, executionStatus string
+		err := tx.QueryRowContext(ctx, `SELECT task_id,status FROM workflow_executions WHERE workflow_id=$1 AND id=$2`, interaction.WorkflowID, interaction.ExecutionID).Scan(&executionTaskID, &executionStatus)
 		if errors.Is(err, sql.ErrNoRows) {
 			return Interaction{}, ErrExecutionNotFound
 		}
@@ -73,14 +73,37 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 		if interaction.TaskID == "" {
 			interaction.TaskID = executionTaskID
 		}
+		if interaction.Type == InteractionReview && ExecutionStatus(executionStatus) != ExecutionSucceeded && ExecutionStatus(executionStatus) != ExecutionFailed {
+			return Interaction{}, fmt.Errorf("%w: review requires a terminal execution, got %s", ErrInvalidStateTransition, executionStatus)
+		}
 	}
-	if interaction.Type == InteractionReview && interaction.TaskID == "" {
-		return Interaction{}, errors.New("workflow: review interaction requires a task id")
+	if interaction.TaskID != "" {
+		var taskStatus string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM workflow_tasks WHERE workflow_id=$1 AND id=$2`, interaction.WorkflowID, interaction.TaskID).Scan(&taskStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Interaction{}, ErrTaskNotFound
+			}
+			return Interaction{}, err
+		}
+		if TaskStatus(taskStatus) != TaskPending && TaskStatus(taskStatus) != TaskInProgress {
+			return Interaction{}, fmt.Errorf("%w: task is %s", ErrTaskNotActive, taskStatus)
+		}
+		if interaction.Type == InteractionReview && TaskStatus(taskStatus) != TaskInProgress {
+			return Interaction{}, fmt.Errorf("%w: review requires an in-progress task, got %s", ErrInvalidStateTransition, taskStatus)
+		}
 	}
+	if interaction.Type == InteractionReview && (interaction.TaskID == "" || interaction.ExecutionID == "") {
+		return Interaction{}, errors.New("workflow: review interaction requires task and execution ids")
+	}
+	// Task-scoped interactions block only their Task. Validate that the
+	// Workflow is still non-terminal, but reserve WorkflowWaiting for
+	// workflow-wide gates so unrelated Tasks remain eligible for dispatch.
 	if WorkflowStatus(workflowStatus) != WorkflowWaiting {
 		if err := ValidateWorkflowTransition(WorkflowStatus(workflowStatus), WorkflowWaiting); err != nil {
 			return Interaction{}, err
 		}
+	}
+	if interaction.TaskID == "" && WorkflowStatus(workflowStatus) != WorkflowWaiting {
 		var wf Workflow
 		if err := json.Unmarshal(workflowPayload, &wf); err != nil {
 			return Interaction{}, err
@@ -100,8 +123,8 @@ func (u *PostgresUnitOfWork) CreateInteraction(ctx context.Context, interaction 
 			return Interaction{}, err
 		}
 	} else {
-		// Interaction changes are part of the orchestration snapshot even when
-		// the Workflow is already Waiting. Bump Workflow.Version transactionally.
+		// Task-scoped interaction changes, and additional gates while the
+		// Workflow is already Waiting, still invalidate orchestration snapshots.
 		var wf Workflow
 		if err := json.Unmarshal(workflowPayload, &wf); err != nil {
 			return Interaction{}, err
@@ -196,7 +219,7 @@ func (u *PostgresUnitOfWork) ResolveInteraction(ctx context.Context, workflowID,
 		}
 	}
 	var pending bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_interactions WHERE workflow_id=$1 AND status='pending')`, workflowID).Scan(&pending); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_interactions WHERE workflow_id=$1 AND status='pending' AND task_id IS NULL)`, workflowID).Scan(&pending); err != nil {
 		return Interaction{}, err
 	}
 	if !pending && WorkflowStatus(workflowStatus) == WorkflowWaiting {
@@ -283,6 +306,7 @@ func applyRecoveryInteractionResolutionTx(ctx context.Context, tx *sql.Tx, workf
 	execution.Version = version + 1
 	execution.Result = resultValue
 	execution.Failure = failure
+	execution.RetryAuthorized = choice == "authorize_retry"
 	execution.FinishedAt = &now
 	if resultValue != nil {
 		resultValue.FinishedAt = &now

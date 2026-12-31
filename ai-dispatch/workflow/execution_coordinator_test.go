@@ -173,3 +173,147 @@ func TestApplyInspectedOutcomePersistsFailure(t *testing.T) {
 		t.Fatalf("unexpected persisted failure: status=%s result=%+v failure=%+v", outcomes.status, outcomes.result, outcomes.failure)
 	}
 }
+
+type coordinatorExistingStore struct {
+	WorkflowCommandRepository
+	WorkflowExecutionLookup
+	execution Execution
+}
+
+func (s *coordinatorExistingStore) GetExecutionByID(context.Context, string, string) (Execution, error) {
+	return s.execution, nil
+}
+
+type coordinatorAcknowledgerRuntime struct {
+	testRuntime
+	ackCalls   int
+	startCalls int
+	ackErr     error
+}
+
+func (r *coordinatorAcknowledgerRuntime) Start(context.Context, RuntimeStartRequest) (RuntimeStartResult, error) {
+	r.startCalls++
+	return RuntimeStartResult{}, nil
+}
+func (r *coordinatorAcknowledgerRuntime) StartAcknowledged(context.Context, Execution, RuntimeHandle) error {
+	r.ackCalls++
+	return r.ackErr
+}
+
+func TestDispatchRetriesAcknowledgementForExistingRunningExecution(t *testing.T) {
+	runtime := &coordinatorAcknowledgerRuntime{
+		testRuntime: testRuntime{id: "runtime-a"},
+		ackErr:      errors.New("temporary attach failure"),
+	}
+	registry := NewRuntimeRegistry()
+	if err := registry.Register(runtime); err != nil {
+		t.Fatal(err)
+	}
+	store := &coordinatorExistingStore{execution: Execution{
+		ID: "exec-1", WorkflowID: "wf", TaskID: "task-a", IdempotencyKey: "key",
+		RuntimeID: "runtime-a", Status: ExecutionRunning, Version: 3,
+		RuntimeHandle: RuntimeHandle{ExecutionID: "exec-1", RuntimeID: "runtime-a", ExternalSessionID: "session-1"},
+	}}
+	coordinator := &ExecutionCoordinator{
+		Commands: store, StartStore: &coordinatorStartStore{}, Runtimes: registry,
+		NewID: func() (string, error) { return "unused", nil },
+	}
+	dispatch := func() (Execution, error) {
+		return coordinator.Dispatch(context.Background(), "wf", TaskSpec{ID: "task-a"}, Task{ID: "task-a", Status: TaskInProgress, Version: 2}, Execution{ID: "exec-1", IdempotencyKey: "key"}, "prompt", nil, DispatchConstraints{}, "cause")
+	}
+	if _, err := dispatch(); err == nil {
+		t.Fatal("expected first acknowledgement attempt to fail")
+	}
+	runtime.ackErr = nil
+	got, err := dispatch()
+	if err != nil {
+		t.Fatalf("second acknowledgement attempt: %v", err)
+	}
+	if got.Status != ExecutionRunning || runtime.ackCalls != 2 || runtime.startCalls != 0 {
+		t.Fatalf("unexpected retry behavior: execution=%+v ackCalls=%d startCalls=%d", got, runtime.ackCalls, runtime.startCalls)
+	}
+}
+
+type coordinatorResumeRuntime struct {
+	testRuntime
+	resumeCalls int
+	ackCalls    int
+}
+
+func (r *coordinatorResumeRuntime) Resume(context.Context, Execution, RuntimeHandle) (RuntimeStartResult, error) {
+	r.resumeCalls++
+	return RuntimeStartResult{Handle: RuntimeHandle{ExternalSessionID: "session-1"}}, nil
+}
+func (r *coordinatorResumeRuntime) StartAcknowledged(context.Context, Execution, RuntimeHandle) error {
+	r.ackCalls++
+	return nil
+}
+
+func TestResumeInspectedDoesNotReplayAmbiguousPrompt(t *testing.T) {
+	runtime := &coordinatorResumeRuntime{testRuntime: testRuntime{id: "runtime-a"}}
+	registry := NewRuntimeRegistry()
+	if err := registry.Register(runtime); err != nil {
+		t.Fatal(err)
+	}
+	coordinator := &ExecutionCoordinator{
+		Commands: &coordinatorStubStore{}, StartStore: &coordinatorStartStore{}, Runtimes: registry,
+		NewID: func() (string, error) { return "event", nil },
+	}
+	execution := Execution{ID: "exec-1", WorkflowID: "wf", TaskID: "task-a", RuntimeID: "runtime-a", Status: ExecutionSuspended, Version: 2}
+	_, err := coordinator.ResumeInspected(context.Background(), "wf", execution, RuntimeInspection{Known: true, OutcomeUnknown: true, ManualReviewRequired: true})
+	if !errors.Is(err, ErrRuntimeStartUnknown) {
+		t.Fatalf("expected ambiguous outcome fence, got %v", err)
+	}
+	if runtime.resumeCalls != 0 || runtime.ackCalls != 0 {
+		t.Fatalf("ambiguous prompt was resumed: resume=%d acknowledge=%d", runtime.resumeCalls, runtime.ackCalls)
+	}
+}
+
+func TestResumeInspectedPersistsKnownTerminalResult(t *testing.T) {
+	runtime := &coordinatorResumeRuntime{testRuntime: testRuntime{id: "runtime-a"}}
+	registry := NewRuntimeRegistry()
+	if err := registry.Register(runtime); err != nil {
+		t.Fatal(err)
+	}
+	outcomes := &coordinatorOutcomeStub{}
+	coordinator := &ExecutionCoordinator{
+		Commands: &coordinatorStubStore{}, StartStore: &coordinatorStartStore{}, Runtimes: registry,
+		Outcomes: outcomes, NewID: func() (string, error) { return "event", nil },
+	}
+	result := &ExecutionResult{Summary: "already completed"}
+	got, err := coordinator.ResumeInspected(context.Background(), "wf", Execution{
+		ID: "exec-1", TaskID: "task-a", RuntimeID: "runtime-a", Status: ExecutionSuspended, Version: 2,
+	}, RuntimeInspection{Known: true, Result: result})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != ExecutionSucceeded || outcomes.status != ExecutionSucceeded || runtime.resumeCalls != 0 {
+		t.Fatalf("terminal outcome was not persisted safely: got=%+v outcome=%s resumeCalls=%d", got, outcomes.status, runtime.resumeCalls)
+	}
+}
+
+func TestInspectExecutionsRequiresManualReviewForUnknownOutcome(t *testing.T) {
+	registry := NewRuntimeRegistry()
+	if err := registry.Register(inspectedRuntime{testRuntime: testRuntime{id: "runtime-a"}, inspection: RuntimeInspection{Known: false, OutcomeUnknown: true}}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator := &ExecutionCoordinator{Runtimes: registry}
+	candidates, err := coordinator.InspectExecutions(context.Background(), []Execution{{ID: "exec-1", RuntimeID: "runtime-a", Status: ExecutionStartUnknown}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].Recommendation != "manual_review_outcome_unknown" {
+		t.Fatalf("unknown start outcome must create a recovery review: %+v", candidates)
+	}
+}
+
+func TestInspectExecutionsRequiresManualReviewWhenRuntimeIsMissing(t *testing.T) {
+	coordinator := &ExecutionCoordinator{Runtimes: NewRuntimeRegistry()}
+	candidates, err := coordinator.InspectExecutions(context.Background(), []Execution{{ID: "exec-1", RuntimeID: "missing-runtime", Status: ExecutionStartUnknown}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].Recommendation != "manual_review_runtime_missing" {
+		t.Fatalf("missing runtime must be surfaced for recovery review: %+v", candidates)
+	}
+}

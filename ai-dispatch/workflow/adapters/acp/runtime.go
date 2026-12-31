@@ -36,19 +36,23 @@ type session struct {
 	cancel    context.CancelFunc
 	ctx       context.Context
 	running   bool
+	done      chan struct{}
 }
 
 const eventQueueCapacity = 256
 
 type Runtime struct {
-	config      Config
-	mu          sync.Mutex
-	sessions    map[string]*session
-	closed      bool
-	onEvent     EventHandler
-	baseOnEvent EventHandler
-	eventQueue  chan workflow.RuntimeEvent
-	done        chan struct{}
+	config        Config
+	eventMu       sync.RWMutex // fences event producers while Close drains the queue
+	mu            sync.Mutex
+	sessions      map[string]*session
+	closed        bool
+	onEvent       EventHandler
+	baseOnEvent   EventHandler
+	eventQueue    chan workflow.RuntimeEvent
+	done          chan struct{}
+	producersDone chan struct{}
+	dispatchDone  chan struct{}
 }
 
 func New(config Config) (*Runtime, error) {
@@ -62,12 +66,14 @@ func New(config Config) (*Runtime, error) {
 		config.Worker.Name = config.ID
 	}
 	r := &Runtime{
-		config:      config,
-		sessions:    make(map[string]*session),
-		onEvent:     config.OnEvent,
-		baseOnEvent: config.OnEvent,
-		eventQueue:  make(chan workflow.RuntimeEvent, eventQueueCapacity),
-		done:        make(chan struct{}),
+		config:        config,
+		sessions:      make(map[string]*session),
+		onEvent:       config.OnEvent,
+		baseOnEvent:   config.OnEvent,
+		eventQueue:    make(chan workflow.RuntimeEvent, eventQueueCapacity),
+		done:          make(chan struct{}),
+		producersDone: make(chan struct{}),
+		dispatchDone:  make(chan struct{}),
 	}
 	go r.dispatchEvents()
 	return r, nil
@@ -123,7 +129,7 @@ func (r *Runtime) Start(ctx context.Context, request workflow.RuntimeStartReques
 		_ = client.Close()
 		return workflow.RuntimeStartResult{Handle: existingHandle}, nil
 	}
-	r.sessions[request.Execution.ID] = &session{client: client, sessionID: sessionID, cancel: cancel, ctx: runCtx, running: false}
+	r.sessions[request.Execution.ID] = &session{client: client, sessionID: sessionID, cancel: cancel, ctx: runCtx, running: false, done: make(chan struct{})}
 	r.mu.Unlock()
 	return workflow.RuntimeStartResult{Handle: handle}, nil
 }
@@ -175,7 +181,7 @@ func (r *Runtime) Resume(ctx context.Context, execution workflow.Execution, hand
 		_ = client.Close()
 		return workflow.RuntimeStartResult{Handle: existingHandle}, nil
 	}
-	r.sessions[execution.ID] = &session{client: client, sessionID: sessionID, cancel: cancel, ctx: runCtx, running: false}
+	r.sessions[execution.ID] = &session{client: client, sessionID: sessionID, cancel: cancel, ctx: runCtx, running: false, done: make(chan struct{})}
 	r.mu.Unlock()
 	return workflow.RuntimeStartResult{Handle: handle}, nil
 }
@@ -203,12 +209,13 @@ func (r *Runtime) StartAcknowledged(_ context.Context, execution workflow.Execut
 	client := current.client
 	sessionID := current.sessionID
 	runCtx := current.ctx
+	runDone := current.done
 	r.mu.Unlock()
-	r.runPrompt(runCtx, execution.WorkflowID, execution.TaskID, execution.ID, client, sessionID, prompt)
+	r.runPrompt(runCtx, runDone, execution.WorkflowID, execution.TaskID, execution.ID, client, sessionID, prompt)
 	return nil
 }
 
-func (r *Runtime) runPrompt(ctx context.Context, workflowID, taskID, executionID string, client *aiacp.Client, sessionID, prompt string) {
+func (r *Runtime) runPrompt(ctx context.Context, done chan struct{}, workflowID, taskID, executionID string, client *aiacp.Client, sessionID, prompt string) {
 	client.SetCallbacks(aiacp.ClientCallbacks{
 		OnUpdate: func(update protocol.SessionUpdate) {
 			r.queueEvent(workflowID, taskID, executionID, "progress", map[string]any{"session_update": update.Update}, nil, false)
@@ -216,6 +223,7 @@ func (r *Runtime) runPrompt(ctx context.Context, workflowID, taskID, executionID
 		OnPermission: r.config.Permission,
 	})
 	go func() {
+		defer close(done)
 		stopReason, err := client.Prompt(ctx, sessionID, []protocol.ContentBlock{protocol.TextBlock(prompt)})
 		if err != nil {
 			r.mu.Lock()
@@ -259,6 +267,14 @@ func (r *Runtime) queueEvent(workflowID, taskID, executionID, eventType string, 
 		Payload:     payload,
 		Result:      result,
 	}
+	r.eventMu.RLock()
+	defer r.eventMu.RUnlock()
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return
+	}
 	if block {
 		select {
 		case r.eventQueue <- event:
@@ -276,10 +292,25 @@ func (r *Runtime) queueEvent(workflowID, taskID, executionID, eventType string, 
 }
 
 func (r *Runtime) dispatchEvents() {
+	if r.dispatchDone != nil {
+		defer close(r.dispatchDone)
+	}
 	for {
 		select {
 		case <-r.done:
-			return
+			// Wait until Close has fenced all producers, then drain every event
+			// already accepted so terminal Runtime facts are not lost on shutdown.
+			if r.producersDone != nil {
+				<-r.producersDone
+			}
+			for {
+				select {
+				case event := <-r.eventQueue:
+					r.emit(context.Background(), event)
+				default:
+					return
+				}
+			}
 		case event := <-r.eventQueue:
 			r.emit(context.Background(), event)
 		}
@@ -413,6 +444,14 @@ func (r *Runtime) Close() error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
+		if r.dispatchDone != nil {
+			select {
+			case <-r.dispatchDone:
+				return nil
+			case <-time.After(5 * time.Second):
+				return errors.New("acp runtime: timed out draining runtime event queue")
+			}
+		}
 		return nil
 	}
 	r.closed = true
@@ -423,11 +462,35 @@ func (r *Runtime) Close() error {
 	}
 	r.sessions = make(map[string]*session)
 	r.mu.Unlock()
+	// Closing done unblocks a producer stuck on a full queue. Once every
+	// producer leaves its read lock, the dispatcher can safely drain to empty.
+	r.eventMu.Lock()
+	if r.producersDone != nil {
+		close(r.producersDone)
+	}
+	r.eventMu.Unlock()
 	var joined error
 	for _, s := range sessions {
 		s.cancel()
 		if err := s.client.Close(); err != nil {
 			joined = errors.Join(joined, err)
+		}
+		if !s.running && s.done != nil {
+			close(s.done)
+		}
+		if s.done != nil {
+			select {
+			case <-s.done:
+			case <-time.After(5 * time.Second):
+				joined = errors.Join(joined, errors.New("acp runtime: timed out stopping prompt goroutine"))
+			}
+		}
+	}
+	if r.dispatchDone != nil {
+		select {
+		case <-r.dispatchDone:
+		case <-time.After(5 * time.Second):
+			joined = errors.Join(joined, errors.New("acp runtime: timed out draining runtime event queue"))
 		}
 	}
 	return joined

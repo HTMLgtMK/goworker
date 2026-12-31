@@ -24,8 +24,8 @@ func (u *PostgresUnitOfWork) TransitionWorkflowStatus(ctx context.Context, workf
 	var current Workflow
 	var payload []byte
 	var featureID, currentStatus string
-	var currentVersion int64
-	err = tx.QueryRowContext(ctx, `SELECT status,version,feature_id,payload_json FROM workflows WHERE id=$1 FOR UPDATE`, workflowID).Scan(&currentStatus, &currentVersion, &featureID, &payload)
+	var currentVersion, currentPlanRevision int64
+	err = tx.QueryRowContext(ctx, `SELECT status,version,feature_id,current_plan_revision,payload_json FROM workflows WHERE id=$1 FOR UPDATE`, workflowID).Scan(&currentStatus, &currentVersion, &featureID, &currentPlanRevision, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Workflow{}, ErrWorkflowNotFound
 	}
@@ -41,8 +41,14 @@ func (u *PostgresUnitOfWork) TransitionWorkflowStatus(ctx context.Context, workf
 	if err := json.Unmarshal(payload, &current); err != nil {
 		return Workflow{}, err
 	}
+	if next == WorkflowCompleted || next == WorkflowFailed || next == WorkflowCancelled {
+		if err := validateWorkflowTerminalTransitionTx(ctx, tx, workflowID, currentPlanRevision, next); err != nil {
+			return Workflow{}, err
+		}
+	}
 	current.Status = WorkflowStatus(currentStatus)
 	current.Version = currentVersion
+	current.CurrentPlanRevision = currentPlanRevision
 	current.Status = next
 	current.Version++
 	current.UpdatedAt = time.Now().UTC()
@@ -85,6 +91,128 @@ func (u *PostgresUnitOfWork) TransitionWorkflowStatus(ctx context.Context, workf
 	return current, nil
 }
 
+// validateWorkflowTerminalTransitionTx rechecks terminal-state invariants
+// while holding the Workflow row lock. Every command that can create or mutate
+// Tasks, Executions, or Interactions takes the same lock, so this closes the
+// validation/transition race across daemon processes.
+func validateWorkflowTerminalTransitionTx(ctx context.Context, tx *sql.Tx, workflowID string, planRevision int64, next WorkflowStatus) error {
+	if next != WorkflowCompleted {
+		rows, err := tx.QueryContext(ctx, `SELECT status FROM workflow_executions WHERE workflow_id=$1`, workflowID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var status string
+			if err := rows.Scan(&status); err != nil {
+				return err
+			}
+			if ExecutionStatus(status).Active() {
+				return ErrWorkflowHasActiveExecutions
+			}
+		}
+		return rows.Err()
+	}
+	var planJSON []byte
+	if err := tx.QueryRowContext(ctx, `SELECT plan_json FROM workflow_plan_revisions WHERE workflow_id=$1 AND revision=$2`, workflowID, planRevision).Scan(&planJSON); err != nil {
+		return err
+	}
+	var plan WorkflowPlan
+	if err := json.Unmarshal(planJSON, &plan); err != nil {
+		return err
+	}
+	taskStates := make(map[string]TaskStatus)
+	taskRows, err := tx.QueryContext(ctx, `SELECT id,status FROM workflow_tasks WHERE workflow_id=$1`, workflowID)
+	if err != nil {
+		return err
+	}
+	for taskRows.Next() {
+		var id, status string
+		if err := taskRows.Scan(&id, &status); err != nil {
+			taskRows.Close()
+			return err
+		}
+		taskStates[id] = TaskStatus(status)
+	}
+	if err := taskRows.Err(); err != nil {
+		taskRows.Close()
+		return err
+	}
+	taskRows.Close()
+	executionRows, err := tx.QueryContext(ctx, `SELECT status FROM workflow_executions WHERE workflow_id=$1`, workflowID)
+	if err != nil {
+		return err
+	}
+	var executionStates []ExecutionStatus
+	for executionRows.Next() {
+		var status string
+		if err := executionRows.Scan(&status); err != nil {
+			executionRows.Close()
+			return err
+		}
+		executionStates = append(executionStates, ExecutionStatus(status))
+	}
+	if err := executionRows.Err(); err != nil {
+		executionRows.Close()
+		return err
+	}
+	executionRows.Close()
+	interactionRows, err := tx.QueryContext(ctx, `SELECT COALESCE(task_id,''),status FROM workflow_interactions WHERE workflow_id=$1`, workflowID)
+	if err != nil {
+		return err
+	}
+	var interactions []Interaction
+	for interactionRows.Next() {
+		var taskID, status string
+		if err := interactionRows.Scan(&taskID, &status); err != nil {
+			interactionRows.Close()
+			return err
+		}
+		interactions = append(interactions, Interaction{TaskID: taskID, Status: InteractionStatus(status)})
+	}
+	if err := interactionRows.Err(); err != nil {
+		interactionRows.Close()
+		return err
+	}
+	interactionRows.Close()
+	return validateWorkflowTerminalState(next, plan, taskStates, executionStates, interactions)
+}
+
+func validateWorkflowTerminalState(next WorkflowStatus, plan WorkflowPlan, taskStates map[string]TaskStatus, executionStates []ExecutionStatus, interactions []Interaction) error {
+	for _, status := range executionStates {
+		if status.Active() {
+			return ErrWorkflowHasActiveExecutions
+		}
+	}
+	if next != WorkflowCompleted {
+		return nil
+	}
+	required := requiredTaskIDs(plan)
+	requiredSet := make(map[string]struct{}, len(required))
+	for _, id := range required {
+		requiredSet[id] = struct{}{}
+		status, exists := taskStates[id]
+		if !exists || (status != TaskCompleted && !(status == TaskFailed && plan.CompletionPolicy.AllowFailedTasks)) {
+			return fmt.Errorf("%w: required task %q is %s", ErrWorkflowCompletionNotReady, id, status)
+		}
+	}
+	for id, status := range taskStates {
+		if status == TaskInProgress {
+			return fmt.Errorf("%w: task %q is still in progress", ErrWorkflowCompletionNotReady, id)
+		}
+	}
+	for _, interaction := range interactions {
+		if interaction.Status != InteractionPending {
+			continue
+		}
+		_, requiredTask := requiredSet[interaction.TaskID]
+		if interaction.TaskID == "" || requiredTask {
+			return fmt.Errorf("%w: interaction for task %q is pending", ErrWorkflowCompletionNotReady, interaction.TaskID)
+		}
+	}
+	return nil
+}
+
 // TransitionTaskStatus changes only Task lifecycle state. Execution failure
 // must not call this method with TaskFailed unless retry/failure policy has
 // decided that the Task itself is terminal.
@@ -120,6 +248,15 @@ func (u *PostgresUnitOfWork) TransitionTaskStatus(ctx context.Context, workflowI
 	}
 	if err := ValidateTaskTransition(TaskStatus(status), next); err != nil {
 		return Task{}, err
+	}
+	if next == TaskCompleted {
+		var pendingInteraction bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_interactions WHERE workflow_id=$1 AND task_id=$2 AND status='pending')`, workflowID, taskID).Scan(&pendingInteraction); err != nil {
+			return Task{}, err
+		}
+		if pendingInteraction {
+			return Task{}, ErrTaskHasPendingInteraction
+		}
 	}
 	if next == TaskCompleted || next == TaskFailed || next == TaskCancelled {
 		var hasActiveExecution bool
@@ -437,6 +574,21 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 		if existing.TaskID != taskID || existing.IdempotencyKey != execution.IdempotencyKey {
 			return Execution{}, Task{}, ErrExecutionIdempotencyConflict
 		}
+		if execution.PlanRevision > 0 && (execution.PlanRevision != planRevision || (existing.PlanRevision > 0 && existing.PlanRevision != execution.PlanRevision)) {
+			return Execution{}, Task{}, ErrPlanRevisionConflict
+		}
+		if existing.Status == ExecutionCreated {
+			if WorkflowStatus(workflowStatus) != WorkflowActive {
+				return Execution{}, Task{}, fmt.Errorf("%w: cannot resume dispatch while workflow is %s", ErrInvalidStateTransition, workflowStatus)
+			}
+			var hasPendingInteraction bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_interactions WHERE workflow_id=$1 AND task_id=$2 AND status='pending')`, workflowID, taskID).Scan(&hasPendingInteraction); err != nil {
+				return Execution{}, Task{}, err
+			}
+			if hasPendingInteraction {
+				return Execution{}, Task{}, ErrTaskHasPendingInteraction
+			}
+		}
 		var taskPayload []byte
 		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_tasks WHERE workflow_id=$1 AND id=$2`, workflowID, taskID).Scan(&taskPayload); err != nil {
 			return Execution{}, Task{}, err
@@ -454,6 +606,9 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	}
 	if WorkflowStatus(workflowStatus) != WorkflowActive {
 		return Execution{}, Task{}, fmt.Errorf("%w: cannot dispatch while workflow is %s", ErrInvalidStateTransition, workflowStatus)
+	}
+	if execution.PlanRevision > 0 && execution.PlanRevision != planRevision {
+		return Execution{}, Task{}, ErrPlanRevisionConflict
 	}
 	var taskInPlan bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_plan_revisions r CROSS JOIN LATERAL jsonb_array_elements(r.plan_json->'tasks') AS task(spec) WHERE r.workflow_id=$1 AND r.revision=$2 AND task.spec->>'id'=$3)`, workflowID, planRevision, taskID).Scan(&taskInPlan); err != nil {
@@ -474,6 +629,13 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	}
 	if dependenciesPending {
 		return Execution{}, Task{}, ErrTaskDependenciesPending
+	}
+	var hasPendingInteraction bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_interactions WHERE workflow_id=$1 AND task_id=$2 AND status='pending')`, workflowID, taskID).Scan(&hasPendingInteraction); err != nil {
+		return Execution{}, Task{}, err
+	}
+	if hasPendingInteraction {
+		return Execution{}, Task{}, ErrTaskHasPendingInteraction
 	}
 	var taskStatus string
 	var taskVersion int64
@@ -510,6 +672,7 @@ func (u *PostgresUnitOfWork) CreateExecution(ctx context.Context, workflowID, ta
 	execution.TaskID = taskID
 	execution.WorkflowID = workflowID
 	execution.Sequence = sequence
+	execution.PlanRevision = planRevision
 	execution.Status = ExecutionCreated
 	execution.Version = 1
 	if execution.RuntimeHandle.ExecutionID == "" {

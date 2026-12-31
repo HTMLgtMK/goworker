@@ -33,7 +33,7 @@ func (u *PostgresUnitOfWork) CreateOrchestrationTurn(ctx context.Context, turn O
 	if turn.ObservedVersion != currentVersion || turn.ObservedPlanRevision != currentRevision {
 		return ErrOrchestrationSnapshotStale
 	}
-	currentTasks, err := loadTaskVersionsTx(ctx, tx, turn.WorkflowID)
+	currentTasks, err := loadPlannedTaskVersionsTx(ctx, tx, turn.WorkflowID, currentRevision)
 	if err != nil {
 		return err
 	}
@@ -113,7 +113,7 @@ func (u *PostgresUnitOfWork) ClaimOrchestrationTurns(ctx context.Context, worker
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT id,payload_json FROM workflow_orchestration_turns WHERE status='pending' OR (status='running' AND lease_until<now()) ORDER BY created_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
+	rows, err := tx.QueryContext(ctx, `SELECT id,payload_json FROM workflow_orchestration_turns WHERE status='pending' OR (status='running' AND lease_until<clock_timestamp()) ORDER BY created_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: claim orchestration turns: %w", err)
 	}
@@ -135,7 +135,6 @@ func (u *PostgresUnitOfWork) ClaimOrchestrationTurns(ctx context.Context, worker
 		return nil, err
 	}
 	rows.Close()
-	leaseUntil := time.Now().UTC().Add(lease)
 	now := time.Now().UTC()
 	turns := make([]OrchestrationTurn, 0, len(items))
 	for _, item := range items {
@@ -149,7 +148,7 @@ func (u *PostgresUnitOfWork) ClaimOrchestrationTurns(ctx context.Context, worker
 		if err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE workflow_orchestration_turns SET status='running',started_at=$1,lease_owner=$2,lease_until=$3,attempts=attempts+1,payload_json=$4::jsonb WHERE id=$5`, now, workerID, leaseUntil, string(payload), item.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE workflow_orchestration_turns SET status='running',started_at=$1,lease_owner=$2,lease_until=clock_timestamp() + ($3::double precision * interval '1 millisecond'),attempts=attempts+1,payload_json=$4::jsonb WHERE id=$5`, now, workerID, lease.Milliseconds(), string(payload), item.id); err != nil {
 			return nil, err
 		}
 		turns = append(turns, turn)
@@ -202,7 +201,7 @@ func (u *PostgresUnitOfWork) CompleteOrchestrationTurn(ctx context.Context, work
 	if err := json.Unmarshal(payload, &turn); err != nil {
 		return OrchestrationTurn{}, err
 	}
-	currentTaskVersions, err := loadTaskVersionsTx(ctx, tx, workflowID)
+	currentTaskVersions, err := loadPlannedTaskVersionsTx(ctx, tx, workflowID, currentPlanRevision)
 	if err != nil {
 		return OrchestrationTurn{}, err
 	}
@@ -220,7 +219,7 @@ func (u *PostgresUnitOfWork) CompleteOrchestrationTurn(ctx context.Context, work
 		if marshalErr != nil {
 			return OrchestrationTurn{}, marshalErr
 		}
-		result, updateErr := tx.ExecContext(ctx, `UPDATE workflow_orchestration_turns SET status='stale',error=$1,payload_json=$2::jsonb,finished_at=$3,lease_owner=NULL,lease_until=NULL WHERE id=$4 AND lease_owner=$5 AND lease_until>now()`, turn.Failure.Message, string(updated), now, turnID, workerID)
+		result, updateErr := tx.ExecContext(ctx, `UPDATE workflow_orchestration_turns SET status='stale',error=$1,payload_json=$2::jsonb,finished_at=$3,lease_owner=NULL,lease_until=NULL WHERE id=$4 AND lease_owner=$5 AND lease_until>clock_timestamp()`, turn.Failure.Message, string(updated), now, turnID, workerID)
 		if updateErr != nil {
 			return OrchestrationTurn{}, updateErr
 		}
@@ -262,7 +261,7 @@ func (u *PostgresUnitOfWork) CompleteOrchestrationTurn(ctx context.Context, work
 	if failure != nil {
 		failureMessage = failure.Message
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE workflow_orchestration_turns SET status=$1,decision_json=$2::jsonb,error=$3,payload_json=$4::jsonb,finished_at=$5,lease_owner=NULL,lease_until=NULL WHERE id=$6 AND lease_owner=$7 AND lease_until>now()`, string(turn.Status), string(decisionJSON), failureMessage, string(updated), now, turnID, workerID)
+	result, err := tx.ExecContext(ctx, `UPDATE workflow_orchestration_turns SET status=$1,decision_json=$2::jsonb,error=$3,payload_json=$4::jsonb,finished_at=$5,lease_owner=NULL,lease_until=NULL WHERE id=$6 AND lease_owner=$7 AND lease_until>clock_timestamp()`, string(turn.Status), string(decisionJSON), failureMessage, string(updated), now, turnID, workerID)
 	if err != nil {
 		return OrchestrationTurn{}, err
 	}
@@ -294,8 +293,18 @@ func (u *PostgresUnitOfWork) CompleteOrchestrationTurn(ctx context.Context, work
 	return turn, nil
 }
 
-func loadTaskVersionsTx(ctx context.Context, tx *sql.Tx, workflowID string) (map[string]int64, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,version FROM workflow_tasks WHERE workflow_id=$1 ORDER BY id`, workflowID)
+// loadPlannedTaskVersionsTx mirrors LoadOrchestrationInput, which exposes
+// only Tasks in the current immutable plan. Removed Task rows remain in the
+// database for history and must not make every new Turn appear stale.
+func loadPlannedTaskVersionsTx(ctx context.Context, tx *sql.Tx, workflowID string, planRevision int64) (map[string]int64, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT task.id,task.version
+		FROM workflow_tasks task
+		JOIN workflow_plan_revisions revision
+		  ON revision.workflow_id=task.workflow_id AND revision.revision=$2
+		CROSS JOIN LATERAL jsonb_array_elements(revision.plan_json->'tasks') AS planned(spec)
+		WHERE task.workflow_id=$1 AND planned.spec->>'id'=task.id
+		ORDER BY task.id`, workflowID, planRevision)
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +361,7 @@ func (u *PostgresUnitOfWork) ClaimWorkflowActions(ctx context.Context, workerID 
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT action_id,workflow_id,turn_id,action_json,attempts FROM workflow_action_queue WHERE (status='pending' AND available_at<=now()) OR (status='running' AND lease_until<now()) ORDER BY created_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
+	rows, err := tx.QueryContext(ctx, `SELECT action_id,workflow_id,turn_id,action_json,attempts FROM workflow_action_queue WHERE (status='pending' AND available_at<=clock_timestamp()) OR (status='running' AND lease_until<clock_timestamp()) ORDER BY created_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -375,14 +384,13 @@ func (u *PostgresUnitOfWork) ClaimWorkflowActions(ctx context.Context, workerID 
 		return nil, err
 	}
 	rows.Close()
-	until := time.Now().UTC().Add(lease)
 	result := make([]QueuedWorkflowAction, 0, len(found))
 	for _, v := range found {
 		var action WorkflowAction
 		if err := json.Unmarshal(v.payload, &action); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE workflow_action_queue SET status='running',lease_owner=$1,lease_until=$2,attempts=attempts+1 WHERE action_id=$3`, workerID, until, v.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE workflow_action_queue SET status='running',lease_owner=$1,lease_until=clock_timestamp() + ($2::double precision * interval '1 millisecond'),attempts=attempts+1 WHERE action_id=$3`, workerID, lease.Milliseconds(), v.id); err != nil {
 			return nil, err
 		}
 		result = append(result, QueuedWorkflowAction{QueueID: v.id, WorkflowID: v.workflow, TurnID: v.turn, Action: action, Attempts: v.attempts + 1})
@@ -396,7 +404,7 @@ func (u *PostgresUnitOfWork) RenewWorkflowActionLease(ctx context.Context, worke
 	if lease <= 0 {
 		lease = 30 * time.Second
 	}
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_action_queue SET lease_until=$1 WHERE action_id=$2 AND status='running' AND lease_owner=$3 AND lease_until>now()`, time.Now().UTC().Add(lease), actionID, workerID)
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_action_queue SET lease_until=clock_timestamp() + ($1::double precision * interval '1 millisecond') WHERE action_id=$2 AND status='running' AND lease_owner=$3 AND lease_until>clock_timestamp()`, lease.Milliseconds(), actionID, workerID)
 	if err != nil {
 		return err
 	}
@@ -411,7 +419,7 @@ func (u *PostgresUnitOfWork) RenewWorkflowActionLease(ctx context.Context, worke
 }
 
 func (u *PostgresUnitOfWork) CompleteWorkflowAction(ctx context.Context, workerID, actionID string) error {
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_action_queue SET status='completed',completed_at=now(),lease_owner=NULL,lease_until=NULL WHERE action_id=$1 AND status='running' AND lease_owner=$2 AND lease_until>now()`, actionID, workerID)
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_action_queue SET status='completed',completed_at=now(),lease_owner=NULL,lease_until=NULL WHERE action_id=$1 AND status='running' AND lease_owner=$2 AND lease_until>clock_timestamp()`, actionID, workerID)
 	if err != nil {
 		return err
 	}
@@ -428,7 +436,7 @@ func (u *PostgresUnitOfWork) ReleaseWorkflowAction(ctx context.Context, workerID
 	if delay < 0 {
 		delay = 0
 	}
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_action_queue SET status=CASE WHEN attempts>=20 THEN 'failed' ELSE 'pending' END,last_error=CASE WHEN attempts>=20 THEN 'retry limit exceeded' ELSE last_error END,available_at=$1,lease_owner=NULL,lease_until=NULL WHERE action_id=$2 AND status='running' AND lease_owner=$3 AND lease_until>now()`, time.Now().UTC().Add(delay), actionID, workerID)
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_action_queue SET status=CASE WHEN attempts>=20 THEN 'failed' ELSE 'pending' END,last_error=CASE WHEN attempts>=20 THEN 'retry limit exceeded' ELSE last_error END,available_at=clock_timestamp() + ($1::double precision * interval '1 millisecond'),lease_owner=NULL,lease_until=NULL WHERE action_id=$2 AND status='running' AND lease_owner=$3 AND lease_until>clock_timestamp()`, delay.Milliseconds(), actionID, workerID)
 	if err != nil {
 		return err
 	}
@@ -455,7 +463,7 @@ func (u *PostgresUnitOfWork) RenewOrchestrationTurnLease(ctx context.Context, wo
 	if lease <= 0 {
 		lease = 30 * time.Second
 	}
-	result, err := u.db.ExecContext(ctx, `UPDATE workflow_orchestration_turns SET lease_until=$1 WHERE id=$2 AND status='running' AND lease_owner=$3 AND lease_until>now()`, time.Now().UTC().Add(lease), turnID, workerID)
+	result, err := u.db.ExecContext(ctx, `UPDATE workflow_orchestration_turns SET lease_until=clock_timestamp() + ($1::double precision * interval '1 millisecond') WHERE id=$2 AND status='running' AND lease_owner=$3 AND lease_until>clock_timestamp()`, lease.Milliseconds(), turnID, workerID)
 	if err != nil {
 		return err
 	}

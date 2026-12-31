@@ -40,7 +40,7 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 		add(WorkflowAction{ID: "wait-terminal", Type: ActionWait, IdempotencyKey: "wait-terminal"})
 		return decision, nil
 	}
-	if hasPendingInteraction(input.Interactions) {
+	if hasPendingWorkflowInteraction(input.Interactions) {
 		add(WorkflowAction{ID: "wait-interaction", Type: ActionWait, IdempotencyKey: "wait-interaction"})
 		return decision, nil
 	}
@@ -48,6 +48,12 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 	taskByID := make(map[string]Task, len(input.Tasks))
 	for _, task := range input.Tasks {
 		taskByID[task.ID] = task
+	}
+	pendingTaskGates := make(map[string]struct{})
+	for _, interaction := range input.Interactions {
+		if interaction.Status == InteractionPending && interaction.TaskID != "" {
+			pendingTaskGates[interaction.TaskID] = struct{}{}
+		}
 	}
 	latest := make(map[string]Execution)
 	active := 0
@@ -75,6 +81,10 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 			continue
 		}
 		executionID := latestExecutionID(latest, task.ID)
+		reviewExecutionID := interactionExecutionID(interaction)
+		if reviewExecutionID != "" && reviewExecutionID != executionID {
+			continue
+		}
 		accepted, ok := interaction.Response["accepted"].(bool)
 		if !ok {
 			failure := Failure{Class: "acceptance", Code: "review_invalid_response", Message: "Review response is missing a boolean accepted field", Retryable: false}
@@ -105,13 +115,16 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 		reviewExists := false
 		for _, interaction := range input.Interactions {
 			if interaction.TaskID == taskID && interaction.Type == InteractionReview {
-				reviewExists = true
-				break
+				reviewExecutionID := interactionExecutionID(interaction)
+				if reviewExecutionID == "" || reviewExecutionID == execution.ID {
+					reviewExists = true
+					break
+				}
 			}
 		}
 		if !reviewExists {
 			request := &InteractionRequest{Type: InteractionReview, Request: map[string]any{"execution_id": execution.ID, "summary": summaryOf(execution.Result), "artifacts": artifactsOf(execution.Result)}}
-			addStable(WorkflowAction{ID: "review:" + taskID, Type: ActionRequestInteraction, TaskID: taskID, Interaction: request}, "review:"+input.Workflow.ID+":"+execution.ID)
+			addStable(WorkflowAction{ID: "review:" + taskID, Type: ActionRequestInteraction, TaskID: taskID, ExecutionID: execution.ID, Interaction: request}, "review:"+input.Workflow.ID+":"+execution.ID)
 			return decision, nil
 		}
 	}
@@ -126,7 +139,7 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 		retries := int(execution.Sequence) - 1
 		maxRetries := input.Plan.Plan.FailurePolicy.MaxRetries
 		retryable := execution.Status == ExecutionFailed && (execution.Failure == nil || execution.Failure.Retryable)
-		if retries < maxRetries && retryable {
+		if (retries < maxRetries || execution.RetryAuthorized) && retryable {
 			constraints := DispatchConstraints{}
 			switch input.Plan.Plan.FailurePolicy.RetryMode {
 			case "another_agent":
@@ -152,7 +165,7 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 			}
 			if !exists {
 				request := &InteractionRequest{Type: InteractionReview, Request: map[string]any{"execution_id": execution.ID, "failure": execution.Failure, "reason": "retry_exhausted"}}
-				addStable(WorkflowAction{ID: "failure-review:" + taskID, Type: ActionRequestInteraction, TaskID: taskID, Interaction: request}, "failure-review:"+input.Workflow.ID+":"+execution.ID)
+				addStable(WorkflowAction{ID: "failure-review:" + taskID, Type: ActionRequestInteraction, TaskID: taskID, ExecutionID: execution.ID, Interaction: request}, "failure-review:"+input.Workflow.ID+":"+execution.ID)
 				return decision, nil
 			}
 			continue
@@ -167,23 +180,29 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 	}
 
 	// A pending task whose prerequisite has failed can never become ready.
+	optionalTasks := optionalTaskIDSet(input.Plan.Plan)
 	for _, edge := range input.Plan.Plan.Dependencies {
 		dependent, dependentExists := taskByID[edge.TaskID]
 		prerequisite, prerequisiteExists := taskByID[edge.DependsOnTaskID]
 		if dependentExists && prerequisiteExists && dependent.Status == TaskPending && (prerequisite.Status == TaskFailed || prerequisite.Status == TaskCancelled) {
+			if _, optional := optionalTasks[dependent.ID]; optional {
+				// An optional Task whose prerequisite failed is skipped by leaving it
+				// Pending; it must not turn an otherwise successful Workflow into a failure.
+				continue
+			}
+			if active > 0 {
+				add(WorkflowAction{ID: "wait-dependency-failure-active", Type: ActionWait, IdempotencyKey: "wait-dependency-failure-active"})
+				return decision, nil
+			}
 			failure := Failure{Class: "workflow", Code: "dependency_failed", Message: fmt.Sprintf("task %s is blocked by prerequisite %s (%s)", edge.TaskID, edge.DependsOnTaskID, prerequisite.Status)}
-			addStable(WorkflowAction{ID: "fail-workflow-dependency:" + edge.TaskID, Type: ActionFailWorkflow, Failure: &failure, ExpectedPlanRevision: input.Workflow.CurrentPlanRevision}, "fail-workflow:"+input.Workflow.ID+":dependency:"+edge.TaskID)
+			planRevision := strconv.FormatInt(input.Workflow.CurrentPlanRevision, 10)
+			addStable(WorkflowAction{ID: "fail-workflow-dependency:" + edge.TaskID, Type: ActionFailWorkflow, Failure: &failure, ExpectedPlanRevision: input.Workflow.CurrentPlanRevision}, "fail-workflow:"+input.Workflow.ID+":dependency:"+edge.TaskID+":"+planRevision)
 			return decision, nil
 		}
 	}
 
 	// Enforce completion policy before scheduling more work.
-	required := input.Plan.Plan.CompletionPolicy.RequiredTaskIDs
-	if len(required) == 0 {
-		for _, spec := range input.Plan.Plan.Tasks {
-			required = append(required, spec.ID)
-		}
-	}
+	required := requiredTaskIDs(input.Plan.Plan)
 	allDone := true
 	for _, id := range required {
 		task, ok := taskByID[id]
@@ -191,13 +210,29 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 			allDone = false
 			continue
 		}
-		if task.Status == TaskFailed && !input.Plan.Plan.CompletionPolicy.AllowFailedTasks {
-			failure := Failure{Class: "workflow", Code: "required_task_failed", Message: fmt.Sprintf("required task %s failed", id)}
-			addStable(WorkflowAction{ID: "fail-workflow", Type: ActionFailWorkflow, Failure: &failure, ExpectedPlanRevision: input.Workflow.CurrentPlanRevision}, "fail-workflow:"+input.Workflow.ID+":required:"+id)
+		if task.Status == TaskCancelled || (task.Status == TaskFailed && !input.Plan.Plan.CompletionPolicy.AllowFailedTasks) {
+			if active > 0 {
+				add(WorkflowAction{ID: "wait-required-failure-active", Type: ActionWait, IdempotencyKey: "wait-required-failure-active"})
+				return decision, nil
+			}
+			failure := Failure{Class: "workflow", Code: "required_task_failed", Message: fmt.Sprintf("required task %s is %s", id, task.Status)}
+			planRevision := strconv.FormatInt(input.Workflow.CurrentPlanRevision, 10)
+			addStable(WorkflowAction{ID: "fail-workflow", Type: ActionFailWorkflow, Failure: &failure, ExpectedPlanRevision: input.Workflow.CurrentPlanRevision}, "fail-workflow:"+input.Workflow.ID+":required:"+id+":"+planRevision)
 			return decision, nil
 		}
 		if task.Status != TaskCompleted && !(task.Status == TaskFailed && input.Plan.Plan.CompletionPolicy.AllowFailedTasks) {
 			allDone = false
+		}
+		if _, gated := pendingTaskGates[id]; gated {
+			allDone = false
+		}
+	}
+	if allDone {
+		for _, task := range input.Tasks {
+			if task.Status == TaskInProgress {
+				allDone = false
+				break
+			}
 		}
 	}
 	if allDone {
@@ -223,6 +258,9 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 		if !ok || task.Status != TaskPending {
 			continue
 		}
+		if _, gated := pendingTaskGates[task.ID]; gated {
+			continue
+		}
 		ready := true
 		for _, dependency := range dependencies[spec.ID] {
 			if taskByID[dependency].Status != TaskCompleted {
@@ -244,9 +282,19 @@ func (BasicRuleDecisionEngine) Decide(_ context.Context, input OrchestrationInpu
 	}
 	return decision, nil
 }
-func hasPendingInteraction(interactions []Interaction) bool {
+func interactionExecutionID(interaction Interaction) string {
+	if interaction.ExecutionID != "" {
+		return interaction.ExecutionID
+	}
+	if value, ok := interaction.Request["execution_id"].(string); ok {
+		return value
+	}
+	return ""
+}
+
+func hasPendingWorkflowInteraction(interactions []Interaction) bool {
 	for _, v := range interactions {
-		if v.Status == InteractionPending {
+		if v.Status == InteractionPending && v.TaskID == "" {
 			return true
 		}
 	}

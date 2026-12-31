@@ -89,16 +89,17 @@ func (u *PostgresUnitOfWork) runWorkflowTransaction(ctx context.Context, workflo
 	defer func() { _ = tx.Rollback() }()
 
 	var currentRevision int64
+	var workflowStatus string
 	if err = tx.QueryRowContext(ctx,
-		`SELECT current_plan_revision FROM workflows WHERE id = $1 FOR UPDATE`, workflowID,
-	).Scan(&currentRevision); err != nil {
+		`SELECT current_plan_revision,status FROM workflows WHERE id = $1 FOR UPDATE`, workflowID,
+	).Scan(&currentRevision, &workflowStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrWorkflowNotFound
 		}
 		return fmt.Errorf("workflow: lock workflow: %w", err)
 	}
 
-	workflowTx := &postgresWorkflowTx{tx: tx, workflowID: workflowID, currentRevision: currentRevision}
+	workflowTx := &postgresWorkflowTx{tx: tx, workflowID: workflowID, currentRevision: currentRevision, workflowStatus: WorkflowStatus(workflowStatus)}
 	if err = fn(workflowTx); err != nil {
 		return err
 	}
@@ -130,6 +131,7 @@ type postgresWorkflowTx struct {
 	tx               *sql.Tx
 	workflowID       string
 	currentRevision  int64
+	workflowStatus   WorkflowStatus
 	currentPlan      WorkflowPlan
 	planLoaded       bool
 	planRevisionDone bool
@@ -214,6 +216,9 @@ func (t *postgresWorkflowTx) CommitPlanRevision(ctx context.Context, expectedRev
 	if expectedRevision != t.currentRevision || revision.WorkflowID != t.workflowID || revision.Revision != expectedRevision+1 {
 		return ErrPlanRevisionConflict
 	}
+	if t.workflowStatus != WorkflowCreated && t.workflowStatus != WorkflowActive && t.workflowStatus != WorkflowWaiting {
+		return fmt.Errorf("%w: cannot change plan while workflow is %s", ErrInvalidStateTransition, t.workflowStatus)
+	}
 	for taskID, expectedVersion := range expectedTaskVersions {
 		var actualVersion int64
 		err := t.tx.QueryRowContext(ctx, `
@@ -243,10 +248,17 @@ func (t *postgresWorkflowTx) CommitPlanRevision(ctx context.Context, expectedRev
 	if err != nil {
 		return fmt.Errorf("workflow: insert plan revision: %w", err)
 	}
+	updatedAt := time.Now().UTC()
 	result, err := t.tx.ExecContext(ctx, `
 		UPDATE workflows SET current_plan_revision = $1, version = version + 1, updated_at = $2,
-			payload_json = jsonb_set(jsonb_set(payload_json, '{current_plan_revision}', to_jsonb($1::bigint), true), '{version}', to_jsonb(version + 1), true)
-		WHERE id = $3 AND current_plan_revision = $4`, revision.Revision, time.Now().UTC(), t.workflowID, expectedRevision)
+			payload_json = jsonb_set(
+				jsonb_set(
+					jsonb_set(payload_json, '{current_plan_revision}', to_jsonb($1::bigint), true),
+					'{version}', to_jsonb(version + 1), true
+				),
+				'{updated_at}', to_jsonb($2::timestamptz), true
+			)
+		WHERE id = $3 AND current_plan_revision = $4`, revision.Revision, updatedAt, t.workflowID, expectedRevision)
 	if err != nil {
 		return fmt.Errorf("workflow: advance current plan revision: %w", err)
 	}

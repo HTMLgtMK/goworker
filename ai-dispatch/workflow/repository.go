@@ -7,27 +7,32 @@ import (
 )
 
 var (
-	ErrWorkflowNotFound           = errors.New("workflow: workflow not found")
-	ErrPlanNotFound               = errors.New("workflow: plan not found")
-	ErrTaskStateConflict          = errors.New("workflow: task state changed while applying plan revision")
-	ErrWorkflowVersionConflict    = errors.New("workflow: workflow version conflict")
-	ErrTaskVersionConflict        = errors.New("workflow: task version conflict")
-	ErrExecutionVersionConflict   = errors.New("workflow: execution version conflict")
-	ErrTaskNotFound               = errors.New("workflow: task not found")
-	ErrExecutionNotFound          = errors.New("workflow: execution not found")
-	ErrActiveExecutionExists      = errors.New("workflow: task already has an active execution")
-	ErrTaskIDAlreadyUsed          = errors.New("workflow: task id was already used in this workflow")
-	ErrTaskNotInCurrentPlan       = errors.New("workflow: task is not in the current plan")
-	ErrTaskHasActiveExecution     = errors.New("workflow: task still has an active execution")
-	ErrOrchestrationTurnActive    = errors.New("workflow: orchestration turn already active")
-	ErrOrchestrationTurnNotFound  = errors.New("workflow: orchestration turn not found")
-	ErrOrchestrationTurnLeaseLost = errors.New("workflow: orchestration turn lease lost")
-	ErrOrchestrationSnapshotStale = errors.New("workflow: orchestration snapshot is stale")
-	ErrWorkflowEventNotFound      = errors.New("workflow: trigger event not found")
-	ErrActionIdempotencyConflict  = errors.New("workflow: action idempotency key reused with a different request")
-	ErrActionInProgress           = errors.New("workflow: action is already in progress")
-	ErrActionLeaseLost            = errors.New("workflow: action idempotency lease lost")
-	ErrActionDeadLettered         = errors.New("workflow: action exceeded retry limit and was dead-lettered")
+	ErrWorkflowNotFound            = errors.New("workflow: workflow not found")
+	ErrPlanNotFound                = errors.New("workflow: plan not found")
+	ErrTaskStateConflict           = errors.New("workflow: task state changed while applying plan revision")
+	ErrWorkflowVersionConflict     = errors.New("workflow: workflow version conflict")
+	ErrTaskVersionConflict         = errors.New("workflow: task version conflict")
+	ErrExecutionVersionConflict    = errors.New("workflow: execution version conflict")
+	ErrTaskNotFound                = errors.New("workflow: task not found")
+	ErrExecutionNotFound           = errors.New("workflow: execution not found")
+	ErrActiveExecutionExists       = errors.New("workflow: task already has an active execution")
+	ErrTaskIDAlreadyUsed           = errors.New("workflow: task id was already used in this workflow")
+	ErrTaskNotInCurrentPlan        = errors.New("workflow: task is not in the current plan")
+	ErrTaskHasActiveExecution      = errors.New("workflow: task still has an active execution")
+	ErrTaskHasPendingInteraction   = errors.New("workflow: task has a pending interaction")
+	ErrTaskNotActive               = errors.New("workflow: task is not active for this operation")
+	ErrOrchestrationTurnActive     = errors.New("workflow: orchestration turn already active")
+	ErrOrchestrationTurnNotFound   = errors.New("workflow: orchestration turn not found")
+	ErrOrchestrationTurnLeaseLost  = errors.New("workflow: orchestration turn lease lost")
+	ErrOrchestrationSnapshotStale  = errors.New("workflow: orchestration snapshot is stale")
+	ErrWorkflowEventNotFound       = errors.New("workflow: trigger event not found")
+	ErrActionIdempotencyConflict   = errors.New("workflow: action idempotency key reused with a different request")
+	ErrActionNotApplied            = errors.New("workflow: action was safely skipped because its preconditions are no longer met")
+	ErrActionInProgress            = errors.New("workflow: action is already in progress")
+	ErrActionLeaseLost             = errors.New("workflow: action idempotency lease lost")
+	ErrActionDeadLettered          = errors.New("workflow: action exceeded retry limit and was dead-lettered")
+	ErrWorkflowHasActiveExecutions = errors.New("workflow: workflow still has active executions")
+	ErrWorkflowCompletionNotReady  = errors.New("workflow: workflow completion conditions are not satisfied")
 )
 
 // TaskStateSnapshot is the part of Task state that plan mutation must observe.
@@ -106,6 +111,7 @@ type ActionIdempotencyRecord struct {
 // OrchestrationTurn is retried or reclaimed after a process crash.
 type WorkflowActionIdempotencyRepository interface {
 	BeginAction(context.Context, string, string, string, string, time.Duration) (ActionIdempotencyRecord, bool, error)
+	RenewActionLease(context.Context, string, string, string, time.Duration) error
 	CompleteAction(context.Context, string, string, string, []byte) error
 	ReleaseAction(context.Context, string, string, string) error
 }
