@@ -13,6 +13,20 @@ import (
 // increment, and its event/outbox record atomically. expectedVersion protects
 // commands issued from stale REST/SSE snapshots across daemon processes.
 func (u *PostgresUnitOfWork) TransitionWorkflowStatus(ctx context.Context, workflowID string, expectedVersion int64, next WorkflowStatus, eventID, causationID string) (Workflow, error) {
+	return u.transitionWorkflowStatus(ctx, workflowID, expectedVersion, next, nil, eventID, causationID)
+}
+
+func (u *PostgresUnitOfWork) TransitionWorkflowStatusWithFailure(ctx context.Context, workflowID string, expectedVersion int64, next WorkflowStatus, failure *Failure, eventID, causationID string) (Workflow, error) {
+	if next != WorkflowFailed {
+		return Workflow{}, errors.New("workflow: failure details require failed status")
+	}
+	if failure == nil {
+		return Workflow{}, errors.New("workflow: failure details are required")
+	}
+	return u.transitionWorkflowStatus(ctx, workflowID, expectedVersion, next, failure, eventID, causationID)
+}
+
+func (u *PostgresUnitOfWork) transitionWorkflowStatus(ctx context.Context, workflowID string, expectedVersion int64, next WorkflowStatus, failure *Failure, eventID, causationID string) (Workflow, error) {
 	if eventID == "" {
 		return Workflow{}, errors.New("workflow: event id is required")
 	}
@@ -50,6 +64,11 @@ func (u *PostgresUnitOfWork) TransitionWorkflowStatus(ctx context.Context, workf
 	current.Version = currentVersion
 	current.CurrentPlanRevision = currentPlanRevision
 	current.Status = next
+	if next == WorkflowFailed {
+		current.Failure = failure
+	} else if next == WorkflowActive {
+		current.Failure = nil
+	}
 	current.Version++
 	current.UpdatedAt = time.Now().UTC()
 	updatedJSON, err := json.Marshal(current)
@@ -78,7 +97,11 @@ func (u *PostgresUnitOfWork) TransitionWorkflowStatus(ctx context.Context, workf
 	case WorkflowActive:
 		eventType = EventWorkflowStarted
 	}
-	data, err := statusEventData(string(currentStatus), string(next), current.Version)
+	eventData := map[string]any{"from": currentStatus, "to": string(next), "version": current.Version}
+	if failure != nil {
+		eventData["failure"] = failure
+	}
+	data, err := json.Marshal(eventData)
 	if err != nil {
 		return Workflow{}, err
 	}

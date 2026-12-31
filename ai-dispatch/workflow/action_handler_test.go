@@ -77,3 +77,48 @@ func TestStaleDispatchErrorsAreSafeNoOps(t *testing.T) {
 		t.Fatal("runtime failure must remain retryable")
 	}
 }
+
+type workflowFailureActionStore struct {
+	ActionStore
+	workflow Workflow
+	failure  *Failure
+}
+
+func (s *workflowFailureActionStore) GetWorkflow(context.Context, string) (Workflow, error) {
+	return s.workflow, nil
+}
+func (s *workflowFailureActionStore) Executions(context.Context, string) ([]Execution, error) {
+	return nil, nil
+}
+func (s *workflowFailureActionStore) TransitionWorkflowStatusWithFailure(_ context.Context, _ string, _ int64, status WorkflowStatus, failure *Failure, _, _ string) (Workflow, error) {
+	s.failure = failure
+	s.workflow.Status = status
+	s.workflow.Failure = failure
+	return s.workflow, nil
+}
+
+func TestActionFailWorkflowPersistsFailureDetails(t *testing.T) {
+	failure := &Failure{Class: "execution", Code: "agent_failed", Message: "agent process exited", Retryable: false}
+	store := &workflowFailureActionStore{workflow: Workflow{ID: "wf", Status: WorkflowActive, Version: 3}}
+	handler := &DefaultWorkflowActionHandler{Store: store, NewID: func() (string, error) { return "event", nil }}
+	got, err := handler.Execute(context.Background(), "wf", WorkflowAction{ID: "fail", Type: ActionFailWorkflow, Failure: failure})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow, ok := got.(Workflow)
+	if !ok || workflow.Status != WorkflowFailed || workflow.Failure != failure || store.failure != failure {
+		t.Fatalf("workflow failure details were not persisted: result=%#v stored=%+v", got, store.failure)
+	}
+}
+
+func TestActionChangePlanRejectsStaleExpectedRevision(t *testing.T) {
+	store := stalePlanActionStore{workflow: Workflow{ID: "wf", CurrentPlanRevision: 2, Status: WorkflowActive}}
+	handler := &DefaultWorkflowActionHandler{Store: store, Plans: &PlanService{}, NewID: func() (string, error) { return "event", nil }}
+	_, err := handler.Execute(context.Background(), "wf", WorkflowAction{
+		ID: "change", Type: ActionChangePlan, ExpectedPlanRevision: 1,
+		PlanChange: &PlanChangeSet{}, IdempotencyKey: "change-key",
+	})
+	if !errors.Is(err, ErrActionNotApplied) {
+		t.Fatalf("stale plan change should be safely skipped for a fresh orchestration turn, got %v", err)
+	}
+}

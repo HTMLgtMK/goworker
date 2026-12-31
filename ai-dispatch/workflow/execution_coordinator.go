@@ -36,10 +36,12 @@ func (c *ExecutionCoordinator) Dispatch(ctx context.Context, workflowID string, 
 				return Execution{}, ErrExecutionIdempotencyConflict
 			}
 			if existing.Status != ExecutionCreated {
-				// The durable Running transition may have committed before the
-				// adapter's post-acknowledgement hook failed. Re-run that hook on
-				// Action retry; adapters must make it idempotent. Never call Start
-				// again for an already-reserved external execution.
+				// A prior delivery may have created the external session but failed
+				// before the durable Starting -> Running acknowledgement. Reconcile
+				// the existing handle; never invoke Runtime.Start a second time.
+				if existing.Status == ExecutionStarting {
+					return c.reconcileStarting(ctx, workflowID, task.ID, existing, causationID)
+				}
 				if existing.Status == ExecutionRunning {
 					runtime, runtimeErr := c.Runtimes.Get(existing.RuntimeID)
 					if runtimeErr != nil {
@@ -202,6 +204,56 @@ func (c *ExecutionCoordinator) Dispatch(ctx context.Context, workflowID string, 
 	return running, nil
 }
 
+// reconcileStarting completes a previously reserved start only when runtime
+// inspection positively identifies the external session. Ambiguous outcomes
+// are surfaced for manual review instead of being acknowledged or restarted.
+func (c *ExecutionCoordinator) reconcileStarting(ctx context.Context, workflowID, taskID string, execution Execution, causationID string) (Execution, error) {
+	runtime, err := c.Runtimes.Get(execution.RuntimeID)
+	if err != nil {
+		return execution, err
+	}
+	inspection, err := runtime.Inspect(ctx, execution, execution.RuntimeHandle)
+	if err != nil {
+		return execution, err
+	}
+	return c.acknowledgeInspectedStart(ctx, workflowID, taskID, execution, runtime, inspection, causationID)
+}
+
+func (c *ExecutionCoordinator) acknowledgeInspectedStart(ctx context.Context, workflowID, taskID string, execution Execution, runtime AgentRuntime, inspection RuntimeInspection, causationID string) (Execution, error) {
+	if inspection.Result != nil || inspection.Failure != nil || !inspection.Known || inspection.OutcomeUnknown || inspection.ManualReviewRequired {
+		return execution, ErrRuntimeStartUnknown
+	}
+	// A known inspection with an external handle is sufficient to finish the
+	// acknowledgement. Runtime adapters must flag every ambiguous state.
+	handle := inspection.Handle
+	if handle.ExecutionID == "" {
+		handle.ExecutionID = execution.ID
+	}
+	if handle.RuntimeID == "" {
+		handle.RuntimeID = execution.RuntimeID
+	}
+	if handle.ExternalSessionID == "" {
+		handle.ExternalSessionID = execution.RuntimeHandle.ExternalSessionID
+	}
+	if handle.ExternalSessionID == "" {
+		return execution, ErrRuntimeStartUnknown
+	}
+	eventID, err := c.NewID()
+	if err != nil {
+		return execution, err
+	}
+	running, err := c.StartStore.AcknowledgeExecutionStart(ctx, workflowID, taskID, execution.ID, execution.Version, handle, eventID, causationID)
+	if err != nil {
+		return execution, err
+	}
+	if acknowledger, ok := runtime.(RuntimeStartAcknowledger); ok {
+		if err := acknowledger.StartAcknowledged(ctx, running, running.RuntimeHandle); err != nil {
+			return running, err
+		}
+	}
+	return running, nil
+}
+
 // RecoveryCandidate is intentionally descriptive. Runtime inspection does not
 // authorize automatic replacement when the external outcome is unknown.
 type RecoveryCandidate struct {
@@ -252,6 +304,10 @@ func (c *ExecutionCoordinator) InspectExecutions(ctx context.Context, executions
 			recommendation = "persist_runtime_result"
 		} else if inspection.ManualReviewRequired {
 			recommendation = "manual_review_outcome_unknown"
+		} else if execution.Status == ExecutionStarting && inspection.Known && inspection.Handle.ExternalSessionID != "" {
+			recommendation = "acknowledge_start"
+		} else if execution.Status == ExecutionRunning && inspection.Known && !inspection.Running && inspection.Handle.ExternalSessionID != "" {
+			recommendation = "acknowledge_start"
 		} else if inspection.Running {
 			recommendation = "reattach_and_wait"
 		} else if !inspection.Known || inspection.OutcomeUnknown {
@@ -310,7 +366,7 @@ func (c *ExecutionCoordinator) ResumeInspected(ctx context.Context, workflowID s
 	if c.Runtimes == nil || c.Commands == nil || c.StartStore == nil || c.NewID == nil {
 		return Execution{}, errors.New("workflow: execution coordinator is not configured")
 	}
-	if execution.Status != ExecutionSuspended && execution.Status != ExecutionRunning {
+	if execution.Status != ExecutionSuspended && execution.Status != ExecutionRunning && execution.Status != ExecutionStarting {
 		return execution, nil
 	}
 	if inspection.Result != nil || inspection.Failure != nil {
@@ -322,6 +378,9 @@ func (c *ExecutionCoordinator) ResumeInspected(ctx context.Context, workflowID s
 	runtime, err := c.Runtimes.Get(execution.RuntimeID)
 	if err != nil {
 		return Execution{}, err
+	}
+	if execution.Status == ExecutionStarting {
+		return c.acknowledgeInspectedStart(ctx, workflowID, execution.TaskID, execution, runtime, inspection, execution.ID)
 	}
 	if !inspection.Known || inspection.OutcomeUnknown || inspection.ManualReviewRequired {
 		return execution, ErrRuntimeStartUnknown

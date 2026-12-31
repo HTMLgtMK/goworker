@@ -75,6 +75,7 @@ type WorkflowCommandRepository interface {
 	WorkflowUnitOfWork
 	CreateWorkflow(context.Context, Feature, Workflow, WorkflowPlan) error
 	TransitionWorkflowStatus(context.Context, string, int64, WorkflowStatus, string, string) (Workflow, error)
+	TransitionWorkflowStatusWithFailure(context.Context, string, int64, WorkflowStatus, *Failure, string, string) (Workflow, error)
 	TransitionTaskStatus(context.Context, string, string, int64, TaskStatus, string, string) (Task, error)
 	CreateExecution(context.Context, string, string, int64, Execution, string, string) (Execution, Task, error)
 	TransitionExecutionStatus(context.Context, string, string, string, int64, ExecutionStatus, string, string) (Execution, error)

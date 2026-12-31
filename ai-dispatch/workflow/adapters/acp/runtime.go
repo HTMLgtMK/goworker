@@ -110,7 +110,13 @@ func (r *Runtime) Start(ctx context.Context, request workflow.RuntimeStartReques
 	sessionID, err := client.NewSession(ctx, cwd)
 	if err != nil {
 		_ = client.Close()
-		return workflow.RuntimeStartResult{}, err
+		// A JSON-RPC error is an explicit server response. Other errors may
+		// mean the server created the session but its response was lost.
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) {
+			return workflow.RuntimeStartResult{}, fmt.Errorf("acp runtime: session/new rejected: %w", err)
+		}
+		return workflow.RuntimeStartResult{}, &workflow.RuntimeStartError{Err: fmt.Errorf("acp runtime: session/new outcome is unknown: %w", err), Unknown: true}
 	}
 	handle := workflow.RuntimeHandle{ExecutionID: request.Execution.ID, RuntimeID: r.ID(), ExternalSessionID: sessionID}
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -183,7 +189,8 @@ func (r *Runtime) Resume(ctx context.Context, execution workflow.Execution, hand
 	}
 	r.sessions[execution.ID] = &session{client: client, sessionID: sessionID, cancel: cancel, ctx: runCtx, running: false, done: make(chan struct{})}
 	r.mu.Unlock()
-	return workflow.RuntimeStartResult{Handle: handle}, nil
+	resumedHandle := workflow.RuntimeHandle{ExecutionID: execution.ID, RuntimeID: r.ID(), ExternalSessionID: sessionID}
+	return workflow.RuntimeStartResult{Handle: resumedHandle}, nil
 }
 
 func (r *Runtime) StartAcknowledged(_ context.Context, execution workflow.Execution, handle workflow.RuntimeHandle) error {
@@ -382,10 +389,14 @@ func (r *Runtime) Cancel(ctx context.Context, execution workflow.Execution, hand
 	if _, err := client.Initialize(ctx); err != nil {
 		return err
 	}
-	if _, err := client.SessionLoad(ctx, handle.ExternalSessionID, cwd); err != nil {
+	sessionID, err := client.SessionLoad(ctx, handle.ExternalSessionID, cwd)
+	if err != nil {
 		return err
 	}
-	return client.Cancel(handle.ExternalSessionID)
+	if sessionID == "" {
+		return errors.New("acp runtime: session/load returned an empty session id")
+	}
+	return client.Cancel(sessionID)
 }
 func (r *Runtime) Inspect(ctx context.Context, execution workflow.Execution, handle workflow.RuntimeHandle) (workflow.RuntimeInspection, error) {
 	r.mu.Lock()
@@ -396,7 +407,13 @@ func (r *Runtime) Inspect(ctx context.Context, execution workflow.Execution, han
 	}
 	r.mu.Unlock()
 	if current != nil {
-		return workflow.RuntimeInspection{Known: true, Running: running, Handle: handle}, nil
+		currentHandle := workflow.RuntimeHandle{ExecutionID: execution.ID, RuntimeID: r.ID(), ExternalSessionID: current.sessionID}
+		if !running {
+			// This process owns the session and knows no prompt has been sent;
+			// a retry can safely complete the durable acknowledgement.
+			return workflow.RuntimeInspection{Known: true, Handle: currentHandle}, nil
+		}
+		return workflow.RuntimeInspection{Known: true, Running: true, Handle: currentHandle}, nil
 	}
 	if handle.ExternalSessionID == "" {
 		return workflow.RuntimeInspection{Known: false, OutcomeUnknown: true, ManualReviewRequired: true, Reason: "no external ACP session handle was durably recorded; runtime start may have created a session", Handle: handle}, nil
