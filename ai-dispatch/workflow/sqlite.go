@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -38,6 +40,11 @@ const sqliteDriverName = "sqlite"
 func OpenSQLite(path string) (*sql.DB, error) {
 	if path == "" {
 		return nil, errors.New("workflow: sqlite database path is required")
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("workflow: create database directory: %w", err)
+		}
 	}
 	dsn := fmt.Sprintf("file:%s?%s", path, url.Values{
 		"_txlock": []string{"immediate"},

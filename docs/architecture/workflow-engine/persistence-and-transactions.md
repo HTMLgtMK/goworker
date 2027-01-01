@@ -133,7 +133,7 @@ daemon 启动后至少执行：
 
 ## 9. 尚未完成的集成项
 
-- daemon `workflow:` 配置段与 `dispatch/api.sock` HTTP listener 的组装；`WithWorkflowService` 已提供生命周期入口，但仓库当前尚无生产调用方；
+- `workflow:` 配置段（enabled / socket / database）与 `dispatch/api.sock` HTTP listener 已接入 daemon CLI 壳（`registerWorkflowService` 配置驱动形态，0600 socket + 本地认证）；Runtime Adapter 与 Dispatch Worker 的接入、端到端 daemon 冒烟仍待完成；
 - Workflow Runtime Adapter（ACP Worker 形态已有，HTTP / Local Runtime Adapter 未完成）；
 - Webhook Outbox Publisher 与 SSRF 防护；
 - 旧 JSONL Task / EventLog 的显式迁移工具。

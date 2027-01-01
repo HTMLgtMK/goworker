@@ -25,7 +25,7 @@ Goworker 以 daemon 为唯一 Workflow 数据入口。CLI、Web、Agent Client �
 - Feature / Workflow 创建、Task / Execution 状态与结果写入、Interaction 创建/解决。
 - WorkflowEvent + Outbox 原子提交；Action Queue、Runtime Event Receipt 持久化。
 
-尚未完成：daemon `workflow:` 配置段与 HTTP listener 组装、旧 JSONL 数据导入工具。跨连接并发语义已有专项测试（`sqlite_concurrency_test.go`）。
+尚未完成：Runtime Adapter 与 Dispatch Worker 接入、端到端 daemon 冒烟、旧 JSONL 数据导入工具。`workflow:` 配置段与 `dispatch/api.sock` listener 已接入；跨连接并发语义已有专项测试（`sqlite_concurrency_test.go`）。
 
 ### Phase 2 — Runtime Abstraction
 
@@ -123,7 +123,7 @@ daemon/internal/app
 
 ## 4. 仍需完成的生产验收
 
-1. daemon composition root 组装 `workflow:` 配置段（DatabasePath / socket / 认证）与 `dispatch/api.sock` HTTP listener。
+1. daemon composition root 已组装 `workflow:` 配置段（enabled / socket / database）与 `dispatch/api.sock` HTTP listener（0600 Unix socket + 本地信任模型认证）；Runtime Adapter 与 Dispatch Worker 接入仍待完成。
 2. 跨连接 CAS、事务回滚、Action / Turn / Outbox Lease、Runtime Event 去重已由 `sqlite_concurrency_test.go` 覆盖；端到端崩溃恢复仍需验收。
 3. 端到端测试 ACP Worker 启动、进程退出、daemon 重启、Session Load、StartUnknown 和事件乱序。
 4. 实现 HTTP / Local Runtime、Delivery Adapter、Webhook。

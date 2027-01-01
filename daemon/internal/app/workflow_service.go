@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -22,8 +23,11 @@ import (
 // WorkflowServiceOptions are supplied by the daemon host/composition root.
 // The workflow store opens its own SQLite database from DatabasePath, so the
 // daemon only passes configuration — no database handle crosses this boundary.
+// The HTTP API listens on HTTPListener when injected, or on SocketPath (a Unix
+// socket created inside Start) when the service is enabled by configuration.
 type WorkflowServiceOptions struct {
 	DatabasePath     string
+	SocketPath       string
 	WorkerID         string
 	Runtimes         *workflow.RuntimeRegistry
 	Agents           workflow.AgentCatalog
@@ -54,6 +58,7 @@ type daemonWorkflowService struct {
 	mu            sync.Mutex
 	started       bool
 	httpServer    *http.Server
+	httpListener  net.Listener
 	runtimeEvents workflow.RuntimeEventProcessor
 }
 
@@ -114,6 +119,13 @@ func (s *daemonWorkflowService) Start() error {
 			_ = s.db.Close()
 			s.db = nil
 		}
+		if !s.started && s.httpListener != nil {
+			_ = s.httpListener.Close()
+			s.httpListener = nil
+			if s.options.SocketPath != "" {
+				_ = os.Remove(s.options.SocketPath)
+			}
+		}
 	}()
 	store, err := workflow.NewSQLiteUnitOfWork(db)
 	if err != nil {
@@ -136,12 +148,14 @@ func (s *daemonWorkflowService) Start() error {
 		return err
 	}
 	executions := &workflow.ExecutionCoordinator{Commands: store, StartStore: store, Outcomes: store, Runtimes: s.options.Runtimes, Agents: s.options.Agents, NewID: s.options.NewID}
+	if s.options.Runtimes.Count() == 0 {
+		// 读取类能力（Feature Console 清单、Workflow 查询）不依赖 Runtime；
+		// dispatch Action 会在领取后因无 Adapter 失败并按重试/死信策略处理，
+		// 这比直接拒绝启动更能让 Console 先跑起来。
+		log.Printf("[workflow] no runtime adapters registered; dispatch actions will fail until adapters register")
+	}
 	actionHandler := s.options.ActionHandler
 	if actionHandler == nil {
-		if s.options.Runtimes.Count() == 0 {
-			cancel()
-			return errors.New("workflow service: at least one Runtime must be registered")
-		}
 		actionHandler = &workflow.DefaultWorkflowActionHandler{Store: store, Plans: plans, Executions: executions, Delivery: s.options.ArtifactDelivery, NewID: s.options.NewID}
 	}
 	decisionEngine := s.options.DecisionEngine
@@ -152,7 +166,7 @@ func (s *daemonWorkflowService) Start() error {
 	worker := &workflow.OrchestrationWorker{Repository: store, Turns: store, ActionQueue: store, Engine: decisionEngine, Actions: actionExecutor, WorkerID: s.options.WorkerID, Lease: 45 * time.Second, OnError: s.options.OnError}
 	router := &workflow.OrchestrationEventRouter{Repository: store, Turns: store, NewID: s.options.NewID}
 	pump := &workflow.OutboxPump{Store: store, Sink: router, WorkerID: s.options.WorkerID, Lease: 30 * time.Second, OnError: s.options.OnError}
-	if s.options.HTTPListener != nil {
+	if s.options.HTTPListener != nil || s.options.SocketPath != "" {
 		if s.options.Authenticator == nil || s.options.Authorizer == nil {
 			cancel()
 			return errors.New("workflow service: HTTP listener requires authenticator and authorizer")
@@ -161,6 +175,16 @@ func (s *daemonWorkflowService) Start() error {
 		if err != nil {
 			cancel()
 			return err
+		}
+		if s.options.HTTPListener != nil {
+			s.httpListener = s.options.HTTPListener
+		} else {
+			listener, err := listenWorkflowSocket(s.options.SocketPath)
+			if err != nil {
+				cancel()
+				return err
+			}
+			s.httpListener = listener
 		}
 		s.httpServer = &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
 	}
@@ -186,7 +210,7 @@ func (s *daemonWorkflowService) Start() error {
 		}
 	}()
 	if s.httpServer != nil {
-		listener := s.options.HTTPListener
+		listener := s.httpListener
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -383,6 +407,16 @@ func (s *daemonWorkflowService) Stop() error {
 		done()
 	}
 	s.wg.Wait()
+	if s.httpListener != nil && s.options.HTTPListener == nil {
+		// SocketPath 形态下 listener 由 Start 创建，随服务关闭并清理 socket 文件。
+		if err := s.httpListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			shutdownErr = errors.Join(shutdownErr, err)
+		}
+		s.httpListener = nil
+		if err := os.Remove(s.options.SocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			shutdownErr = errors.Join(shutdownErr, err)
+		}
+	}
 	if s.db != nil {
 		if err := s.db.Close(); err != nil {
 			shutdownErr = errors.Join(shutdownErr, err)
@@ -413,3 +447,77 @@ func workflowID() (string, error) {
 }
 
 var _ coreservice.Service = (*daemonWorkflowService)(nil)
+
+// listenWorkflowSocket 创建 Unix socket HTTP listener，安全模式与 memory-http
+// service 一致：清理失活 socket、0700 父目录、0600 socket。
+func listenWorkflowSocket(path string) (net.Listener, error) {
+	if path == "" {
+		return nil, errors.New("workflow service: socket path is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("workflow service: create socket directory: %w", err)
+	}
+	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("workflow service: secure socket directory: %w", err)
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("workflow service: socket path %s is not a socket", path)
+		}
+		conn, dialErr := net.DialTimeout("unix", path, 100*time.Millisecond)
+		if dialErr == nil {
+			_ = conn.Close()
+			return nil, errors.New("workflow service: socket is already active")
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, fmt.Errorf("workflow service: remove stale socket: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("workflow service: inspect socket path: %w", err)
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("workflow service: listen on Unix socket: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		_ = listener.Close()
+		_ = os.Remove(path)
+		return nil, fmt.Errorf("workflow service: secure Unix socket: %w", err)
+	}
+	return listener, nil
+}
+
+// localWorkflowAuthenticator 配合 0600 Unix socket 使用：socket 权限已经把
+// 对端限定为同一 OS 用户（与 frontend/acp.sock 的 providerWriteAuthorizer
+// 放行逻辑同一信任模型），不需要额外的传输层凭证。
+type localWorkflowAuthenticator struct{}
+
+func (localWorkflowAuthenticator) Authenticate(*http.Request) (workflowhttp.Principal, error) {
+	return workflowhttp.Principal{ID: "local", Type: "user"}, nil
+}
+
+type localWorkflowAuthorizer struct{}
+
+func (localWorkflowAuthorizer) Authorize(context.Context, workflowhttp.Principal, string, string) error {
+	return nil
+}
+
+// workflowOptionsFromConfig 把 `workflow:` 配置段翻译成服务选项。
+// 只在 CLI 壳进程（mode != ""）调用；socket 缺省落在 dispatch/api.sock，
+// 与 web gateway 的解析顺序（GOWORKER_DISPATCH_API_SOCKET > 派生路径）对齐。
+func workflowOptionsFromConfig(application *Application) (*WorkflowServiceOptions, error) {
+	socketPath := application.Config.Workflow.Socket
+	if socketPath == "" {
+		socketPath = WorkflowSocketPath()
+	}
+	databasePath := application.Config.Workflow.Database
+	if databasePath == "" {
+		databasePath = WorkflowDatabasePath()
+	}
+	return &WorkflowServiceOptions{
+		DatabasePath:  databasePath,
+		SocketPath:    socketPath,
+		Authenticator: localWorkflowAuthenticator{},
+		Authorizer:    localWorkflowAuthorizer{},
+	}, nil
+}

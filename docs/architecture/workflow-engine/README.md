@@ -34,7 +34,7 @@ Goworker 是 **Agent-agnostic Workflow Engine**。它负责持久化工作目标
 
 领域模型、SQLite UoW / Outbox、Runtime 契约、ACP Adapter、Basic Rule Orchestrator、Action Queue、Interaction、REST + SSE 与 Board 投影已有代码基础。daemon 通过 `app.WithWorkflowService` 提供可注入的生命周期组合入口。
 
-仍未达到生产完成：daemon `workflow:` 配置段与 `dispatch/api.sock` listener 的组装尚未完成；HTTP / Local Runtime、Webhook、旧 JSONL Importer 和旧 Dispatcher 灰度迁移尚未完成。详见 [实施计划](./implementation-plan.md)。
+仍未达到生产完成：`workflow:` 配置段与 `dispatch/api.sock` listener 已接入 daemon；Runtime Adapter 与 Dispatch Worker 的接入、HTTP / Local Runtime、Webhook、旧 JSONL Importer 和旧 Dispatcher 灰度迁移尚未完成。详见 [实施计划](./implementation-plan.md)。
 
 ## 4. 文档导航
 

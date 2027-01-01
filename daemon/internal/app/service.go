@@ -46,7 +46,16 @@ func registerServices(a *Application, options applicationOptions) error {
 
 func registerWorkflowService(a *Application, options applicationOptions) error {
 	if options.workflow == nil {
-		return nil
+		// 配置驱动形态：`workflow.enabled` 显式开启，且只落在 CLI 壳进程
+		// （mode != ""）。mobile 进程内装配不落 socket，走显式注入路径。
+		if !a.Config.Workflow.Enabled || options.mode == "" {
+			return nil
+		}
+		workflowOptions, err := workflowOptionsFromConfig(a)
+		if err != nil {
+			return err
+		}
+		options.workflow = workflowOptions
 	}
 	service, err := newDaemonWorkflowService(*options.workflow)
 	if err != nil {
