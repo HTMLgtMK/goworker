@@ -163,17 +163,31 @@ func (t *sqliteWorkflowTx) LoadPlanState(ctx context.Context) (PlanState, error)
 }
 
 func (t *sqliteWorkflowTx) FindPlanRevisionByCreator(ctx context.Context, creatorKey string) (PlanRevision, bool, error) {
-	var payload []byte
-	err := t.tx.QueryRowContext(ctx, `SELECT payload_json FROM workflow_plan_revisions WHERE workflow_id=$1 AND created_by_turn_id=$2`, t.workflowID, creatorKey).Scan(&payload)
+	var revision PlanRevision
+	var planJSON, changeJSON []byte
+	var createdBy sql.NullString
+	var createdAt int64
+	err := t.tx.QueryRowContext(ctx, `
+		SELECT revision, parent_revision, plan_json, change_set_json, created_by_turn_id, created_at
+		FROM workflow_plan_revisions
+		WHERE workflow_id=$1 AND created_by_turn_id=$2`, t.workflowID, creatorKey,
+	).Scan(&revision.Revision, &revision.ParentRevision, &planJSON, &changeJSON, &createdBy, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PlanRevision{}, false, nil
 	}
 	if err != nil {
 		return PlanRevision{}, false, err
 	}
-	var revision PlanRevision
-	if err := json.Unmarshal(payload, &revision); err != nil {
+	revision.WorkflowID = t.workflowID
+	revision.CreatedByTurnID = createdBy.String
+	revision.CreatedAt = sqliteTime(createdAt)
+	if err := json.Unmarshal(planJSON, &revision.Plan); err != nil {
 		return PlanRevision{}, false, err
+	}
+	if len(changeJSON) > 0 {
+		if err := json.Unmarshal(changeJSON, &revision.ChangeSet); err != nil {
+			return PlanRevision{}, false, err
+		}
 	}
 	return revision, true, nil
 }

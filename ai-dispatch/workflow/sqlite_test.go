@@ -147,3 +147,45 @@ func TestSQLiteWorkflowLifecycleRoundTrip(t *testing.T) {
 	_ = completedTask
 	_ = finished
 }
+
+func TestSQLiteApplyChangeWithTurnIDIsIdempotent(t *testing.T) {
+	ctx := t.Context()
+	store := newTestSQLiteStore(t)
+	plans, err := NewPlanService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feature := Feature{ID: "feature-plan", Status: FeatureAccepted}
+	plan := WorkflowPlan{Tasks: []TaskSpec{{ID: "task-a"}}, CompletionPolicy: CompletionPolicy{RequiredTaskIDs: []string{"task-a"}}}
+	workflow := Workflow{ID: "wf-plan", FeatureID: feature.ID, Status: WorkflowActive, CurrentPlanRevision: 1}
+	if err := store.CreateWorkflow(ctx, feature, workflow, plan); err != nil {
+		t.Fatalf("create workflow: %v", err)
+	}
+
+	change := PlanChangeSet{AddTasks: []TaskSpec{{ID: "task-b"}}}
+	committed, err := plans.ApplyChange(ctx, "wf-plan", 1, change, "turn-1")
+	if err != nil {
+		t.Fatalf("apply change with turn id: %v", err)
+	}
+	if committed.Revision != 2 || committed.CreatedByTurnID != "turn-1" {
+		t.Fatalf("unexpected committed revision: %+v", committed)
+	}
+
+	// Replaying the same turn must return the original revision, not create
+	// another one or fail on the idempotency lookup.
+	replayed, err := plans.ApplyChange(ctx, "wf-plan", committed.Revision, PlanChangeSet{AddTasks: []TaskSpec{{ID: "task-c"}}}, "turn-1")
+	if err != nil {
+		t.Fatalf("replay change with same turn id: %v", err)
+	}
+	if replayed.Revision != committed.Revision || len(replayed.Plan.Tasks) != len(committed.Plan.Tasks) {
+		t.Fatalf("replay must return the original revision: %+v vs %+v", replayed, committed)
+	}
+
+	history, err := store.PlanRevisionHistory(ctx, "wf-plan", 0, 10)
+	if err != nil {
+		t.Fatalf("plan history: %v", err)
+	}
+	if len(history) != 2 {
+		t.Fatalf("expected revision 1 plus one committed revision, got %d", len(history))
+	}
+}
