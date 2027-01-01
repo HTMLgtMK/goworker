@@ -30,15 +30,18 @@ const sqliteDriverName = "sqlite"
 
 // OpenSQLite opens the workflow store database with the pragmas the engine
 // relies on: WAL journaling, foreign keys, a busy timeout, and immediate
-// transactions. The pool is capped at one connection so all reads and writes
-// serialize on the single SQLite writer.
+// transactions. synchronous(FULL) keeps the durable-execution promise: WAL+
+// NORMAL can roll back committed transactions after an OS crash or power loss,
+// which would silently erase an ExecutionStart acknowledged to a Runtime.
+// The pool is capped at one connection so all reads and writes serialize on
+// the single SQLite writer.
 func OpenSQLite(path string) (*sql.DB, error) {
 	if path == "" {
 		return nil, errors.New("workflow: sqlite database path is required")
 	}
 	dsn := fmt.Sprintf("file:%s?%s", path, url.Values{
 		"_txlock": []string{"immediate"},
-		"_pragma": []string{"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)"},
+		"_pragma": []string{"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)", "foreign_keys(1)"},
 	}.Encode())
 	db, err := sql.Open(sqliteDriverName, dsn)
 	if err != nil {
