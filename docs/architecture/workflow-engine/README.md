@@ -28,13 +28,13 @@ Goworker 是 **Agent-agnostic Workflow Engine**。它负责持久化工作目标
 9. Board 是 Feature / Workflow / Task / Execution / Interaction 的只读投影，不维护独立业务状态。
 10. 外部业务事件与 Runtime 技术事件分离；对外事件持久化，SSE 支持断线重连和回放。
 11. 一个 Application Command 通过 Workflow Unit of Work 原子提交状态、PlanRevision 与 WorkflowEvent；Domain Repository 不得自行 commit。
-12. Workflow 存储面向 daemon 多进程并发；生产实现采用 PostgreSQL 行锁、CAS、事务性 Outbox 和持久化事件回放。
+12. Workflow 存储面向 daemon 内多 Worker 并发与同机多进程访问；生产实现采用 SQLite（单连接 + `BEGIN IMMEDIATE` 串行化）、CAS、事务性 Outbox 和持久化事件回放。
 
 ## 3. 当前实现状态
 
-领域模型、PostgreSQL UoW / Outbox、Runtime 契约、ACP Adapter、Basic Rule Orchestrator、Action Queue、Interaction、REST + SSE 与 Board 投影已有代码基础。daemon 通过 `app.WithWorkflowService` 提供可注入的生命周期组合入口。
+领域模型、SQLite UoW / Outbox、Runtime 契约、ACP Adapter、Basic Rule Orchestrator、Action Queue、Interaction、REST + SSE 与 Board 投影已有代码基础。daemon 通过 `app.WithWorkflowService` 提供可注入的生命周期组合入口。
 
-仍未达到生产完成：最终 daemon executable 尚未注册具体 PostgreSQL Driver / DSN；没有真实 PostgreSQL 集成测试；HTTP / Local Runtime、Webhook、旧 JSONL Importer 和旧 Dispatcher 灰度迁移尚未完成。详见 [实施计划](./implementation-plan.md)。
+仍未达到生产完成：daemon `workflow:` 配置段与 `dispatch/api.sock` listener 的组装尚未完成；HTTP / Local Runtime、Webhook、旧 JSONL Importer 和旧 Dispatcher 灰度迁移尚未完成。详见 [实施计划](./implementation-plan.md)。
 
 ## 4. 文档导航
 

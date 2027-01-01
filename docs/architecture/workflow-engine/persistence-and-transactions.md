@@ -8,15 +8,14 @@ Goworker 以 daemon 方式运行，多个 CLI / Web / Agent Client 进程通过 
 
 ## 2. 部署决策
 
-当前生产持久化目标采用 **PostgreSQL**：
+当前生产持久化采用 **SQLite**（`modernc.org/sqlite`，纯 Go 驱动，经 `workflow.OpenSQLite` 打开）：
 
-- 多个 daemon 实例可以共享同一个 PostgreSQL 数据库；同一 Workflow 的写命令通过数据库行锁串行化。
-- 不同 Workflow 的事务可并行执行。
-- 数据库事务同时覆盖聚合快照、PlanRevision、WorkflowEvent 和 Outbox。
-- `PostgresUnitOfWork` 使用标准库 `database/sql`，驱动由 daemon composition root 注册并注入；领域包不绑定 pgx / libpq 等驱动。
-- PostgreSQL `SERIALIZABLE` 冲突与死锁（SQLSTATE `40001` / `40P01`）会有限重试；事务 callback 不得执行外部副作用。
-
-SQLite 不作为多 daemon 共享状态的生产后端。若将来仅支持单机单 daemon，SQLite 可作为可选轻量后端，但不能将 SQLite 文件放在共享网络文件系统上来模拟多节点数据库。
+- Workflow 引擎运行在单实例 daemon 内（memory profile flock 保证同一时刻只有一个 daemon 进程写库）；PostgreSQL 行锁与多实例共享数据库在此形态下没有对应收益，因此选择零外部依赖的嵌入式存储。
+- 连接池上限为 1，写事务使用 `BEGIN IMMEDIATE`（DSN `_txlock=immediate`）串行化；并开启 WAL、`synchronous(FULL)`、`foreign_keys`、`busy_timeout(5000)`。`synchronous(FULL)` 是持久化承诺的一部分：WAL + `NORMAL` 在操作系统崩溃 / 断电时可能回滚已提交事务，会抹掉已对外 ack 的 ExecutionStart。
+- 同一 Workflow 的写命令通过串行化事务保证互斥；Outbox / Turn / Action / Recovery Lease 的领取同样依赖该互斥，语义等价于 PostgreSQL 的 `FOR UPDATE SKIP LOCKED`。
+- 跨进程共享同一数据库文件（同机多连接）依赖 SQLite 文件锁 + busy timeout。WAL 模式要求所有访问进程位于同一台主机；不能把 WAL 数据库文件放在网络文件系统上模拟多节点。
+- 时间列统一为 INTEGER unix 毫秒；lease / deadline 比较在 Go 中计算后绑定参数，不做 SQL 字符串时间比较。
+- 数据库事务同时覆盖聚合快照、PlanRevision、WorkflowEvent 和 Outbox；事务 callback 不得执行外部副作用（与原 PostgreSQL 约束一致）。
 
 ## 3. 事务范围
 
@@ -47,13 +46,13 @@ Application Command
 
 ## 4. 当前实现
 
-`workflow.WorkflowUnitOfWork` 是 Application Service 使用的事务入口。`WorkflowTx` 是事务内部操作接口，不暴露 Commit，由 UoW 统一提交。`WorkflowRepository`、`WorkflowCommandRepository` 和 `WorkflowOutboxRepository` 分别定义查询、领域命令和 Outbox 接口；Application Service 依赖接口，不直接依赖 PostgreSQL 实现。
+`workflow.WorkflowUnitOfWork` 是 Application Service 使用的事务入口。`WorkflowTx` 是事务内部操作接口，不暴露 Commit，由 UoW 统一提交。`WorkflowRepository`、`WorkflowCommandRepository` 和 `WorkflowOutboxRepository` 分别定义查询、领域命令和 Outbox 接口；Application Service 依赖接口，不直接依赖具体存储实现。
 
-`PostgresUnitOfWork` 当前实现：
+`SQLiteUnitOfWork` 当前实现：
 
-- `Migrate`：通过 PostgreSQL advisory transaction lock 保证并发 daemon 启动时只执行一次 schema migration。
+- `Migrate`：在 `BEGIN IMMEDIATE` 事务内按 `workflow_schema_migrations` 表版本记录应用 schema，保证并发 daemon 启动时只执行一次 schema migration。
 - `CreateWorkflow`：原子创建 Feature、Workflow、初始 PlanRevision、Pending Tasks，以及 `feature.created` / `workflow.created` 事件。
-- `WithinWorkflowTransaction`：锁定 Workflow 行；同一 Workflow 的命令跨进程串行化；不同 Workflow 可并行。
+- `WithinWorkflowTransaction`：`BEGIN IMMEDIATE` 事务内校验 Workflow 状态；同一 Workflow 的命令串行化（单一连接池内天然互斥）。
 - `PlanService.ApplyChange`：读取 Plan 与 Task 状态快照、校验、CAS、写入 PlanRevision、推进 Workflow 当前 Revision，并追加事件；新增 Task 同事务物化为 Pending Task，更新 TaskSpec 同步更新 Task 展示字段和 Version。被移出当前 Plan 的未启动 Task 记录保留作历史，但不会进入当前 OrchestrationInput，也不能再创建 Execution。
 - `PlanRevision` / `PlanRevisionHistory`：读取不可变历史。
 - `CreateExecution`：在同一事务中预留 Execution、推进 Task 到 InProgress、设置 CurrentExecutionID，并追加 ExecutionCreated / TaskStarted 事件；Runtime Start 必须在 commit 后执行。
@@ -62,20 +61,20 @@ Application Command
 - `CompleteTask` / `FailTask` / `AppendTaskArtifact`：Task 结果与 Artifact 更新独立于 Execution 状态，并拒绝仍有活动 Execution 的 Task 完成。
 - `CreateInteraction` / `ResolveInteraction`：Interaction 与 WorkflowEvent 原子提交；首个待处理 Interaction 使 Workflow Waiting，最后一个 Interaction 解决后恢复 Active；Action 创建 Interaction 使用持久化 IdempotencyKey 去重。
 - `EventsAfter`：按 Workflow Sequence 查询持久化事件，供 SSE Last-Event-ID 回放。
-- `ClaimOutbox` / `MarkOutboxPublished` / `ReleaseOutbox`：使用 `FOR UPDATE SKIP LOCKED` 和 lease，允许多个 Publisher 进程并发消费；`OutboxPump` 提供 at-least-once 发布循环。
-- `LoadOrchestrationInput`：在 Repeatable Read 快照中装配 Feature / Workflow / Plan / Task / Execution / Interaction。
-- `CreateOrchestrationTurn` / `ClaimOrchestrationTurns` / `CompleteOrchestrationTurn`：持久化决策轮次，使用 lease + `SKIP LOCKED` 让多个 Orchestrator Worker 竞争领取；进程崩溃后可在 lease 到期后重新领取同一 Turn。每个 Workflow 同时最多一个 pending / running Turn。
+- `ClaimOutbox` / `MarkOutboxPublished` / `ReleaseOutbox`：lease 领取，跨连接互斥由 IMMEDIATE 事务串行化保证；`OutboxPump` 提供 at-least-once 发布循环。
+- `LoadOrchestrationInput`：在只读事务快照中装配 Feature / Workflow / Plan / Task / Execution / Interaction。
+- `CreateOrchestrationTurn` / `ClaimOrchestrationTurns` / `CompleteOrchestrationTurn`：持久化决策轮次，使用 lease 领取（跨连接互斥由串行化事务保证）；进程崩溃后可在 lease 到期后重新领取同一 Turn。每个 Workflow 同时最多一个 pending / running Turn。
 - `BeginAction` / `CompleteAction` / `ReleaseAction`：以 Workflow + IdempotencyKey 持久化 Action 执行状态、RequestHash、lease 和 Response；重复 Action 可复用完成结果，冲突 payload 会被拒绝，过期 lease 可重新领取。
 - Dispatch Action 使用稳定 IdempotencyKey 派生 Execution ID；重复 Action 读取已有 Execution，不会再调用 Runtime.Start。Plan Revision 与 Interaction 同样按 Action / Interaction IdempotencyKey 去重。
 - `ClaimWorkflowActions` 与 `CompleteOrchestrationTurn`：Turn 完成和 Action 入队同事务，避免“决策已完成但进程在执行 Action 前崩溃”的丢失窗口；Action Queue 另有 Lease 续租和失败死信。
-- `daemon/internal/app/workflow_service.go`：通过 `app.WithWorkflowService` 注入 daemon 生命周期，启动时执行 Ping / Migration，运行 Outbox Pump、Orchestration Worker、Runtime Event Processor，并可注入 HTTP Listener / Authenticator / Authorizer。PostgreSQL `database/sql` Driver 仍由最终 daemon executable 注册并注入。
+- `daemon/internal/app/workflow_service.go`：通过 `app.WithWorkflowService` 注入 daemon 生命周期，启动时从 `DatabasePath` 经 `workflow.OpenSQLite` 自行打开数据库并执行 Ping / Migration，运行 Outbox Pump、Orchestration Worker、Runtime Event Processor，并可注入 HTTP Listener / Authenticator / Authorizer；Stop 时关闭连接池，Start 失败路径会释放已打开的连接。
 
-`WorkflowServiceOptions` 需要注入已注册 Driver 创建的 `*sql.DB`、唯一 WorkerID（不提供时由进程生成）、RuntimeRegistry、可选 AgentCatalog、Authenticator / Authorizer 与 HTTP Listener。RuntimeRegistry 中的 Adapter 会自动接收 RuntimeEventHandler。默认 DecisionEngine 为 BasicRuleDecisionEngine；默认 ActionHandler 为 DefaultWorkflowActionHandler。
+`WorkflowServiceOptions` 需要注入 `DatabasePath`（SQLite 文件路径）、唯一 WorkerID（不提供时由进程生成）、RuntimeRegistry、可选 AgentCatalog、Authenticator / Authorizer 与 HTTP Listener。RuntimeRegistry 中的 Adapter 会自动接收 RuntimeEventHandler。默认 DecisionEngine 为 BasicRuleDecisionEngine；默认 ActionHandler 为 DefaultWorkflowActionHandler。
 - `RecoverableExecutions`：daemon 重启后扫描非终态 Execution，交由 Runtime Adapter 对账。
 
-SQL schema 位于 `ai-dispatch/workflow/migrations/`：`001_workflow.sql`（领域与事件表）、`002_action_queue.sql`（持久化 Action Queue）、`003_runtime_event_receipts.sql`（Runtime Event 去重）、`004_interaction_idempotency.sql`（Interaction IdempotencyKey）、`005_turn_trigger_idempotency.sql`（Outbox Event -> Turn 去重）、`006_feature_idempotency.sql`（Feature 创建幂等）、`007_feature_idempotency_hash.sql`（同一 Key 不同请求体冲突检测）。核心表包括 Feature、Workflow、Task、Execution、Interaction、PlanRevision、OrchestrationTurn、WorkflowEvent、Outbox、Idempotency、Action Queue 和 Runtime Event Receipt。
+SQL schema 位于 `ai-dispatch/workflow/migrations/sqlite/001_workflow.sql`（合并版初始 schema：领域与事件表、持久化 Action Queue、Runtime Event Receipt 去重、Interaction / Feature / Turn 幂等键、Execution Recovery Lease 列）。核心表包括 Feature、Workflow、Task、Execution、Interaction、PlanRevision、OrchestrationTurn、WorkflowEvent、Outbox、Idempotency、Action Queue 和 Runtime Event Receipt。
 
-`PostgresUnitOfWork` 接收 `*sql.DB`，但当前仓库尚未在 daemon composition root 注册具体 PostgreSQL Driver，也未完成真实 PostgreSQL 集成测试。调用方必须提供兼容 PostgreSQL 的 `database/sql` driver，并在启动时调用 `Migrate`。这属于本实现阶段明确保留的集成工作，不能把纯包单测等同于数据库集成验证。
+调用方必须提供存在的数据库文件路径（不存在时由驱动创建），并在启动时调用 `Migrate`。跨连接并发语义由专项测试覆盖（`sqlite_concurrency_test.go`：双连接 Outbox 领取互斥、Recovery Lease 独占与公平退避、Workflow 版本 CAS 冲突、事务回滚）。
 
 ## 5. 状态与事件原子性
 
@@ -97,7 +96,7 @@ Execution 失败不会自动将 Task 标记为 Failed。被移出 Plan 的 Task 
 WorkflowEvent 是持久化业务事实；Outbox 是待投递队列。二者在同一个事务中写入。
 
 - Publisher 通过 `ClaimOutbox` 领取带 lease 的事件。
-- 多个 Publisher 使用 `SKIP LOCKED`，不会同时领取同一条未过期记录。
+- 多个 Publisher（跨连接）不会同时领取同一条未过期记录；互斥由 `BEGIN IMMEDIATE` 串行化保证。
 - Publisher 崩溃后 lease 到期，其他进程可重新领取。
 - 投递成功后调用 `MarkOutboxPublished`；失败则 `ReleaseOutbox`，之后重试。
 - 语义是 at-least-once，不承诺 exactly-once；接收方必须按 Event ID 幂等。
@@ -134,12 +133,9 @@ daemon 启动后至少执行：
 
 ## 9. 尚未完成的集成项
 
-- 在最终 daemon executable 中选择并注册 PostgreSQL `database/sql` Driver；`WithWorkflowService` 已提供 `*sql.DB` 注入点，但仓库当前未绑定具体 Driver；
-- 配置 DSN、连接池、TLS、健康检查和部署环境的关闭顺序；
-- 真实 PostgreSQL 集成测试（多连接并发 CAS、崩溃回滚、Outbox lease、migration 并发）；
+- daemon `workflow:` 配置段与 `dispatch/api.sock` HTTP listener 的组装；`WithWorkflowService` 已提供生命周期入口，但仓库当前尚无生产调用方；
+- Workflow Runtime Adapter（ACP Worker 形态已有，HTTP / Local Runtime Adapter 未完成）；
 - Webhook Outbox Publisher 与 SSRF 防护；
-- HTTP / Local Runtime Adapter；
-- 旧 JSONL Task / EventLog 的显式迁移工具；
 - 旧 JSONL Task / EventLog 的显式迁移工具。
 
 这些工作不应通过在领域包中偷偷引入全局 DB 连接来完成；应由 daemon composition root 组装。

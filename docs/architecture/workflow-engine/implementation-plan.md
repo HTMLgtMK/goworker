@@ -2,7 +2,7 @@
 
 ## 1. 目标与部署假设
 
-Goworker 以 daemon 为唯一 Workflow 数据入口。CLI、Web、Agent Client 等多个客户端进程通过 REST + SSE 访问 daemon；daemon 内部允许多个 Worker 并发消费事件、决策和执行 Action。持久化必须支持多个 daemon 实例共享同一数据库，因此生产目标为 PostgreSQL，而不是进程内状态或共享 JSONL 文件。
+Goworker 以 daemon 为唯一 Workflow 数据入口。CLI、Web、Agent Client 等多个客户端进程通过 REST + SSE 访问 daemon；daemon 内部允许多个 Worker 并发消费事件、决策和执行 Action。持久化采用 SQLite 嵌入式存储（单实例 daemon，多 Worker 通过串行化事务访问；同机多进程共享数据库文件依赖 SQLite 文件锁），而不是进程内状态或共享 JSONL 文件。
 
 ## 2. 阶段状态
 
@@ -21,11 +21,11 @@ Goworker 以 daemon 为唯一 Workflow 数据入口。CLI、Web、Agent Client �
 
 - Feature、Workflow、PlanRevision、Task、Execution、Interaction 和结果类型。
 - Plan DAG 校验、动态 Plan Revision、运行态 Task 修改保护、Version CAS。
-- Workflow UoW；PostgreSQL 行锁、Serializable 事务和 schema migration。
+- Workflow UoW；SQLite 串行化事务（`BEGIN IMMEDIATE` + 单连接池）、CAS 和 schema migration。
 - Feature / Workflow 创建、Task / Execution 状态与结果写入、Interaction 创建/解决。
 - WorkflowEvent + Outbox 原子提交；Action Queue、Runtime Event Receipt 持久化。
 
-尚未完成：真实 PostgreSQL 服务集成测试、数据库 Driver 在最终 daemon 可执行程序中的注册与连接配置、旧 JSONL 数据导入工具。
+尚未完成：daemon `workflow:` 配置段与 HTTP listener 组装、旧 JSONL 数据导入工具。跨连接并发语义已有专项测试（`sqlite_concurrency_test.go`）。
 
 ### Phase 2 — Runtime Abstraction
 
@@ -112,7 +112,7 @@ API 强制注入 Authenticator + Authorizer；没有内建默认放行身份。
 ai-dispatch/workflow
 ├── domain                 # Feature / Workflow / Task / Execution / Interaction
 ├── orchestration          # Turn / Decision / Action / Rule Engine
-├── persistence            # PostgreSQL UoW / Commands / Queries / Migrations
+├── persistence            # SQLite UoW / Commands / Queries / Migrations
 ├── runtime                # AgentRuntime / Registry / Execution Coordinator
 ├── adapters/acp           # ACP Client -> AgentRuntime
 └── httpapi                # REST + SSE Adapter
@@ -123,8 +123,8 @@ daemon/internal/app
 
 ## 4. 仍需完成的生产验收
 
-1. 由最终 daemon 可执行程序注册 PostgreSQL `database/sql` Driver，并提供 DSN、TLS、连接池、健康检查与关闭策略。
-2. 在真实 PostgreSQL 上验证 migration 并发、跨连接 CAS、事务回滚、Action / Turn / Outbox Lease、Runtime Event 去重。
+1. daemon composition root 组装 `workflow:` 配置段（DatabasePath / socket / 认证）与 `dispatch/api.sock` HTTP listener。
+2. 跨连接 CAS、事务回滚、Action / Turn / Outbox Lease、Runtime Event 去重已由 `sqlite_concurrency_test.go` 覆盖；端到端崩溃恢复仍需验收。
 3. 端到端测试 ACP Worker 启动、进程退出、daemon 重启、Session Load、StartUnknown 和事件乱序。
 4. 实现 HTTP / Local Runtime、Delivery Adapter、Webhook。
 5. 迁移旧 Dispatcher 与 JSONL 数据；在迁移完成前不删除旧路径。
@@ -135,4 +135,4 @@ daemon/internal/app
 2. 旧 JSONL Store 不参与新 Workflow 跨聚合事务；通过显式 Importer 导入。
 3. Runtime Adapter 不直接修改 Task；Execution 终态由 Orchestrator 与 FailurePolicy 决定 Task 结果。
 4. Review / Approval 不恢复为 Task 状态。
-5. 每个阶段必须有真实持久化测试；纯包单测不能替代 PostgreSQL 集成测试。
+5. 每个阶段必须有真实持久化测试；纯包单测不能替代数据库集成测试。

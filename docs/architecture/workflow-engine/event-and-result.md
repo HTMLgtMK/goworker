@@ -38,7 +38,7 @@ HTTP API 构造时必须注入 Authenticator 和 Authorizer。未提供身份认
 
 ## 4. SSE 回放
 
-`GET /v1/workflows/{workflowID}/events` 接受 `Last-Event-ID`（Workflow Sequence）或 `?after=` 游标；服务端从 PostgreSQL EventsAfter 回放后继续轮询，并发送 Keep-Alive。断线后可从最后收到的 Sequence 继续。状态快照通过 Workflow / Board / Result 查询接口获取。
+`GET /v1/workflows/{workflowID}/events` 接受 `Last-Event-ID`（Workflow Sequence）或 `?after=` 游标；服务端从持久化事件存储 `EventsAfter` 回放后继续轮询，并发送 Keep-Alive。断线后可从最后收到的 Sequence 继续。状态快照通过 Workflow / Board / Result 查询接口获取。
 
 SSE 不是消息队列。客户端不能仅靠内存连接接收事件；持久化 Event Log 是唯一回放来源。
 
