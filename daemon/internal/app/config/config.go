@@ -34,7 +34,16 @@ type Config struct {
 	Session   runtimeconfig.SessionConfig  `yaml:"session"`
 	MCP       runtimeconfig.MCPConfig      `yaml:"mcp"`
 	Dispatch  runtimeconfig.DispatchConfig `yaml:"dispatch"`
+	Workflow  WorkflowConfig               `yaml:"workflow,omitempty"`
 	Log       logger.Config                `yaml:"log"`
+}
+
+// WorkflowConfig 控制 durable Workflow 引擎的 daemon 内置形态。
+// 显式 app.WithWorkflowService 注入（mobile 进程内装配）不受此开关影响。
+type WorkflowConfig struct {
+	Enabled  bool   `yaml:"enabled"`            // false = 不启动 workflow service（默认关闭）
+	Socket   string `yaml:"socket,omitempty"`   // HTTP API Unix socket；空 = <DefaultDir>/dispatch/api.sock
+	Database string `yaml:"database,omitempty"` // SQLite 存储文件；空 = <DefaultDir>/workflow/workflow.db
 }
 
 type FrontendConfig struct {

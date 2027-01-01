@@ -25,6 +25,7 @@ type serviceRegistration struct {
 }
 
 var serviceRegistrations = []serviceRegistration{
+	{name: "workflow", register: registerWorkflowService},
 	{name: "scheduler", register: registerSchedulerService},
 	{name: "acp", register: registerACPService},
 	{name: "status", register: registerStatusService},
@@ -39,6 +40,29 @@ func registerServices(a *Application, options applicationOptions) error {
 		if err := registration.register(a, options); err != nil {
 			return fmt.Errorf("register service %q: %w", registration.name, err)
 		}
+	}
+	return nil
+}
+
+func registerWorkflowService(a *Application, options applicationOptions) error {
+	if options.workflow == nil {
+		// 配置驱动形态：`workflow.enabled` 显式开启，且只落在 CLI 壳进程
+		// （mode != ""）。mobile 进程内装配不落 socket，走显式注入路径。
+		if !a.Config.Workflow.Enabled || options.mode == "" {
+			return nil
+		}
+		workflowOptions, err := workflowOptionsFromConfig(a)
+		if err != nil {
+			return err
+		}
+		options.workflow = workflowOptions
+	}
+	service, err := newDaemonWorkflowService(*options.workflow)
+	if err != nil {
+		return err
+	}
+	if err := a.Services.Register(service); err != nil {
+		return fmt.Errorf("register workflow service: %w", err)
 	}
 	return nil
 }

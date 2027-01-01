@@ -3,6 +3,8 @@
 > 分支：`research/multi-agent-delegation`（基于 feature/llm-provider）
 > 定位：dispatcher **完全以 plugin 方式接入**，不影响现有 REPL / agent 功能。
 
+> **历史设计说明（2026-12-30）**：本文记录早期 ACP-centric Dispatcher 方案及其实现背景，保留作迁移参考，不再作为新架构的规范。新的目标架构已调整为 Agent-agnostic Workflow Engine，以 REST + SSE 作为对外主协议，ACP 仅作为 Runtime Adapter；Execution 完成后的推进由 Orchestrator 决策，且允许通过 Plan Revision 动态修改 Task DAG。请以 [Workflow Engine Architecture](./architecture/workflow-engine/README.md) 和 [实施计划](./architecture/workflow-engine/implementation-plan.md) 为准。
+
 ## 1. 目标与非目标
 
 **目标**

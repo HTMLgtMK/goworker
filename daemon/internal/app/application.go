@@ -43,6 +43,7 @@ type applicationOptions struct {
 	providerWriteAuthorizer    acpservice.ProviderWriteAuthorizer
 	memoryTransportGrantIssuer acpservice.MemoryTransportGrantIssuer
 	mode                       string
+	workflow                   *WorkflowServiceOptions
 }
 
 // Option customizes Application assembly without exposing ACP transport

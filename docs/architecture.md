@@ -11,13 +11,12 @@ ai-core/                        [module github.com/tinguo/goworker/ai-core] 零 
   core/             # Tool, Message, Usage, Compressor, RuntimeEvent（spec.go 集中类型）
   agent/            # ReAct 引擎本体（无 DefaultTools，sandbox/memory/config 无关）
 
-ai-dispatch/                    [module github.com/tinguo/goworker/ai-dispatch] stdlib only
-  protocol/         # ACP wire 层：JSON-RPC 2.0 双端 Conn + REV_1 类型与方法
-  task/             # Task 状态机（code/general）+ JSONL 快照 store + 事件契约（task_status/task_progress）
-  client.go         # ACP Client 角色：spawn worker 子进程、驱动任务回合、权限反向应答
-  server.go         # ACP Agent 角色：接受任务提交、Reporter 进度流、session/cancel、SessionAware(cwd)
-  orchestrator.go   # 派发编排：prepare（worktree/BaseCommit）→ spawn → prompt → 收集 commits → awaiting_review
-  workspace.go      # git 操作：DetectGit / HeadCommit / AddWorktree / RemoveWorktree / CollectCommits
+ai-dispatch/                    [module github.com/tinguo/goworker/ai-dispatch] Workflow Engine（当前仍处于旧 Dispatcher 实现迁移阶段）
+  task/             # 现有 Task 状态机、JSONL Store 与 Task EventLog（待迁移为 Workflow Domain）
+  client.go         # 现有 ACP Client 适配与 worker 进程管理
+  server.go         # 现有 ACP ingress / Agent 端适配
+  orchestrator.go   # 现有 ACP-centric 单 Task 派发器（待替换为决策型 Orchestration Engine）
+  workspace.go      # Git worktree 隔离与产物收集（后续迁移为 Delivery 能力）
 
 ai-runtime/                     [module github.com/tinguo/goworker/ai-runtime] 聚合层
   config/           # LLM/Memory/Sandbox/Session/MCP/Dispatch 配置 + Paths + 事件契约
@@ -41,6 +40,12 @@ daemon/                         [module github.com/tinguo/goworker/daemon] agent
   internal/plugins/dispatcher/  # dispatcher 插件：/dispatch /workers、ACP ingress、HITL 审批
   internal/cli/                 # stdin REPL + statusbar（addon 订阅 ai-runtime 事件）；外部编辑器经 internal/core/service/acp 的 frontend/acp.sock 接入
 ```
+
+## Workflow Engine 重构（目标架构）
+
+`ai-dispatch` 将从 ACP-centric Dispatcher 演进为 Agent-agnostic Workflow Engine。目标领域模型、Orchestrator Loop、动态 Plan Revision、Runtime Adapter、WorkflowEvent 与 REST + SSE 契约见 [Workflow Engine Architecture](./architecture/workflow-engine/README.md)。实施阶段与验收标准见 [Implementation Plan](./architecture/workflow-engine/implementation-plan.md)。
+
+当前源码尚未完全达到该目标架构；模块图中 `ai-dispatch` 的现有实现说明与目标架构必须区分。
 
 ## 模块文档（当前实现）
 
@@ -66,7 +71,7 @@ daemon ──→ ai-runtime ──→ ai-core ──→ (zero goworker deps)
 - 事件契约倒置：ai-runtime/config 定义 EventUsage/EventIteration + UsageEvent；ai-dispatch/task 定义 EventTaskStatus/EventTaskProgress（契约跟 Task 类型走）。前端 addon 订阅渲染，statusbar 不进 SDK。
 - 事件桥接分两路：/agent 走命令 Context 注入的 ctx.Publish（随命令生命周期）；dispatcher 任务跑后台 goroutine，经 hub.Notify → Engine.AddEventListener → 前端桥接（常驻，零协议改动）。
 - SDK/插件边界：ai-runtime/agent 是纯 Session SDK（零宿主协议依赖），model.Plugin 适配器在 daemon/internal/plugins/agent；宿主换协议（HTTP/MCP/mobile 等）只需重写 adapter，SDK 不动。ACP worker 模式（`goworker acp`）由 daemon/internal/core/acpworker 独立装配 runtime Session，不实例化 Engine 或内置插件。
-- dispatcher 隔离：ai-dispatch 是独立模块（stdlib only），双角色（Client 驱动 worker / Server 接受提交）由 daemon/internal/plugins/dispatcher 插件装配；构建期可用 GOWORKER_NO_PLUGINS 裁剪，运行期 dispatch.enabled 把门；code 任务强制 worktree 隔离，合并必须 HITL（设计见 docs/dispatcher.md）。
+- dispatcher 隔离：ai-dispatch 是独立模块（stdlib only），双角色（Client 驱动 worker / Server 接受提交）由 daemon/internal/plugins/dispatcher 插件装配；构建期可用 GOWORKER_NO_PLUGINS 裁剪，运行期 dispatch.enabled 把门；code 任务强制 worktree 隔离，合并必须 HITL（历史设计见 docs/dispatcher.md；目标架构见 docs/architecture/workflow-engine/README.md）。
 
 ---
 
