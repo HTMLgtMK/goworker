@@ -37,7 +37,15 @@ type session struct {
 	ctx       context.Context
 	running   bool
 	done      chan struct{}
+	// promptStarted records, under r.mu, that StartAcknowledged handed this
+	// session to runPrompt, whose goroutine is the sole responsible closer of
+	// done. finishOnce makes close(done) idempotent: a prompt finishing exactly
+	// while Close runs must not panic on a double close.
+	promptStarted bool
+	finishOnce    sync.Once
 }
+
+func (s *session) finish() { s.finishOnce.Do(func() { close(s.done) }) }
 
 const eventQueueCapacity = 256
 
@@ -213,16 +221,16 @@ func (r *Runtime) StartAcknowledged(_ context.Context, execution workflow.Execut
 		return errors.New("acp runtime: acknowledged session handle mismatch")
 	}
 	current.running = true
+	current.promptStarted = true
 	client := current.client
 	sessionID := current.sessionID
 	runCtx := current.ctx
-	runDone := current.done
 	r.mu.Unlock()
-	r.runPrompt(runCtx, runDone, execution.WorkflowID, execution.TaskID, execution.ID, client, sessionID, prompt)
+	r.runPrompt(runCtx, current, execution.WorkflowID, execution.TaskID, execution.ID, client, sessionID, prompt)
 	return nil
 }
 
-func (r *Runtime) runPrompt(ctx context.Context, done chan struct{}, workflowID, taskID, executionID string, client *aiacp.Client, sessionID, prompt string) {
+func (r *Runtime) runPrompt(ctx context.Context, s *session, workflowID, taskID, executionID string, client *aiacp.Client, sessionID, prompt string) {
 	client.SetCallbacks(aiacp.ClientCallbacks{
 		OnUpdate: func(update protocol.SessionUpdate) {
 			r.queueEvent(workflowID, taskID, executionID, "progress", map[string]any{"session_update": update.Update}, nil, false)
@@ -230,7 +238,7 @@ func (r *Runtime) runPrompt(ctx context.Context, done chan struct{}, workflowID,
 		OnPermission: r.config.Permission,
 	})
 	go func() {
-		defer close(done)
+		defer s.finish()
 		stopReason, err := client.Prompt(ctx, sessionID, []protocol.ContentBlock{protocol.TextBlock(prompt)})
 		if err != nil {
 			r.mu.Lock()
@@ -276,11 +284,17 @@ func (r *Runtime) queueEvent(workflowID, taskID, executionID, eventType string, 
 	}
 	r.eventMu.RLock()
 	defer r.eventMu.RUnlock()
-	r.mu.Lock()
-	closed := r.closed
-	r.mu.Unlock()
-	if closed {
-		return
+	// Progress events are disposable during shutdown, but a terminal event
+	// queued by a prompt goroutine that finishes concurrently with Close is a
+	// durable Runtime fact; the dispatcher drains the queue after Close has
+	// fenced all producers, so it must still be enqueued here.
+	if !block {
+		r.mu.Lock()
+		closed := r.closed
+		r.mu.Unlock()
+		if closed {
+			return
+		}
 	}
 	if block {
 		select {
@@ -349,7 +363,6 @@ func (r *Runtime) remove(executionID string, client *aiacp.Client) {
 	owned := current != nil && current.client == client
 	if owned {
 		delete(r.sessions, executionID)
-		current.running = false
 		current.cancel()
 	}
 	r.mu.Unlock()
@@ -461,56 +474,63 @@ func (r *Runtime) Close() error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		if r.dispatchDone != nil {
-			select {
-			case <-r.dispatchDone:
-				return nil
-			case <-time.After(5 * time.Second):
-				return errors.New("acp runtime: timed out draining runtime event queue")
-			}
-		}
-		return nil
+		return r.waitDrained()
 	}
 	r.closed = true
-	close(r.done)
-	sessions := make([]*session, 0, len(r.sessions))
+	type closedSession struct {
+		s             *session
+		promptStarted bool
+	}
+	sessions := make([]closedSession, 0, len(r.sessions))
 	for _, s := range r.sessions {
-		sessions = append(sessions, s)
+		sessions = append(sessions, closedSession{s: s, promptStarted: s.promptStarted})
 	}
 	r.sessions = make(map[string]*session)
 	r.mu.Unlock()
-	// Closing done unblocks a producer stuck on a full queue. Once every
-	// producer leaves its read lock, the dispatcher can safely drain to empty.
-	r.eventMu.Lock()
-	if r.producersDone != nil {
-		close(r.producersDone)
-	}
-	r.eventMu.Unlock()
 	var joined error
-	for _, s := range sessions {
+	for _, item := range sessions {
+		s := item.s
 		s.cancel()
 		if err := s.client.Close(); err != nil {
 			joined = errors.Join(joined, err)
 		}
-		if !s.running && s.done != nil {
-			close(s.done)
-		}
-		if s.done != nil {
+		if item.promptStarted {
+			// The prompt goroutine owns done and closes it exactly once when its
+			// prompt call returns. Joining before the dispatcher fence below
+			// guarantees any terminal event it queued is still drained.
 			select {
 			case <-s.done:
 			case <-time.After(5 * time.Second):
 				joined = errors.Join(joined, errors.New("acp runtime: timed out stopping prompt goroutine"))
 			}
+			continue
 		}
+		// No prompt ever started, so no goroutine will close done; finish it here.
+		s.finish()
 	}
+	// Fence remaining event producers, then close done. The dispatcher reacts to
+	// the closed done by draining the queue to empty — including terminal events
+	// queued before the fence — before it exits.
+	r.eventMu.Lock()
+	if r.producersDone != nil {
+		close(r.producersDone)
+	}
+	r.eventMu.Unlock()
+	close(r.done)
+	joined = errors.Join(joined, r.waitDrained())
+	return joined
+}
+
+func (r *Runtime) waitDrained() error {
 	if r.dispatchDone != nil {
 		select {
 		case <-r.dispatchDone:
+			return nil
 		case <-time.After(5 * time.Second):
-			joined = errors.Join(joined, errors.New("acp runtime: timed out draining runtime event queue"))
+			return errors.New("acp runtime: timed out draining runtime event queue")
 		}
 	}
-	return joined
+	return nil
 }
 
 var _ workflow.AgentRuntime = (*Runtime)(nil)

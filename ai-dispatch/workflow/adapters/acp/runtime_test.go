@@ -2,10 +2,14 @@ package acp
 
 import (
 	"context"
+	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	aiacp "github.com/tinguo/goworker/ai-acp"
 	dispatch "github.com/tinguo/goworker/ai-dispatch"
 	"github.com/tinguo/goworker/ai-dispatch/workflow"
 )
@@ -139,5 +143,92 @@ func TestInspectReturnsOwnedSessionHandleBeforePromptAcknowledgement(t *testing.
 	}
 	if inspection.Handle.ExternalSessionID != "session-1" {
 		t.Fatalf("inspection must expose the actual session handle: %+v", inspection.Handle)
+	}
+}
+
+func newTestSessionClient(t *testing.T) (*aiacp.Client, context.CancelFunc) {
+	t.Helper()
+	conn, peer := net.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, peer) }()
+	client, err := aiacp.NewClient("test", conn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return client, cancel
+}
+
+// The prompt goroutine ends with this exact sequence: queue the terminal
+// event, remove the session, then close done. Close running concurrently must
+// neither drop the terminal event nor close done twice.
+func TestCloseRacingPromptFinishKeepsTerminalEvent(t *testing.T) {
+	for round := 0; round < 50; round++ {
+		rt := &Runtime{
+			config:        Config{NewID: func() (string, error) { return "event-id", nil }},
+			sessions:      make(map[string]*session),
+			eventQueue:    make(chan workflow.RuntimeEvent, eventQueueCapacity),
+			done:          make(chan struct{}),
+			producersDone: make(chan struct{}),
+			dispatchDone:  make(chan struct{}),
+		}
+		var delivered atomic.Int32
+		rt.onEvent = func(_ context.Context, event workflow.RuntimeEvent) {
+			if event.Type == "completed" {
+				delivered.Add(1)
+			}
+		}
+		go rt.dispatchEvents()
+
+		client, cancel := newTestSessionClient(t)
+		s := &session{client: client, cancel: cancel, ctx: context.Background(), done: make(chan struct{})}
+		rt.mu.Lock()
+		rt.sessions["exec-1"] = s
+		rt.mu.Unlock()
+		s.promptStarted = true
+
+		var producer sync.WaitGroup
+		producer.Add(1)
+		go func() {
+			defer producer.Done()
+			if round%2 == 0 {
+				time.Sleep(time.Duration(round%5) * time.Microsecond)
+			}
+			rt.queueEvent("wf", "task", "exec-1", "completed", nil, &workflow.ExecutionResult{Summary: "done"}, true)
+			rt.remove("exec-1", client)
+			s.finish()
+		}()
+
+		closeErr := rt.Close()
+		producer.Wait()
+		if closeErr != nil {
+			t.Fatalf("round %d: Close: %v", round, closeErr)
+		}
+		if delivered.Load() != 1 {
+			t.Fatalf("round %d: terminal event was lost during Close", round)
+		}
+	}
+}
+
+func TestCloseFinishesNeverStartedSession(t *testing.T) {
+	rt := &Runtime{
+		config:        Config{NewID: func() (string, error) { return "event-id", nil }},
+		sessions:      make(map[string]*session),
+		eventQueue:    make(chan workflow.RuntimeEvent, eventQueueCapacity),
+		done:          make(chan struct{}),
+		producersDone: make(chan struct{}),
+		dispatchDone:  make(chan struct{}),
+	}
+	go rt.dispatchEvents()
+	client, cancel := newTestSessionClient(t)
+	rt.mu.Lock()
+	rt.sessions["exec-1"] = &session{client: client, cancel: cancel, ctx: context.Background(), done: make(chan struct{})}
+	rt.mu.Unlock()
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// A second Close must stay a no-op instead of panicking on closed channels.
+	if err := rt.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
 	}
 }
